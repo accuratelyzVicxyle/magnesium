@@ -1,10 +1,26 @@
-# Magnesium
+<p align="center">
+  <img src="assets/logo.svg" width="148" alt="Magnesium logo: a folded metal ribbon forming the letter M, burning white at one end, inside a hexagon">
+</p>
 
-Magnesium is a low-level programming language whose compiler turns source code directly into x86-64 machine code and writes the executable file itself.
+<h1 align="center">Magnesium</h1>
 
-Nothing else is in the pipeline. There is no C compiler, no LLVM, no assembler, no linker and no C library: a Magnesium program is a static executable that talks to the operating system kernel through raw system calls. Even the runtime (printing, memory allocation, input) is written in Magnesium.
+<p align="center">
+  <b>A low-level language that compiles straight to machine code.</b><br>
+  No LLVM. No assembler. No linker. No C library.
+</p>
 
-```magnesium
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-the-compiler-produces">Generated code</a> ·
+  <a href="#language-tour">Language tour</a> ·
+  <a href="#working-with-binary-tools">Binary tools</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#how-it-works">Internals</a>
+</p>
+
+---
+
+```rust
 struct Vec2 { x: f64, y: f64 }
 
 fn Vec2.length(self: *Vec2) f64 {
@@ -17,16 +33,31 @@ fn main() {
 }
 ```
 
-## Getting started
+The Magnesium compiler turns source code directly into x86-64 machine code and writes the executable file itself. Nothing else is in the pipeline: a Magnesium program is a static executable that talks to the operating system kernel through raw system calls. Even the runtime (printing, memory allocation, input) is written in Magnesium.
+
+## At a glance
+
+| | |
+| --- | --- |
+| **Own backend** | Its own instruction encoder and its own Mach-O and ELF writers. The compiler is about 6,300 lines of C with no dependencies. |
+| **Tiny executables** | Hello world is under 6 KB with its symbol table. The smallest program is 248 bytes. |
+| **Fast code** | Within 13% of `clang -O1` on every benchmark, and 1.3 to 3.5 times faster than unoptimized C. |
+| **Cross-compiles** | macOS builds Linux executables and Linux builds macOS ones, with one flag. |
+| **Tool-friendly** | Executables carry named symbols and standard sections, so objdump, radare2, gdb and lldb read them like any other program. |
+| **You can see everything** | `magnesium asm` prints exactly the instructions that will run. |
+
+## Quick start
 
 Building the compiler needs a C compiler and `make`. Using it needs nothing.
 
 ```sh
-make                                  # builds ./magnesium
-./magnesium run examples/hello.mg        # compile and run
-./magnesium build examples/arena.mg      # writes the executable ./arena
-./magnesium asm examples/hello.mg        # show the machine code as assembly
-make test                             # run the test suite
+git clone https://github.com/accuratelyzVicxyle/magnesium.git
+cd magnesium
+make                                   # builds ./magnesium
+
+./magnesium run examples/hello.mg      # compile and run
+./magnesium build examples/arena.mg    # writes the executable ./arena
+./magnesium asm examples/hello.mg      # show the machine code as assembly
 ```
 
 Magnesium targets x86-64 macOS and x86-64 Linux, and either host can build for the other:
@@ -42,19 +73,25 @@ docker build -t magnesium .
 docker run --rm -v "$PWD":/work magnesium run examples/hello.mg
 ```
 
+### Commands
+
 | Command | Effect |
 | --- | --- |
 | `magnesium build file.mg [-o out]` | Compile to a native executable |
 | `magnesium run file.mg [args...]` | Compile, run, and return the program's exit code |
 | `magnesium asm file.mg` | Print the generated code as assembly |
 
-Options: `--target macos|linux`; `--strip` to leave out the symbol table; `--no-std` to leave out the runtime entirely (see `examples/tiny.mg`, which with both flags builds into a 248-byte Linux executable).
+| Option | Effect |
+| --- | --- |
+| `--target macos\|linux` | Operating system to build for (default: the one you are on) |
+| `--strip` | Leave out the symbol table |
+| `--no-std` | Leave out the runtime entirely; see `examples/tiny.mg`, which with `--strip` builds into a 248-byte Linux executable |
 
 ## What the compiler produces
 
 `magnesium asm` shows exactly what will run. This function:
 
-```magnesium
+```rust
 fn sum_squares(n: i64) i64 {
     var total = 0;
     for i in 0..n { total += i * i; }
@@ -86,7 +123,7 @@ Variables live in registers, the loop test sits at the bottom so each iteration 
 
 ### Variables and types
 
-```magnesium
+```rust
 let a = 7;            // immutable, type inferred (i64)
 var b: u8 = 250;      // mutable
 var c: f32;           // zero-initialized
@@ -106,7 +143,7 @@ const LIMIT = 1024;   // compile-time constant
 
 Literals take the type their context asks for (`let x: u8 = 200;`, `let y: f32 = 1;`); otherwise integers are `i64` and floats `f64`. Character literals such as `'a'` are `u8`; string literals are NUL-terminated `*u8`. Everything else converts explicitly with `as`:
 
-```magnesium
+```rust
 let ratio = count as f64 / total as f64;
 let low = big as u8;                  // truncates
 let addr = ptr as u64;                // pointer <-> integer
@@ -114,7 +151,7 @@ let addr = ptr as u64;                // pointer <-> integer
 
 ### Functions and control flow
 
-```magnesium
+```rust
 fn add(a: i64, b: i64) i64 {
     return a + b;
 }
@@ -131,7 +168,7 @@ Parameters are immutable. Conditions must be `bool`; `&&` and `||` short-circuit
 
 ### Structs, methods and enums
 
-```magnesium
+```rust
 struct Point { x: i64, y: i64 }
 
 fn Point.new(x: i64, y: i64) Point { return Point { x: x, y: y }; }
@@ -148,7 +185,7 @@ Field access reaches through pointers (`ptr.field`). A struct literal directly i
 
 ### Pointers and memory
 
-```magnesium
+```rust
 let xs: *i64 = alloc(n * sizeof(i64));
 defer free(xs);            // runs when the scope exits, however it exits
 
@@ -159,6 +196,20 @@ let view: *i64 = &arr;     // *[N]T converts to *T
 ```
 
 `defer` runs a statement or block at scope exit, in reverse order of declaration, including on `return`, `break` and `continue`.
+
+### Talking to the kernel
+
+There is no C library underneath, so the lowest layer is the system call itself:
+
+```rust
+fn main() i64 {
+    let msg = "hello, kernel\n";
+    if OS_MACOS { syscall(0x2000004, 1, msg, 14); } else { syscall(1, 1, msg, 14); }
+    return 0;
+}
+```
+
+`OS_MACOS` and `OS_LINUX` are compile-time constants, so the branch that does not apply is never compiled in.
 
 ### Built into the compiler
 
@@ -182,6 +233,16 @@ let view: *i64 = &arr;     // *[N]T converts to *T
 
 Output is buffered and flushed at exit, before input is read, and by `flush()`.
 
+### Examples
+
+| File | Shows |
+| --- | --- |
+| `examples/hello.mg` | The smallest complete program |
+| `examples/shapes.mg` | Structs, methods, enums and function pointers |
+| `examples/arena.mg` | A bump allocator on memory taken straight from the kernel |
+| `examples/wc.mg` | Reading stdin: counts lines, words and bytes |
+| `examples/tiny.mg` | No runtime at all, only a system call |
+
 ## Working with binary tools
 
 Magnesium executables are ordinary, well-formed Mach-O and ELF files, so disassemblers, debuggers and reverse-engineering tools read them like any other program:
@@ -204,11 +265,28 @@ Checked with llvm-objdump, GNU objdump, nm, otool, readelf, radare2, rizin, gdb 
 
 `--strip` removes the symbol table (and, on ELF, the section table) for the smallest possible file.
 
+## Benchmarks
+
+`make bench` (needs clang and python3) builds each program in `bench/` from Magnesium and from equivalent C at three optimization levels, checks that all outputs match, and reports the best CPU time of five runs.
+
+Measured on an x86-64 Mac (macOS 12, Apple clang 14). CPU seconds, lower is better:
+
+| Benchmark | What it stresses | Magnesium | C `-O0` | C `-O1` | C `-O2` | Magnesium / C `-O2` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `fib` | recursive calls | 1.60 | 2.06 | 1.55 | 1.02 | 1.57× |
+| `mandelbrot` | branchy float loop | 0.51 | 1.03 | 0.52 | 0.50 | 1.03× |
+| `matmul` | 900×900 matrix product | 0.71 | 2.31 | 0.63 | 0.48 | 1.47× |
+| `nbody` | float math on structs | 2.16 | 4.99 | 1.97 | 1.49 | 1.45× |
+| `sieve` | 100 MB byte array | 1.36 | 2.35 | 1.29 | 1.28 | 1.07× |
+| `xorshift` | 64-bit shifts and xors | 2.05 | 7.17 | 2.15 | 1.95 | 1.05× |
+
+Magnesium runs within 13% of `clang -O1` on every program and 1.3 to 3.5 times faster than unoptimized C. `clang -O2` stays ahead by 3% to 57%, most where it vectorizes loops or rewrites recursion (`matmul`, `nbody`, `fib`), which Magnesium does not do.
+
 ## How it works
 
 ```
 source.mg -> lexer -> parser -> type checker + IR builder -> optimizer -> register allocator
-           -> x86-64 encoder -> Mach-O / ELF writer -> executable
+          -> x86-64 encoder -> Mach-O / ELF writer -> executable
 ```
 
 The compiler is about 6,300 lines of C in `src/` with no dependencies; the runtime is about 450 lines of Magnesium in `lib/std/`.
@@ -231,30 +309,17 @@ Optimizations:
 - **Compare-and-branch fusion** and bottom-tested loops: one conditional jump per iteration.
 - **Unreachable functions are dropped**, so a program only carries the runtime code it calls.
 
-## Benchmarks
-
-`make bench` (needs clang and python3) builds each program in `bench/` from Magnesium and from equivalent C at three optimization levels, checks that all outputs match, and reports the best CPU time of five runs.
-
-Measured on an x86-64 Mac (macOS 12, Apple clang 14). CPU seconds, lower is better:
-
-| Benchmark | What it stresses | Magnesium | C `-O0` | C `-O1` | C `-O2` | Magnesium / C `-O2` |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `fib` | recursive calls | 1.60 | 2.06 | 1.55 | 1.02 | 1.57× |
-| `mandelbrot` | branchy float loop | 0.51 | 1.03 | 0.52 | 0.50 | 1.03× |
-| `matmul` | 900×900 matrix product | 0.71 | 2.31 | 0.63 | 0.48 | 1.47× |
-| `nbody` | float math on structs | 2.16 | 4.99 | 1.97 | 1.49 | 1.45× |
-| `sieve` | 100 MB byte array | 1.36 | 2.35 | 1.29 | 1.28 | 1.07× |
-| `xorshift` | 64-bit shifts and xors | 2.05 | 7.17 | 2.15 | 1.95 | 1.05× |
-
-Magnesium runs within 13% of `clang -O1` on every program and 1.3 to 3.5 times faster than unoptimized C. `clang -O2` stays ahead by 3% to 57%, most where it vectorizes loops or rewrites recursion (`matmul`, `nbody`, `fib`), which Magnesium does not do.
-
 ## How it is tested
+
+```sh
+make test     # the test suite
+make check    # the test suite, plus the encoder and binary-tool checks below
+```
 
 - `make test` runs 38 programs: 9 that must print exact expected output and 29 that must be rejected with a specific error. `LINUX=1 make test` also cross-compiles the 9 for Linux and runs them in Docker.
 - Three of those (`backend.mg`, `calls.mg`, `constdiv.mg`) target the code generator: register pressure, calling-convention corner cases, and division by constants. Their expected outputs were checked value for value against equivalent C programs.
 - `tests/check_encoder.sh` verifies the instruction encoder against NASM: the compiler's own listing for every test, example and benchmark, for both targets, must reassemble into exactly the bytes the compiler emitted.
 - `tests/check_tools.sh` inspects built executables with nm, otool, objdump and radare2 (and, with `LINUX=1`, readelf and gdb in Docker) and checks that functions, globals, sections, strings and cross-references are all found by name.
-- `make check` runs all three.
 
 ## Limits
 

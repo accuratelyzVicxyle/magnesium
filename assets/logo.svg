@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">Magnesium</title>
+  <!--
+    A strip of magnesium ribbon folded into an M and burning white-hot at one
+    end, set in a hexagon: magnesium crystallises in a hexagonal lattice.
+  -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1a1e27"/>
+      <stop offset="1" stop-color="#07080b"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#dfe7f2" stop-opacity="0.9"/>
+      <stop offset="0.5" stop-color="#7c8799" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#39414e" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="burn" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#75839a"/>
+      <stop offset="0.5" stop-color="#c3d0e2"/>
+      <stop offset="0.82" stop-color="#ffffff"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="0.28" stop-color="#cfe6ff" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#cfe6ff" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="inside">
+      <polygon points="256,20 460.4,138 460.4,374 256,492 51.6,374 51.6,138"/>
+    </clipPath>
+  </defs>
+
+  <!-- hexagonal badge -->
+  <polygon points="256,20 460.4,138 460.4,374 256,492 51.6,374 51.6,138"
+           fill="url(#body)" stroke="url(#body)" stroke-width="24" stroke-linejoin="round"/>
+  <polygon points="256,20 460.4,138 460.4,374 256,492 51.6,374 51.6,138"
+           fill="none" stroke="url(#edge)" stroke-width="5" stroke-linejoin="round"/>
+
+  <!-- light thrown by the burning end -->
+  <g clip-path="url(#inside)">
+    <circle cx="352" cy="140" r="150" fill="url(#glow)"/>
+  </g>
+
+  <!-- the folded ribbon: four faces, the last one burning -->
+  <g transform="translate(256 258) scale(0.8) translate(-256 -256)">
+    <polygon points="94,404 94,108 174,108 174,404" fill="#8d9aad"/>
+    <polygon points="94,108 174,108 296,318 216,318" fill="#55606f"/>
+    <polygon points="216,318 296,318 418,108 338,108" fill="#aebbcd"/>
+    <polygon points="338,108 418,108 418,404 338,404" fill="url(#burn)"/>
+  </g>
+</svg>
