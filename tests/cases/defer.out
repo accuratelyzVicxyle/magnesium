@@ -1,0 +1,8 @@
+-> d3 d1 1
+-> body d2 d3 d1 1
+-> d2 d1 2
+it0 end0 end1 it2 end2 end3 
+x=2 deferred x=1
+inside block 
+10
+exit code: 0

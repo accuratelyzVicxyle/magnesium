@@ -1,0 +1,39 @@
+CC      ?= cc
+CFLAGS  ?= -O2 -g
+CFLAGS  += -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-initializer-overrides -Wno-override-init \
+           -Wno-override-init-side-effects -Wno-unknown-warning-option \
+           -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
+PREFIX  ?= /usr/local
+
+SRC := src/util.c src/lex.c src/parse.c src/gen.c src/back.c src/x64.c src/exe.c src/main.c
+OBJ := $(SRC:src/%.c=build/%.o)
+
+all: magnesium
+
+magnesium: $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $(OBJ)
+
+build/%.o: src/%.c src/magnesium.h src/x64.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+test: magnesium
+	./tests/run.sh
+
+# everything: the test suite, the encoder cross-check (needs nasm) and the binary-tool checks
+check: test
+	./tests/check_encoder.sh
+	./tests/check_tools.sh
+
+bench: magnesium
+	python3 bench/run.py
+
+install: magnesium
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/magnesium/std
+	install -m 755 magnesium $(DESTDIR)$(PREFIX)/bin/magnesium
+	install -m 644 lib/std/*.mg $(DESTDIR)$(PREFIX)/lib/magnesium/std/
+
+clean:
+	rm -rf build magnesium
+
+.PHONY: all test check bench install clean

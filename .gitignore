@@ -1,0 +1,4 @@
+/build/
+/magnesium
+/bench/bin/
+*.o

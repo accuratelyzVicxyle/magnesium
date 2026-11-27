@@ -1,0 +1,92 @@
+// Magnesium compiler - x86-64 instruction encoder interface.
+#ifndef X64_H
+#define X64_H
+
+#include "magnesium.h"
+
+enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
+
+// x86 condition codes (the low nibble of Jcc / SETcc opcodes)
+enum { XO, XNO, XB, XAE, XE, XNE, XBE, XA, XS, XNS, XP, XNP, XL, XGE, XLE, XG };
+
+// ALU operations, numbered as in the opcode map
+enum { ALU_ADD = 0, ALU_OR = 1, ALU_AND = 4, ALU_SUB = 5, ALU_XOR = 6, ALU_CMP = 7 };
+enum { SH_SHL = 4, SH_SHR = 5, SH_SAR = 7 };
+// scalar SSE operations (second opcode byte)
+enum { F_SQRT = 0x51, F_ADD = 0x58, F_MUL = 0x59, F_SUB = 0x5C, F_DIV = 0x5E };
+
+// Machine-level memory operand: [base + index*scale + disp], or RIP-relative
+// to a data symbol / function when base < 0.
+typedef struct {
+    int base, index, scale;
+    int32_t disp;
+    int sym, fn;
+} XMem;
+
+extern bool x_listing; // also build the assembly listing in g_asm
+extern bool x_strict;  // print jump sizes explicitly (for cross-checking with nasm)
+
+void x_comment(const char *fmt, ...) PRINTF(1, 2);
+void x_text(const char *fmt, ...) PRINTF(1, 2); // raw listing line
+int x_pos(void);
+const char *x_fn_name(int fn);
+
+// function-local labels
+void x_reset_labels(void);
+int x_new_label(void);
+void x_bind(int label);
+void x_prune_labels(size_t from);
+
+void x_mov_rr(int d, int s);
+void x_mov_ri(int d, int64_t imm);
+void x_load(int d, XMem m, int size, bool sign);
+void x_store(XMem m, int s, int size);
+void x_store_imm(XMem m, int32_t imm, int size);
+void x_lea(int d, XMem m);
+void x_alu_rr(int op, int d, int s);
+void x_alu_ri(int op, int d, int32_t imm);
+void x_alu_rm(int op, int d, XMem m);
+void x_test_rr(int a, int b);
+void x_imul_rr(int d, int s);
+void x_imul_rm(int d, XMem m);
+void x_imul_rri(int d, int s, int32_t imm);
+void x_neg(int r);
+void x_not(int r);
+void x_shift_ri(int kind, int r, int n);
+void x_shift_cl(int kind, int r);
+void x_cqo(void);
+void x_cdq(void);
+void x_div(int r, bool sign, int size);
+void x_mul1(int r, bool sign); // rdx:rax = rax * r
+void x_ext(int d, int s, int size, bool sign);
+void x_setcc(int xcc, int r);
+void x_movzx8(int d, int s);
+void x_jmp(int label);
+void x_jcc(int xcc, int label);
+void x_call_fn(int fn);
+void x_call_r(int r);
+void x_ret(void);
+void x_push(int r);
+void x_pop(int r);
+void x_syscall(void);
+void x_ud2(void);
+void x_rep_movsb(void);
+void x_rep_stosb(void);
+
+void x_fmov_rr(int d, int s);
+void x_fload(int d, XMem m, int size);
+void x_fstore(XMem m, int s, int size);
+void x_fop_rr(int fop, int d, int s, int size);
+void x_fop_rm(int fop, int d, XMem m, int size);
+void x_ucomi_rr(int a, int b, int size);
+void x_ucomi_rm(int a, XMem m, int size);
+void x_cvtsi2f(int d, int s, int size);
+void x_cvttf2si(int d, int s, int size);
+void x_cvtf2f(int d, int s, int from_size);
+void x_xorps(int d, int s);
+void x_movq_xr(int x, int r);
+void x_movq_rx(int r, int x);
+void x_movups_load(int d, XMem m);
+void x_movups_store(XMem m, int s);
+
+#endif

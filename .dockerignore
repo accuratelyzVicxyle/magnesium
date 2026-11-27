@@ -1,0 +1,5 @@
+build
+magnesium
+bench/bin
+*.o
+.git

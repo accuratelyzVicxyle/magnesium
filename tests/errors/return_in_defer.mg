@@ -1,0 +1,2 @@
+// error: `return` is not allowed inside `defer`
+fn main() { defer { return; } }
