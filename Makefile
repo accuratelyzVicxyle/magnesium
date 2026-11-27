@@ -5,7 +5,7 @@ CFLAGS  += -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-initializer-overrid
            -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 PREFIX  ?= /usr/local
 
-SRC := src/util.c src/lex.c src/parse.c src/gen.c src/back.c src/x64.c src/exe.c src/main.c
+SRC := src/util.c src/lex.c src/parse.c src/gen.c src/back.c src/x64.c src/dwarf.c src/exe.c src/main.c
 OBJ := $(SRC:src/%.c=build/%.o)
 
 all: magnesium

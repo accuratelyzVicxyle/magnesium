@@ -14,11 +14,18 @@ expect() { # description, command output, pattern
 }
 has() { command -v "$1" >/dev/null 2>&1; }
 
+# --no-inline keeps every function as a real function, so the names below all exist
 src=tests/cases/structs.mg
-./magnesium build --target macos "$src" -o "$tmp/mac" || exit 1
-./magnesium build --target linux "$src" -o "$tmp/linux" || exit 1
+./magnesium build --no-inline --target macos "$src" -o "$tmp/mac" || exit 1
+./magnesium build --no-inline --target linux "$src" -o "$tmp/linux" || exit 1
 ./magnesium build --target linux --strip "$src" -o "$tmp/linux-stripped" || exit 1
 ./magnesium build --target macos --strip "$src" -o "$tmp/mac-stripped" || exit 1
+./magnesium build -g --target macos "$src" -o "$tmp/mac-g" || exit 1
+./magnesium build -g --target linux "$src" -o "$tmp/linux-g" || exit 1
+
+# with no -o, the executable is named after the source file
+cp examples/hello.mg "$tmp/hello.mg"
+if (cd "$tmp" && "$OLDPWD/magnesium" build hello.mg) && [ -x "$tmp/hello" ]; then ok "default output name"; else bad "default output name"; fi
 
 if has nm; then
     out=$(nm "$tmp/mac" 2>&1)
@@ -55,6 +62,17 @@ if [ -n "$r2bin" ]; then
 fi
 if [ "$(uname -s)" = Darwin ]; then
     if "$tmp/mac-stripped" >/dev/null 2>&1; then ok "stripped Mach-O still runs"; else bad "stripped Mach-O still runs"; fi
+    if "$tmp/mac-g" >/dev/null 2>&1; then ok "Mach-O with debug info still runs"; else bad "Mach-O with debug info still runs"; fi
+fi
+if has dwarfdump; then
+    out=$(dwarfdump --verify "$tmp/mac-g" 2>&1)
+    expect "dwarfdump: Mach-O debug info verifies" "$out" 'No errors'
+    out=$(dwarfdump --debug-line "$tmp/mac-g" 2>&1)
+    expect "dwarfdump: line table names the source file" "$out" 'structs\.mg'
+fi
+if has lldb && [ "$(uname -s)" = Darwin ]; then
+    out=$(lldb -b -o "breakpoint set -f structs.mg -l 74" -o run -o bt "$tmp/mac-g" 2>&1)
+    expect "lldb: breakpoint by file and line" "$out" 'at structs\.mg:74'
 fi
 
 if [ -n "$LINUX" ] && has docker; then
@@ -63,7 +81,11 @@ if [ -n "$LINUX" ] && has docker; then
         readelf -a -W /t/linux 2>&1 | grep -i -E "warning|error|corrupt" ; echo "readelf-done"
         readelf -s -W /t/linux | grep -E "FUNC +GLOBAL.* Vec3.dot$|OBJECT +GLOBAL.* out_buf$|FILE .*structs.mg"
         gdb -q -batch -ex "break sys_write" -ex run -ex bt /t/linux 2>&1 | grep -E "^#"
-        /t/linux-stripped >/dev/null 2>&1 && echo stripped-runs' 2>&1)
+        /t/linux-stripped >/dev/null 2>&1 && echo stripped-runs
+        readelf --debug-dump=info,decodedline -W /t/linux-g 2>&1 | grep -i -E "warning|error|corrupt"; echo "dwarf-done"
+        readelf --debug-dump=decodedline -W /t/linux-g 2>&1 | grep -m1 -E "structs.mg +74 +0x"
+        gdb -q -batch -ex "break structs.mg:74" -ex run -ex bt -ex "info line" /t/linux-g 2>&1 | grep -E "^#0|Line 74"
+        objdump -dl /t/linux-g 2>&1 | grep -m1 -E "structs.mg:74"' 2>&1)
     if printf '%s\n' "$out" | sed '/readelf-done/q' | grep -qi -E "warning|error|corrupt"; then bad "readelf: no complaints"; else ok "readelf: no complaints"; fi
     expect "readelf: function symbol with size" "$out" 'FUNC +GLOBAL.* Vec3\.dot'
     expect "readelf: object symbol" "$out" 'OBJECT +GLOBAL.* out_buf'
@@ -71,5 +93,9 @@ if [ -n "$LINUX" ] && has docker; then
     expect "gdb: breakpoint by name" "$out" '#0 .* in sys_write'
     expect "gdb: backtrace reaches the entry point" "$out" 'in _start'
     expect "stripped ELF still runs" "$out" 'stripped-runs'
+    if printf '%s\n' "$out" | sed -n '/stripped-runs/,/dwarf-done/p' | grep -qi -E "warning|error|corrupt"; then bad "readelf: debug info has no complaints"; else ok "readelf: debug info has no complaints"; fi
+    expect "readelf: line table maps code to structs.mg:74" "$out" 'structs\.mg +74 +0x'
+    expect "gdb: breakpoint by file and line" "$out" '#0 .*structs\.mg:74'
+    expect "objdump -dl: source lines in disassembly" "$out" 'structs\.mg:74'
 fi
 exit $fail

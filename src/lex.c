@@ -17,7 +17,7 @@ static const struct {
     {"continue", T_CONTINUE}, {"return", T_RETURN},   {"defer", T_DEFER},
     {"as", T_AS},         {"sizeof", T_SIZEOF},       {"true", T_TRUE},
     {"false", T_FALSE},   {"null", T_NULL},           {"undefined", T_UNDEFINED},
-    {"import", T_IMPORT},
+    {"import", T_IMPORT},       {"match", T_MATCH},
 };
 
 static const struct {
@@ -26,7 +26,7 @@ static const struct {
 } puncts[] = {
     // longest first
     {"<<=", T_SHLEQ}, {">>=", T_SHREQ},
-    {"..", T_DOTDOT}, {"==", T_EQ},     {"!=", T_NE},     {"<=", T_LE},
+    {"..", T_DOTDOT}, {"=>", T_ARROW},  {"==", T_EQ},     {"!=", T_NE},     {"<=", T_LE},
     {">=", T_GE},     {"&&", T_ANDAND}, {"||", T_OROR},   {"<<", T_SHL},
     {">>", T_SHR},    {"+=", T_PLUSEQ}, {"-=", T_MINUSEQ}, {"*=", T_STAREQ},
     {"/=", T_SLASHEQ}, {"%=", T_PERCENTEQ}, {"&=", T_AMPEQ}, {"|=", T_PIPEEQ},

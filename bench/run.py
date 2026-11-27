@@ -31,8 +31,8 @@ def best_time(exe):
 
 def main():
     os.makedirs(BIN, exist_ok=True)
-    names = sorted(f[:-4] for f in os.listdir(BENCH) if f.endswith(".mg"))
-    print(f"{'benchmark':<12} {'magnesium':>7} " + " ".join(f"{'c ' + l:>7}" for l in LEVELS) + f" {'magnesium / c -O2':>15}")
+    names = sorted(f[:-3] for f in os.listdir(BENCH) if f.endswith(".mg"))
+    print(f"{'benchmark':<12} {'magnesium':>9} " + " ".join(f"{'c ' + l:>7}" for l in LEVELS) + f" {'vs c -O2':>9}")
     ok = True
     for name in names:
         exe = os.path.join(BIN, name + "-magnesium")
@@ -48,8 +48,8 @@ def main():
             if out != out_magnesium:
                 note = "  OUTPUT MISMATCH"
         ok = ok and not note
-        print(f"{name:<12} {t_magnesium:>7.2f} " + " ".join(f"{t:>7.2f}" for t in times) +
-              f" {t_magnesium / times[-1]:>14.2f}x{note}", flush=True)
+        print(f"{name:<12} {t_magnesium:>9.2f} " + " ".join(f"{t:>7.2f}" for t in times) +
+              f" {t_magnesium / times[-1]:>8.2f}x{note}", flush=True)
     sys.exit(0 if ok else 1)
 
 

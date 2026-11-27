@@ -127,6 +127,7 @@ static Type *fn_ret;
 static int sret_reg;
 static int loop_depth, defer_depth;
 static Map addr_taken;
+static Loc cur_loc; // source position of the statement being compiled
 
 static Type *new_type(TypeKind k) {
     Type *t = xalloc(sizeof *t);
@@ -565,6 +566,8 @@ static void start_block(int b);
 static Ins *emit(Ins i) {
     if (terminated) start_block(new_block()); // unreachable code still gets type-checked
     Block *b = &F->blocks[cur];
+    i.file = cur_loc.file;
+    i.line = cur_loc.line;
     PUSH(b->ins, b->n, i);
     return &b->ins[b->n - 1];
 }
@@ -1766,7 +1769,16 @@ static void gen_body(Stmt *s) {
     else gen_stmt(s);
 }
 
+static void gen_stmt_inner(Stmt *s);
+
 static void gen_stmt(Stmt *s) {
+    Loc saved = cur_loc;
+    cur_loc = s->loc;
+    gen_stmt_inner(s);
+    cur_loc = saved;
+}
+
+static void gen_stmt_inner(Stmt *s) {
     switch (s->kind) {
     case S_LET: {
         Type *ty = s->tex ? resolve(s->tex) : NULL;
@@ -1855,6 +1867,7 @@ static void gen_stmt(Stmt *s) {
         loop = &lp;
         gen_block(s->body);
         loop = lp.parent;
+        cur_loc = s->loc;
         start_block(bc);
         gen_branch(s->e, bb, be);
         loop_depth--;
@@ -1913,6 +1926,7 @@ static void gen_stmt(Stmt *s) {
         loop = &lp;
         gen_block(s->body);
         loop = lp.parent;
+        cur_loc = s->loc;
         start_block(bn);
         // cannot overflow: the loop condition guarantees i < end
         if (ip.is_reg) INS(.op = OP_ADD, .dst = ip.reg, .a = ip.reg, .b_imm = true, .imm = 1);
@@ -1971,6 +1985,46 @@ static void gen_stmt(Stmt *s) {
     case S_BLOCK:
         gen_block(s);
         break;
+    case S_MATCH: {
+        Val v = gen_expr(s->e, NULL);
+        if (v.ty->kind != TY_INT && v.ty->kind != TY_BOOL)
+            error_at(s->e->loc, "`match` needs an integer, enum or bool value, found `%s`", type_str(v.ty));
+        int reg = val_reg(stable(v)), bend = new_block(), else_arm = -1, nseen = 0;
+        int *arm_bb = xalloc(sizeof(int) * (size_t)(s->nstmts + 1));
+        int64_t *seen = NULL;
+        for (int i = 0; i < s->nstmts; i++) arm_bb[i] = new_block();
+        for (int i = 0; i < s->nstmts; i++) { // the tests, in source order
+            Stmt *arm = s->stmts[i];
+            if (arm->npats == 0) {
+                if (i != s->nstmts - 1) error_at(arm->loc, "the `else` arm must come last");
+                else_arm = i;
+                continue;
+            }
+            for (int j = 0; j < arm->npats; j++) {
+                Expr *pe = arm->pats[j];
+                Val p = coerce(gen_expr(pe, v.ty), v.ty, pe->loc, "match pattern");
+                if (p.k != VK_IMM) error_at(pe->loc, "match patterns must be compile-time constants");
+                for (int k = 0; k < nseen; k++)
+                    if (seen[k] == p.imm) error_at(pe->loc, "this value is already matched by an earlier arm");
+                PUSH(seen, nseen, p.imm);
+                int next = new_block();
+                if (fits32(p.imm))
+                    INS(.op = OP_BR, .cc = CC_EQ, .a = reg, .b_imm = true, .imm = p.imm, .t1 = arm_bb[i], .t2 = next);
+                else INS(.op = OP_BR, .cc = CC_EQ, .a = reg, .b = val_reg(p), .t1 = arm_bb[i], .t2 = next);
+                terminated = true;
+                start_block(next);
+            }
+        }
+        jump(else_arm >= 0 ? arm_bb[else_arm] : bend);
+        for (int i = 0; i < s->nstmts; i++) {
+            start_block(arm_bb[i]);
+            gen_block(s->stmts[i]->body);
+            jump(bend);
+        }
+        start_block(bend);
+        break;
+    }
+    case S_ARM: break; // only reached through S_MATCH
     }
 }
 
@@ -2012,6 +2066,7 @@ static void gen_fn(Fn *f) {
     addr_taken = (Map){0};
     scan_stmt(d->body);
 
+    cur_loc = d->loc;
     start_block(new_block());
     push_scope();
     int *params = xalloc(sizeof(int) * (size_t)(ft->nparams + 1));
@@ -2091,6 +2146,8 @@ static void declare_fn(Decl *d) {
     Func *fu = xalloc(sizeof *fu);
     fu->name = d->name;
     fu->id = f->id;
+    fu->file = d->loc.file;
+    fu->line = d->loc.line;
     PUSH(g_mod.funcs, g_mod.nfuncs, fu);
 }
 

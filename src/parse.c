@@ -402,6 +402,27 @@ static Stmt *parse_stmt(void) {
         s = new_stmt(S_DEFER, t->loc);
         s->body = at(T_LBRACE) ? parse_block() : parse_simple();
         return s;
+    case T_MATCH:
+        // match value { 1, 2 => { ... }  3 => { ... }  else => { ... } }
+        next();
+        s = new_stmt(S_MATCH, t->loc);
+        s->e = parse_header_expr();
+        expect(T_LBRACE, "`{` after the matched value");
+        while (!at(T_RBRACE)) {
+            Stmt *arm = new_stmt(S_ARM, peek()->loc);
+            if (!accept(T_ELSE)) {
+                do {
+                    Expr *p = parse_header_expr();
+                    PUSH(arm->pats, arm->npats, p);
+                } while (accept(T_COMMA));
+            }
+            expect(T_ARROW, "`=>`");
+            arm->body = parse_block();
+            accept(T_COMMA);
+            PUSH(s->stmts, s->nstmts, arm);
+        }
+        next();
+        return s;
     case T_LBRACE: return parse_block();
     default: return parse_simple();
     }

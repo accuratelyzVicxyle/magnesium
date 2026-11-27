@@ -35,6 +35,7 @@ static void usage(FILE *f) {
             "  -o <path>               output path (default: the source name without .mg)\n"
             "  --target macos|linux    operating system to build for (default: this one)\n"
             "  --no-std                do not load the standard library (lib/std/core.mg)\n"
+            "  -g                      add debug information (source lines for gdb, lldb, objdump)\n"
             "  --strip                 leave out the symbol table and section names\n"
             "\n"
             "environment:\n"
@@ -105,6 +106,8 @@ int main(int argc, char **argv) {
             else fatal("unknown target `%s` (expected `macos` or `linux`)", t);
         } else if (!strcmp(a, "--no-std")) no_std = true;
         else if (!strcmp(a, "--strip")) g_strip = true;
+        else if (!strcmp(a, "--no-inline")) g_no_inline = true;
+        else if (!strcmp(a, "-g")) g_debug = true;
         else if (!strcmp(a, "--strict-asm")) x_strict = true;
         else if (a[0] == '-') fatal("unknown option `%s`", a);
         else if (!input) input = a;
@@ -112,6 +115,7 @@ int main(int argc, char **argv) {
     }
     if (!input) fatal("no input file");
     g_source_name = input;
+    if (g_debug) g_no_inline = true; // keep each function intact so breakpoints and backtraces match the source
     if (do_run && g_target_os != HOST_OS) fatal("`run` cannot execute a program built for another operating system");
 
     g_lib_dir = find_lib_dir();
@@ -162,7 +166,7 @@ int main(int argc, char **argv) {
             const char *slash = strrchr(input, '/');
             const char *name = slash ? slash + 1 : input;
             size_t n = strlen(name);
-            if (n > 4 && !strcmp(name + n - 4, ".mg")) n -= 4;
+            if (n > 3 && !strcmp(name + n - 3, ".mg")) n -= 3;
             output = n == strlen(name) ? sfmt("%s.out", name) : xstrndup(name, n);
         }
     }

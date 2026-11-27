@@ -39,11 +39,11 @@ The Magnesium compiler turns source code directly into x86-64 machine code and w
 
 | | |
 | --- | --- |
-| **Own backend** | Its own instruction encoder and its own Mach-O and ELF writers. The compiler is about 6,300 lines of C with no dependencies. |
+| **Own backend** | Its own optimizer, instruction encoder, and Mach-O and ELF writers. The compiler is about 6,900 lines of C with no dependencies. |
 | **Tiny executables** | Hello world is under 6 KB with its symbol table. The smallest program is 248 bytes. |
-| **Fast code** | Within 13% of `clang -O1` on every benchmark, and 1.3 to 3.5 times faster than unoptimized C. |
+| **Fast code** | Within 15% of `clang -O1` on every benchmark, and 1.3 to 3.5 times faster than unoptimized C. |
 | **Cross-compiles** | macOS builds Linux executables and Linux builds macOS ones, with one flag. |
-| **Tool-friendly** | Executables carry named symbols and standard sections, so objdump, radare2, gdb and lldb read them like any other program. |
+| **Tool-friendly** | Executables carry named symbols and standard sections, and `-g` adds source line information, so objdump, radare2, gdb and lldb read them like any other program. |
 | **You can see everything** | `magnesium asm` prints exactly the instructions that will run. |
 
 ## Quick start
@@ -84,6 +84,7 @@ docker run --rm -v "$PWD":/work magnesium run examples/hello.mg
 | Option | Effect |
 | --- | --- |
 | `--target macos\|linux` | Operating system to build for (default: the one you are on) |
+| `-g` | Add debug information: source files and line numbers for gdb, lldb and objdump |
 | `--strip` | Leave out the symbol table |
 | `--no-std` | Leave out the runtime entirely; see `examples/tiny.mg`, which with `--strip` builds into a 248-byte Linux executable |
 
@@ -164,6 +165,16 @@ loop {                    // forever, until break/return
 }
 ```
 
+`match` picks one arm by value. Arms take one or more compile-time constants (numbers, characters, enum members), there is no fall-through, and `else` catches the rest:
+
+```rust
+match c {
+    '+', '-' => { kind = Kind.Sign; }
+    ' ', '\n', '\t' => { kind = Kind.Space; }
+    else => { kind = Kind.Other; }
+}
+```
+
 Parameters are immutable. Conditions must be `bool`; `&&` and `||` short-circuit. Operators bind as you would expect: `x & mask == 0` means `(x & mask) == 0`. The entry point is `fn main()` or `fn main(argc: i64, argv: **u8)`, returning nothing or an integer exit code.
 
 ### Structs, methods and enums
@@ -230,6 +241,9 @@ fn main() i64 {
 | --- | --- |
 | `std/core` | `print_int`, `print_fixed(x, digits)`, `flush`, `eprint`; `read_byte`, `read_line`; `alloc`, `alloc_zeroed`, `realloc`, `free`; `strlen`, `str_eq`, `mem_eq`, `parse_int`; `exit`, `panic`; `sys_read`, `sys_write`, `sys_open`, `sys_close`, `sys_mmap`, `sys_munmap` |
 | `std/math` | `PI`, `abs`, `min`, `max`, `fabs`, `fmin`, `fmax`, `floor`, `ceil`, `trunc`, `powi`, `gcd` |
+| `std/fs` | `read_file(path, &len)`, `write_file(path, data, len)`, `read_fd(fd, &len)` |
+| `std/sort` | `sort_i64(xs, n)`; `sort_by(base, n, size, less)` for any element type |
+| `std/rand` | `Rng.new(seed)`, `rng.next()`, `rng.below(n)`, `rng.float()`: a reproducible xorshift generator |
 
 Output is buffered and flushed at exit, before input is read, and by `flush()`.
 
@@ -241,6 +255,9 @@ Output is buffered and flushed at exit, before input is read, and by `flush()`.
 | `examples/shapes.mg` | Structs, methods, enums and function pointers |
 | `examples/arena.mg` | A bump allocator on memory taken straight from the kernel |
 | `examples/wc.mg` | Reading stdin: counts lines, words and bytes |
+| `examples/hexdump.mg` | A hex dump tool for files or stdin |
+| `examples/strings.mg` | Finds readable text in a binary, like the Unix `strings` |
+| `examples/brainfuck.mg` | A Brainfuck interpreter built around `match` |
 | `examples/tiny.mg` | No runtime at all, only a system call |
 
 ## Working with binary tools
@@ -261,7 +278,19 @@ lldb prog                           # b main, breakpoint set -F Vec3.dot, run, b
 
 On macOS, symbol names carry the platform's leading underscore (`_main`, `sym._Vec3.dot` in radare2). Method names contain a dot, so gdb wants them quoted and lldb wants `-F`.
 
-Checked with llvm-objdump, GNU objdump, nm, otool, readelf, radare2, rizin, gdb and lldb; `tests/check_tools.sh` automates most of that. Ghidra and IDA read the same symbol and section tables but have not been tried. There is no DWARF debug information, so tools show function and variable names but not source lines or local variable names.
+### Source-level debugging
+
+Build with `-g` and the executable also carries DWARF debug information: which source file and line every instruction came from, and where each function is declared.
+
+```sh
+magnesium build -g prog.mg
+gdb prog          # break prog.mg:12, run, next, bt      (lldb: breakpoint set -f prog.mg -l 12)
+objdump -dl prog  # disassembly annotated with file:line
+```
+
+`-g` also turns inlining off, so every function stays a real function and breakpoints and backtraces match the source. Local variables and types are not described yet, so debuggers show lines and registers but cannot print a variable by name.
+
+Checked with llvm-objdump, GNU objdump, nm, otool, readelf, dwarfdump, radare2, rizin, gdb and lldb; `tests/check_tools.sh` automates most of that. Ghidra and IDA read the same tables but have not been tried.
 
 `--strip` removes the symbol table (and, on ELF, the section table) for the smallest possible file.
 
@@ -273,14 +302,14 @@ Measured on an x86-64 Mac (macOS 12, Apple clang 14). CPU seconds, lower is bett
 
 | Benchmark | What it stresses | Magnesium | C `-O0` | C `-O1` | C `-O2` | Magnesium / C `-O2` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `fib` | recursive calls | 1.60 | 2.06 | 1.55 | 1.02 | 1.57× |
-| `mandelbrot` | branchy float loop | 0.51 | 1.03 | 0.52 | 0.50 | 1.03× |
-| `matmul` | 900×900 matrix product | 0.71 | 2.31 | 0.63 | 0.48 | 1.47× |
-| `nbody` | float math on structs | 2.16 | 4.99 | 1.97 | 1.49 | 1.45× |
-| `sieve` | 100 MB byte array | 1.36 | 2.35 | 1.29 | 1.28 | 1.07× |
-| `xorshift` | 64-bit shifts and xors | 2.05 | 7.17 | 2.15 | 1.95 | 1.05× |
+| `fib` | recursive calls | 1.72 | 2.23 | 1.66 | 1.12 | 1.53× |
+| `mandelbrot` | branchy float loop | 0.56 | 1.04 | 0.55 | 0.55 | 1.01× |
+| `matmul` | 900×900 matrix product | 0.72 | 2.47 | 0.68 | 0.52 | 1.38× |
+| `nbody` | float math on structs | 2.32 | 5.36 | 2.02 | 1.56 | 1.49× |
+| `sieve` | 100 MB byte array | 1.36 | 2.38 | 1.40 | 1.26 | 1.08× |
+| `xorshift` | 64-bit shifts and xors | 2.06 | 7.30 | 2.34 | 2.00 | 1.03× |
 
-Magnesium runs within 13% of `clang -O1` on every program and 1.3 to 3.5 times faster than unoptimized C. `clang -O2` stays ahead by 3% to 57%, most where it vectorizes loops or rewrites recursion (`matmul`, `nbody`, `fib`), which Magnesium does not do.
+Magnesium runs within 15% of `clang -O1` on every program (and ahead of it on two) and 1.3 to 3.5 times faster than unoptimized C. `clang -O2` stays ahead by 1% to 53%, most where it vectorizes loops or rewrites recursion (`matmul`, `nbody`, `fib`), which Magnesium does not do.
 
 ## How it works
 
@@ -289,18 +318,20 @@ source.mg -> lexer -> parser -> type checker + IR builder -> optimizer -> regist
           -> x86-64 encoder -> Mach-O / ELF writer -> executable
 ```
 
-The compiler is about 6,300 lines of C in `src/` with no dependencies; the runtime is about 450 lines of Magnesium in `lib/std/`.
+The compiler is about 6,900 lines of C in `src/` with no dependencies; the runtime and library are about 600 lines of Magnesium in `lib/std/`.
 
 | File | Job |
 | --- | --- |
 | `lex.c`, `parse.c` | Source text to syntax tree |
 | `gen.c` | Type checking and lowering to a three-address IR over virtual registers |
-| `back.c` | Optimization, register allocation, instruction selection |
+| `back.c` | Inlining, optimization, register allocation, instruction selection |
 | `x64.c` | Encodes each instruction into bytes (and into the listing for `magnesium asm`) |
+| `dwarf.c` | Builds the debug information for `-g` |
 | `exe.c` | Lays out code and data, resolves addresses, writes the Mach-O or ELF file with its symbol and section tables |
 
 Optimizations:
 
+- **Inlining.** Calls to small functions, and to any function with a single call site, are replaced by the function's body. Functions that end up with no callers are dropped.
 - **Register allocation.** Linear scan over live intervals; scalar locals live in registers unless their address is taken or registers run out.
 - **Constant folding and dead-code elimination**, including whole branches on compile-time conditions.
 - **Loop-invariant code motion** and **common-subexpression elimination**.
@@ -316,15 +347,15 @@ make test     # the test suite
 make check    # the test suite, plus the encoder and binary-tool checks below
 ```
 
-- `make test` runs 38 programs: 9 that must print exact expected output and 29 that must be rejected with a specific error. `LINUX=1 make test` also cross-compiles the 9 for Linux and runs them in Docker.
+- `make test` runs 45 programs: 11 that must print exact expected output and 34 that must be rejected with a specific error. Each of the 11 is built twice, normally and with `-g` (no inlining, debug info), and both must give the same output. `LINUX=1 make test` also cross-compiles them for Linux and runs them in Docker.
 - Three of those (`backend.mg`, `calls.mg`, `constdiv.mg`) target the code generator: register pressure, calling-convention corner cases, and division by constants. Their expected outputs were checked value for value against equivalent C programs.
 - `tests/check_encoder.sh` verifies the instruction encoder against NASM: the compiler's own listing for every test, example and benchmark, for both targets, must reassemble into exactly the bytes the compiler emitted.
-- `tests/check_tools.sh` inspects built executables with nm, otool, objdump and radare2 (and, with `LINUX=1`, readelf and gdb in Docker) and checks that functions, globals, sections, strings and cross-references are all found by name.
+- `tests/check_tools.sh` inspects built executables with nm, otool, objdump, dwarfdump, lldb and radare2 (and, with `LINUX=1`, readelf and gdb in Docker) and checks that functions, globals, sections, strings, cross-references and source lines are all found.
 
 ## Limits
 
 - x86-64 only; no ARM backend. Programs are static and cannot link C libraries.
 - No generics, closures, or tagged unions yet.
 - No bounds checks. Out-of-range indexing, dangling pointers and oversized variable shifts are undefined; division by zero traps.
-- The optimizer does no inlining or vectorization.
+- The optimizer does not vectorize, and debug information covers lines and functions but not variables.
 - On macOS, programs call the kernel directly. Apple does not promise that interface stays stable across OS releases (tested on macOS 12).

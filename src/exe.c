@@ -151,7 +151,9 @@ void write_executable(const char *path) {
     if (!has_bss) mem_data_size = data_size;
 
     int nt = 1 + has_str + has_const, nd = has_dsect + has_bss;
-    int64_t hdr = mac ? 32 + 72 + (72 + 80 * nt) + (has_data ? 72 + 80 * nd : 0) + (symbols ? 72 + 24 + 16 : 0) + 184
+    bool debug = g_debug && symbols;
+    int64_t hdr = mac ? 32 + 72 + (72 + 80 * nt) + (has_data ? 72 + 80 * nd : 0) + (debug ? 72 + 80 * 3 : 0) +
+                            (symbols ? 72 + 24 + 16 : 0) + 184
                       : 64 + 56 * (2 + (has_data ? 1 : 0));
 
     // ---- layout of the read-only segment
@@ -194,18 +196,36 @@ void write_executable(const char *path) {
         if (s->name && s->sect != SEC_RODATA) add_osym(s->name, s->addr, s->size, s->sect == SEC_BSS ? K_BSS : K_DATA);
     }
 
-    // ---- the unmapped tail: symbol and string tables
+    // ---- the tail: debug sections (with -g), then symbol and string tables
     int64_t loaded_end = mac ? data_off + align_up(data_size, PAGE) : has_data ? data_off + data_size : ro_end;
     int64_t file_size = loaded_end;
-    StrTab strtab = {0};
+    Buf dw[3] = {{0}, {0}, {0}}; // .debug_abbrev, .debug_info, .debug_line
+    int64_t dw_off[3] = {0, 0, 0}, dw_total = 0;
+    if (debug) {
+        dwarf_build(text_addr, &dw[0], &dw[1], &dw[2]);
+        for (int i = 0; i < 3; i++) dw_off[i] = loaded_end + dw_total, dw_total += dw[i].n;
+        file_size = mac ? loaded_end + align_up(dw_total, PAGE) : loaded_end + dw_total;
+    }
+    int64_t tail_start = file_size; // where the symbol tables begin
+    StrTab strtab = {0}, shstr = {0};
     strtab_add(&strtab, "", ""); // index 0 is the empty name
+    strtab_add(&shstr, "", "");
     uint8_t *fstarts = NULL;      // Mach-O LC_FUNCTION_STARTS payload
     int64_t fstarts_len = 0, symtab_off = 0, strtab_off = 0, shstr_off = 0, shdr_off = 0;
     uint32_t *name_at = xalloc(sizeof(uint32_t) * (size_t)(nosyms + 2));
     uint32_t file_name = 0;
-    static const char shstr[] = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.shstrtab";
-    enum { SN_TEXT = 1, SN_RODATA = 7, SN_DATA = 15, SN_BSS = 21, SN_SYMTAB = 26, SN_STRTAB = 34, SN_SHSTRTAB = 42 };
+    // ELF section headers, collected here and written at the very end of the file
+    typedef struct {
+        uint32_t name, type;
+        uint64_t flags;
+        int64_t addr, off, size;
+        uint32_t link, info;
+        int64_t align, entsize;
+    } Shdr;
+    Shdr sh[16];
     int elf_nsect = 0, sx_text = 0, sx_data = 0, sx_bss = 0;
+#define SECTION(nm, ty, fl, ad, of, sz, al, es) \
+    (sh[elf_nsect] = (Shdr){strtab_add(&shstr, "", nm), ty, fl, ad, of, sz, 0, 0, al, es}, elf_nsect++)
 
     if (symbols && mac) {
         // function starts: ULEB128 deltas between consecutive function addresses, from the start of __TEXT
@@ -223,24 +243,34 @@ void write_executable(const char *path) {
         }
         fstarts_len = align_up(fstarts_len + 1, 8); // zero terminator and padding
         for (int i = 0; i < nosyms; i++) name_at[i] = strtab_add(&strtab, i ? "_" : "", osyms[i].name);
-        symtab_off = loaded_end + fstarts_len;
+        symtab_off = tail_start + fstarts_len;
         strtab_off = symtab_off + 16 * (int64_t)nosyms;
         file_size = strtab_off + strtab.n;
     } else if (symbols) {
         const char *slash = strrchr(g_source_name, '/');
         file_name = strtab_add(&strtab, "", slash ? slash + 1 : g_source_name);
         for (int i = 0; i < nosyms; i++) name_at[i] = strtab_add(&strtab, "", osyms[i].name);
-        symtab_off = align_up(loaded_end, 8);
+        symtab_off = align_up(tail_start, 8);
         strtab_off = symtab_off + 24 * (int64_t)(nosyms + 2);
         shstr_off = strtab_off + strtab.n;
-        shdr_off = align_up(shstr_off + (int64_t)sizeof shstr, 8);
-        // section indices: null, .text, [.rodata], [.data], [.bss], .symtab, .strtab, .shstrtab
-        elf_nsect = 1;
-        sx_text = elf_nsect++;
-        if (ro_end > str_off) elf_nsect++;
-        if (has_dsect) sx_data = elf_nsect++;
-        if (has_bss) sx_bss = elf_nsect++;
-        elf_nsect += 3;
+        sh[elf_nsect++] = (Shdr){0};
+        sx_text = SECTION(".text", 1, 2 | 4, text_addr, text_off, g_code_len, 16, 0); // PROGBITS, alloc + exec
+        if (ro_end > str_off) SECTION(".rodata", 1, 2, base + str_off, str_off, ro_end - str_off, 1, 0);
+        if (has_dsect) sx_data = SECTION(".data", 1, 2 | 1, base + data_off, data_off, data_size, 16, 0);
+        if (has_bss) // NOBITS, alloc + write
+            sx_bss = SECTION(".bss", 8, 2 | 1, base + data_off + bss_start, data_off + data_size, mem_data_size - bss_start, 16, 0);
+        if (debug) {
+            SECTION(".debug_abbrev", 1, 0, 0, dw_off[0], dw[0].n, 1, 0);
+            SECTION(".debug_info", 1, 0, 0, dw_off[1], dw[1].n, 1, 0);
+            SECTION(".debug_line", 1, 0, 0, dw_off[2], dw[2].n, 1, 0);
+        }
+        int symtab_ix = SECTION(".symtab", 2, 0, 0, symtab_off, 24 * (int64_t)(nosyms + 2), 8, 24);
+        sh[symtab_ix].link = (uint32_t)(symtab_ix + 1); // its string table
+        sh[symtab_ix].info = 2;                         // index of the first global symbol
+        SECTION(".strtab", 3, 0, 0, strtab_off, strtab.n, 1, 0);
+        int shstr_ix = SECTION(".shstrtab", 3, 0, 0, shstr_off, 0, 1, 0);
+        sh[shstr_ix].size = shstr.n;
+        shdr_off = align_up(shstr_off + shstr.n, 8);
         file_size = shdr_off + 64 * (int64_t)elf_nsect;
     }
     out_len = file_size;
@@ -252,6 +282,8 @@ void write_executable(const char *path) {
         Sym *s = &M->syms[i];
         if (s->bytes && s->used && s->sect != SEC_BSS) memcpy(out + (s->addr - base), s->bytes, (size_t)s->size);
     }
+    for (int i = 0; i < 3; i++)
+        if (dw[i].n) memcpy(out + dw_off[i], dw[i].p, (size_t)dw[i].n);
     for (int i = 0; i < g_ncrelocs; i++) { // RIP-relative references from code
         CodeReloc *r = &g_crelocs[i];
         int64_t target = r->sym >= 0 ? M->syms[r->sym].addr : text_addr + M->funcs[r->fn]->code_off;
@@ -269,7 +301,7 @@ void write_executable(const char *path) {
     wpos = 0;
     if (mac) {
         int64_t data_addr = base + data_off, data_vmsize = align_up(mem_data_size, PAGE);
-        int ncmds = 3 + (has_data ? 1 : 0) + (symbols ? 3 : 0);
+        int ncmds = 3 + (has_data ? 1 : 0) + (debug ? 1 : 0) + (symbols ? 3 : 0);
         // section numbers, as symbols refer to them: __text is 1, then the others in file order
         int sect_data = nt + 1, sect_bss = nt + (has_dsect ? 2 : 1);
         w32(0xfeedfacf);         // MH_MAGIC_64
@@ -289,21 +321,30 @@ void write_executable(const char *path) {
             if (has_bss)
                 macho_section("__bss", "__DATA", data_addr + bss_start, mem_data_size - bss_start, 0, 4, 0x1); // zero fill
         }
+        int64_t next_addr = has_data ? data_addr + data_vmsize : data_addr;
+        if (debug) { // like Go, keep the debug sections in the executable itself, in a __DWARF segment
+            macho_segment("__DWARF", (uint64_t)next_addr, (uint64_t)align_up(dw_total, PAGE), (uint64_t)loaded_end,
+                          (uint64_t)dw_total, 1, 3);
+            static const char *names[3] = {"__debug_abbrev", "__debug_info", "__debug_line"};
+            for (int i = 0; i < 3; i++)
+                macho_section(names[i], "__DWARF", next_addr + (dw_off[i] - loaded_end), dw[i].n, dw_off[i], 0, 0x02000000);
+            next_addr += align_up(dw_total, PAGE);
+        }
         if (symbols) {
-            int64_t le_addr = has_data ? data_addr + data_vmsize : data_addr, le_size = file_size - loaded_end;
-            macho_segment("__LINKEDIT", (uint64_t)le_addr, (uint64_t)align_up(le_size, PAGE), (uint64_t)loaded_end,
+            int64_t le_addr = next_addr, le_size = file_size - tail_start;
+            macho_segment("__LINKEDIT", (uint64_t)le_addr, (uint64_t)align_up(le_size, PAGE), (uint64_t)tail_start,
                           (uint64_t)le_size, 1, 0);
             w32(0x2), w32(24); // LC_SYMTAB
             w32((uint32_t)symtab_off), w32((uint32_t)nosyms), w32((uint32_t)strtab_off), w32((uint32_t)strtab.n);
             w32(0x26), w32(16); // LC_FUNCTION_STARTS
-            w32((uint32_t)loaded_end), w32((uint32_t)fstarts_len);
+            w32((uint32_t)tail_start), w32((uint32_t)fstarts_len);
         }
         w32(0x5), w32(184); // LC_UNIXTHREAD
         w32(4), w32(42);    // x86_THREAD_STATE64
         for (int i = 0; i < 21; i++) w64(i == 16 ? (uint64_t)text_addr : 0); // only rip is set
         if (wpos != hdr) fatal("internal error: header size mismatch (%lld vs %lld)", (long long)wpos, (long long)hdr);
         if (symbols) {
-            memcpy(out + loaded_end, fstarts, (size_t)fstarts_len);
+            memcpy(out + tail_start, fstarts, (size_t)fstarts_len);
             wpos = symtab_off;
             for (int i = 0; i < nosyms; i++) { // nlist_64
                 OutSym *s = &osyms[i];
@@ -347,17 +388,11 @@ void write_executable(const char *path) {
                 w64((uint64_t)s->addr), w64((uint64_t)s->size);
             }
             memcpy(out + strtab_off, strtab.s, (size_t)strtab.n);
-            memcpy(out + shstr_off, shstr, sizeof shstr);
+            memcpy(out + shstr_off, shstr.s, (size_t)shstr.n);
             wpos = shdr_off;
-            elf_section(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            elf_section(SN_TEXT, 1, 2 | 4, text_addr, text_off, g_code_len, 0, 0, 16, 0);       // PROGBITS, alloc+exec
-            if (ro_end > str_off) elf_section(SN_RODATA, 1, 2, base + str_off, str_off, ro_end - str_off, 0, 0, 1, 0);
-            if (has_dsect) elf_section(SN_DATA, 1, 2 | 1, base + data_off, data_off, data_size, 0, 0, 16, 0);
-            if (has_bss) // NOBITS, alloc+write
-                elf_section(SN_BSS, 8, 2 | 1, base + data_off + bss_start, data_off + data_size, mem_data_size - bss_start, 0, 0, 16, 0);
-            elf_section(SN_SYMTAB, 2, 0, 0, symtab_off, 24 * (int64_t)(nosyms + 2), (uint32_t)(elf_nsect - 2), 2, 8, 24);
-            elf_section(SN_STRTAB, 3, 0, 0, strtab_off, strtab.n, 0, 0, 1, 0);
-            elf_section(SN_SHSTRTAB, 3, 0, 0, shstr_off, (int64_t)sizeof shstr, 0, 0, 1, 0);
+            for (int i = 0; i < elf_nsect; i++)
+                elf_section(sh[i].name, sh[i].type, sh[i].flags, sh[i].addr, sh[i].off, sh[i].size, sh[i].link, sh[i].info,
+                            sh[i].align, sh[i].entsize);
         }
     }
 

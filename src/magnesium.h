@@ -64,10 +64,10 @@ typedef enum {
     T_FN, T_LET, T_VAR, T_CONST, T_STRUCT, T_ENUM,
     T_IF, T_ELSE, T_WHILE, T_FOR, T_IN, T_LOOP, T_BREAK, T_CONTINUE,
     T_RETURN, T_DEFER, T_AS, T_SIZEOF, T_TRUE, T_FALSE, T_NULL,
-    T_UNDEFINED, T_IMPORT,
+    T_UNDEFINED, T_IMPORT, T_MATCH,
     // punctuation
     T_LPAREN, T_RPAREN, T_LBRACE, T_RBRACE, T_LBRACK, T_RBRACK,
-    T_COMMA, T_SEMI, T_COLON, T_DOT, T_DOTDOT,
+    T_COMMA, T_SEMI, T_COLON, T_DOT, T_DOTDOT, T_ARROW,
     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT,
     T_AMP, T_PIPE, T_CARET, T_SHL, T_SHR,
     T_TILDE, T_BANG, T_ANDAND, T_OROR,
@@ -135,7 +135,7 @@ struct Expr {
 
 typedef enum {
     S_LET, S_ASSIGN, S_EXPR, S_IF, S_WHILE, S_FOR, S_LOOP, S_BREAK,
-    S_CONTINUE, S_RETURN, S_DEFER, S_BLOCK,
+    S_CONTINUE, S_RETURN, S_DEFER, S_BLOCK, S_MATCH, S_ARM,
 } StmtKind;
 
 struct Stmt {
@@ -147,8 +147,10 @@ struct Stmt {
     Expr *e, *e2;     // init / lhs,rhs / cond / range start,end / value
     int op;           // S_ASSIGN: T_ASSIGN or the binary operator token
     Stmt *body, *els;
-    Stmt **stmts;     // S_BLOCK
+    Stmt **stmts;     // S_BLOCK statements / S_MATCH arms
     int nstmts;
+    Expr **pats;      // S_ARM: the constants it matches (none = `else`)
+    int npats;
 };
 
 typedef enum { D_FN, D_STRUCT, D_ENUM, D_CONST, D_VAR } DeclKind;
@@ -250,6 +252,8 @@ typedef struct {
     double fimm;
     Mem m, m2;
     int t1, t2; // branch targets (block ids)
+    const char *file; // source position, for debug info
+    int line;
     int fn;     // callee (function id)
     int *args;
     int nargs;
@@ -292,6 +296,8 @@ typedef struct {
 
 typedef struct Func {
     const char *name;
+    const char *file; // where it is declared
+    int line;
     LoopInfo *loops; // innermost loops come first
     int nloops;
     int id;
@@ -306,6 +312,8 @@ typedef struct Func {
     int *refs; // functions referenced by this one
     int nrefs;
     bool reachable;
+    int inline_state; // 0 = not visited, 1 = being processed, 2 = done
+    bool inline_ok;   // small and non-recursive: calls to it are replaced by its body
     int code_off, code_len;
 } Func;
 
@@ -368,8 +376,30 @@ extern CodeReloc *g_crelocs;
 extern int g_ncrelocs;
 extern StrBuf g_asm;
 
+// Debug information (-g): which source line each piece of machine code came from.
+typedef struct {
+    int off;  // code offset where the line starts
+    int file; // 1-based index into g_dbg_files
+    int line;
+} LineRow;
+
+extern LineRow *g_lines;
+extern int g_nlines;
+extern const char **g_dbg_files;
+extern int g_ndbg_files;
+extern bool g_debug; // write DWARF sections
+
+typedef struct {
+    uint8_t *p;
+    int64_t n, cap;
+} Buf;
+
+// dwarf.c: build the .debug_abbrev, .debug_info and .debug_line contents.
+void dwarf_build(int64_t text_addr, Buf *abbrev, Buf *info, Buf *line);
+
 // exe.c: lay out sections, apply relocations, write the executable.
 void write_executable(const char *path);
+extern bool g_no_inline;    // keep every call as a call
 extern int64_t g_text_addr; // virtual address of the first code byte
 extern bool g_strip;         // leave out symbols and section tables
 extern const char *g_source_name;

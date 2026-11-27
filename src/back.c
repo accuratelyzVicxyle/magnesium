@@ -631,6 +631,31 @@ static void allocate(void) {
 
 // ---------------------------------------------------------------- code generation
 
+LineRow *g_lines;
+int g_nlines;
+const char **g_dbg_files;
+int g_ndbg_files;
+
+// Record that the code emitted from here on comes from `file`:`line`.
+static void note_line(const char *file, int line) {
+    if (!file || line <= 0) return;
+    int fi = 0;
+    for (int i = 0; i < g_ndbg_files && !fi; i++)
+        if (g_dbg_files[i] == file || strcmp(g_dbg_files[i], file) == 0) fi = i + 1;
+    if (!fi) {
+        PUSH(g_dbg_files, g_ndbg_files, file);
+        fi = g_ndbg_files;
+    }
+    LineRow *last = g_nlines ? &g_lines[g_nlines - 1] : NULL;
+    if (last && last->file == fi && last->line == line) return;
+    if (last && last->off == x_pos()) { // nothing was emitted for the previous line
+        last->file = fi, last->line = line;
+        return;
+    }
+    LineRow r = {x_pos(), fi, line};
+    PUSH(g_lines, g_nlines, r);
+}
+
 static int frame_size, npushed;
 static int pushed[6];
 static int *block_label;
@@ -1365,18 +1390,215 @@ static void gen_func(void) {
     F->code_off = x_pos();
     x_text("\n%s:", x_fn_name(F->id));
     size_t listing_start = g_asm.len;
+    note_line(F->file, F->line);
     for (int i = 0; i < npushed; i++) x_push(pushed[i]);
     if (frame_size) x_alu_ri(ALU_SUB, RSP, frame_size);
     for (int k = 0; k < F->norder; k++) {
         Block *b = &F->blocks[F->order[k]];
         if (k > 0) x_bind(block_label[F->order[k]]);
         int next = k + 1 < F->norder ? F->order[k + 1] : -1;
-        for (int i = 0; i < b->n; i++) gen_ins(&b->ins[i], next);
+        for (int i = 0; i < b->n; i++) {
+            note_line(b->ins[i].file, b->ins[i].line);
+            gen_ins(&b->ins[i], next);
+        }
     }
     F->code_len = x_pos() - F->code_off;
     x_prune_labels(listing_start);
     for (int k = 0; k < F->norder; k++) free(F->blocks[F->order[k]].live_in);
     free(block_label);
+}
+
+// ---------------------------------------------------------------- inlining
+//
+// A call to a small, non-recursive function is replaced by a copy of that
+// function's body: its blocks, registers and stack slots are duplicated into
+// the caller, arguments become plain moves, and every `return` becomes a jump
+// to the code after the call. Functions are processed callees-first, so a
+// body that gets copied has already had its own calls expanded.
+
+#define INLINE_MAX_INS 20      // callees up to this many IR instructions are always inlined
+#define INLINE_MAX_SINGLE 300  // a function with exactly one call site may be this big
+#define INLINE_MAX_CALLER 6000
+
+bool g_no_inline;
+static int *call_sites; // per function: number of direct calls to it in the whole program
+
+static int func_size(Func *f) {
+    int n = 0;
+    for (int k = 0; k < f->norder; k++) n += f->blocks[f->order[k]].n;
+    return n;
+}
+
+static int add_block(Func *f, int depth) {
+    Block b = {0};
+    b.depth = depth;
+    b.code_off = -1;
+    PUSH(f->blocks, f->nblocks, b);
+    return f->nblocks - 1;
+}
+
+// Replace the call at instruction `ii` of block `bi` in `f` with the body of `g`.
+// Returns the block that now holds the instructions after the call.
+static int inline_call(Func *f, int bi, int ii, Func *g) {
+    Ins call = f->blocks[bi].ins[ii];
+    int depth = f->blocks[bi].depth;
+    int *vmap = xalloc(sizeof(int) * (size_t)(g->nvregs + 1));
+    int *smap = xalloc(sizeof(int) * (size_t)(g->nslots + 1));
+    int *bmap = xalloc(sizeof(int) * (size_t)(g->nblocks + 1));
+    for (int v = 0; v < g->nvregs; v++) {
+        VReg r = {0};
+        r.cls = g->vregs[v].cls;
+        r.reg = r.hint_reg = r.hint_vreg = r.spill_slot = -1;
+        PUSH(f->vregs, f->nvregs, r);
+        vmap[v] = f->nvregs - 1;
+    }
+    for (int s = 0; s < g->nslots; s++) {
+        PUSH(f->slots, f->nslots, g->slots[s]);
+        smap[s] = f->nslots - 1;
+    }
+    for (int b = 0; b < g->nblocks; b++) bmap[b] = -1;
+    for (int k = 0; k < g->norder; k++) {
+        int gb = g->order[k];
+        bmap[gb] = add_block(f, depth + g->blocks[gb].depth);
+        f->blocks[bmap[gb]].keep = g->blocks[gb].keep;
+    }
+    int cont = add_block(f, depth);
+
+    // split the calling block: everything after the call moves to `cont`
+    for (int j = ii + 1; j < f->blocks[bi].n; j++) PUSH(f->blocks[cont].ins, f->blocks[cont].n, f->blocks[bi].ins[j]);
+    f->blocks[bi].n = ii;
+    f->blocks[cont].keep = f->blocks[bi].keep;
+    f->blocks[bi].keep = false;
+
+#define BLANK ((Ins){.dst = -1, .a = -1, .b = -1, .t1 = -1, .t2 = -1, .fn = -1, .m = {-1, -1, 1, 0, -1, -1}, .m2 = {-1, -1, 1, 0, -1, -1}})
+    // arguments become the callee's parameters
+    Ins *entry = &g->blocks[g->order[0]].ins[0];
+    for (int k = 0; k < call.nargs; k++) {
+        Ins mv = BLANK;
+        mv.op = OP_MOV, mv.dst = vmap[entry->args[k]], mv.a = call.args[k];
+        PUSH(f->blocks[bi].ins, f->blocks[bi].n, mv);
+    }
+    Ins jmp = BLANK;
+    jmp.op = OP_JMP, jmp.t1 = bmap[g->order[0]];
+    PUSH(f->blocks[bi].ins, f->blocks[bi].n, jmp);
+
+    // copy the body, renaming everything it refers to
+    for (int k = 0; k < g->norder; k++) {
+        Block *src = &g->blocks[g->order[k]];
+        int nb = bmap[g->order[k]];
+        for (int i = 0; i < src->n; i++) {
+            Ins in = src->ins[i];
+            if (in.op == OP_ENTRY) continue;
+#define MAPV(x) if ((x) >= 0) (x) = vmap[x]
+            MAPV(in.a);
+            MAPV(in.b);
+            MAPV(in.m.base);
+            MAPV(in.m.index);
+            MAPV(in.m2.base);
+            MAPV(in.m2.index);
+            if (in.m.slot >= 0) in.m.slot = smap[in.m.slot];
+            if (in.m2.slot >= 0) in.m2.slot = smap[in.m2.slot];
+            if (in.op == OP_RET) { // hand the result to the caller and continue after the call
+                if (call.dst >= 0 && (in.b_imm || in.a >= 0)) {
+                    Ins res = BLANK;
+                    res.dst = call.dst;
+                    if (in.b_imm) res.op = OP_IMM, res.imm = in.imm;
+                    else res.op = OP_MOV, res.a = in.a;
+                    PUSH(f->blocks[nb].ins, f->blocks[nb].n, res);
+                }
+                Ins back = BLANK;
+                back.op = OP_JMP, back.t1 = cont;
+                PUSH(f->blocks[nb].ins, f->blocks[nb].n, back);
+                continue;
+            }
+            MAPV(in.dst);
+            if (in.t1 >= 0) in.t1 = bmap[in.t1];
+            if (in.t2 >= 0) in.t2 = bmap[in.t2];
+            if (in.nargs) {
+                int *args = xalloc(sizeof(int) * (size_t)in.nargs);
+                for (int a = 0; a < in.nargs; a++) args[a] = vmap[in.args[a]];
+                in.args = args;
+            }
+#undef MAPV
+            PUSH(f->blocks[nb].ins, f->blocks[nb].n, in);
+        }
+    }
+
+    // layout: the copied blocks and the continuation follow the calling block
+    int *order = xalloc(sizeof(int) * (size_t)(f->norder + g->norder + 2) * 2), n = 0;
+    for (int k = 0; k < f->norder; k++) {
+        order[n++] = f->order[k];
+        if (f->order[k] != bi) continue;
+        for (int j = 0; j < g->norder; j++) order[n++] = bmap[g->order[j]];
+        order[n++] = cont;
+    }
+    f->order = NULL, f->norder = 0;
+    for (int k = 0; k < n; k++) PUSH(f->order, f->norder, order[k]);
+    free(order);
+
+    // loops: the caller's loops that ended at (or were entered from) the split block now
+    // do so at its second half; the callee's loops come along, innermost first
+    for (int l = 0; l < f->nloops; l++) {
+        if (f->loops[l].last == bi) f->loops[l].last = cont;
+        if (f->loops[l].pre == bi) f->loops[l].pre = cont;
+    }
+    LoopInfo *loops = NULL;
+    int nloops = 0;
+    for (int l = 0; l < g->nloops; l++) {
+        LoopInfo li = g->loops[l];
+        if (bmap[li.pre] < 0 || bmap[li.first] < 0 || bmap[li.last] < 0) continue;
+        li.pre = bmap[li.pre], li.first = bmap[li.first], li.last = bmap[li.last];
+        PUSH(loops, nloops, li);
+    }
+    for (int l = 0; l < f->nloops; l++) PUSH(loops, nloops, f->loops[l]);
+    f->loops = loops, f->nloops = nloops;
+    free(vmap);
+    free(smap);
+    free(bmap);
+    return cont;
+}
+
+static void inline_into(int fid) {
+    Module *M = &g_mod;
+    Func *f = M->funcs[fid];
+    f->inline_state = 1;
+    for (int i = 0; i < f->nrefs; i++)
+        if (M->funcs[f->refs[i]]->inline_state == 0) inline_into(f->refs[i]);
+
+    bool recursive = false;
+    int original = f->nblocks; // copied bodies are not scanned again
+    for (int start = 0; start < original; start++) {
+        int bi = start;
+        for (int ii = 0; ii < f->blocks[bi].n; ii++) {
+            Ins *in = &f->blocks[bi].ins[ii];
+            if (in->op != OP_CALL) continue;
+            if (in->fn == fid) {
+                recursive = true;
+                continue;
+            }
+            Func *g = M->funcs[in->fn];
+            if (g_no_inline || g->inline_state != 2 || !g->inline_ok || func_size(f) > INLINE_MAX_CALLER) continue;
+            bi = inline_call(f, bi, ii, g);
+            ii = -1; // carry on in the continuation block
+        }
+    }
+    int size = func_size(f);
+    f->inline_ok = !recursive && (size <= INLINE_MAX_INS || (call_sites[fid] == 1 && size <= INLINE_MAX_SINGLE));
+    f->inline_state = 2;
+}
+
+// After inlining, find out again which functions are still called at all.
+static void rebuild_refs(Func *f) {
+    f->refs = NULL, f->nrefs = 0;
+    for (int k = 0; k < f->norder; k++) {
+        Block *b = &f->blocks[f->order[k]];
+        for (int i = 0; i < b->n; i++) {
+            int fn = b->ins[i].op == OP_CALL || b->ins[i].op == OP_FNADDR ? b->ins[i].fn : -1;
+            bool have = fn < 0;
+            for (int j = 0; j < f->nrefs && !have; j++) have = f->refs[j] == fn;
+            if (!have) PUSH(f->refs, f->nrefs, fn);
+        }
+    }
 }
 
 void backend_run(bool want_asm) {
@@ -1389,6 +1611,28 @@ void backend_run(bool want_asm) {
     do {                                                          \
         if ((f) >= 0 && !M->funcs[f]->reachable) M->funcs[f]->reachable = true, stack[sp++] = (f); \
     } while (0)
+    ROOT(M->main_fn);
+    ROOT(M->exit_fn);
+    for (int i = 0; i < M->ndrelocs; i++) ROOT(M->drelocs[i].target_fn);
+    while (sp) {
+        Func *f = M->funcs[stack[--sp]];
+        for (int i = 0; i < f->nrefs; i++) ROOT(f->refs[i]);
+    }
+    // inline, then work out again what is still reachable: fully inlined functions disappear
+    call_sites = xalloc(sizeof(int) * (size_t)(M->nfuncs + 1));
+    for (int i = 0; i < M->nfuncs; i++) {
+        Func *f = M->funcs[i];
+        if (!f->reachable) continue;
+        for (int k = 0; k < f->norder; k++)
+            for (int j = 0; j < f->blocks[f->order[k]].n; j++)
+                if (f->blocks[f->order[k]].ins[j].op == OP_CALL) call_sites[f->blocks[f->order[k]].ins[j].fn]++;
+    }
+    for (int i = 0; i < M->nfuncs; i++)
+        if (M->funcs[i]->reachable && M->funcs[i]->inline_state == 0) inline_into(i);
+    for (int i = 0; i < M->nfuncs; i++) {
+        if (M->funcs[i]->reachable) rebuild_refs(M->funcs[i]);
+        M->funcs[i]->reachable = false;
+    }
     ROOT(M->main_fn);
     ROOT(M->exit_fn);
     for (int i = 0; i < M->ndrelocs; i++) ROOT(M->drelocs[i].target_fn);
