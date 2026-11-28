@@ -20,7 +20,7 @@ int g_target_os;
 
 // ---------------------------------------------------------------- types
 
-typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_STRUCT, TY_FN } TypeKind;
+typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_STRUCT, TY_FN, TY_SLICE } TypeKind;
 
 typedef struct Type Type;
 
@@ -34,20 +34,21 @@ struct Type {
     TypeKind kind;
     int bits;  // TY_INT, TY_FLOAT
     bool sign; // TY_INT
-    Type *elem;  // TY_PTR, TY_ARRAY
+    Type *elem;  // TY_PTR, TY_ARRAY, TY_SLICE
     int64_t len; // TY_ARRAY
     // TY_STRUCT
     const char *name;
     Decl *decl;
     Field *fields;
     int nfields;
-    bool fields_done, laid_out, computing;
+    bool fields_done, fields_busy, laid_out, computing;
+    Loc loc; // where an array type was written (for diagnostics)
     int64_t size, align;
     // TY_FN
     Type *ret;
     Type **params;
     int nparams;
-    Type *ptr_cache;
+    Type *ptr_cache, *slice_cache;
 };
 
 typedef struct {
@@ -64,6 +65,10 @@ typedef struct Var {
     int reg; // home vreg when in_reg
     Mem m;   // home memory otherwise
     bool mut;
+    // A local slice whose address is never taken keeps a copy of its two
+    // words in vregs, so indexing it does not reload them from memory.
+    bool sl_cached;
+    int sl_ptr, sl_len;
     struct Var *next;
 } Var;
 
@@ -98,6 +103,8 @@ typedef struct {
     bool is_var; // VK_REG: the vreg is a variable's home, not a fresh temporary
     bool lvalue; // VK_MEM: refers to an existing object (copy before giving away)
     bool mut;    // VK_MEM: that object is assignable
+    bool parts;  // VK_MEM slice: its pointer and length are also in these vregs
+    int part_ptr, part_len;
 } Val;
 
 typedef struct {
@@ -106,11 +113,12 @@ typedef struct {
     int reg;
     Mem m;
     bool mut;
+    bool slice_part; // the `len` or `ptr` of a slice (never assignable)
 } Place;
 
 #define NOMEM ((Mem){-1, -1, 1, 0, -1, -1})
 
-static Map types, fns, globals, consts, enum_vals;
+static Map types, fns, globals, consts, enum_vals, aliases, enum_decls;
 static Fn **fn_list;
 static int nfn_list;
 
@@ -127,6 +135,7 @@ static Type *fn_ret;
 static int sret_reg;
 static int loop_depth, defer_depth;
 static Map addr_taken;
+static Map addr_direct; // locals whose own storage is exposed: `&x`, `&x.f` (but not `&x[i]`)
 static Loc cur_loc; // source position of the statement being compiled
 
 static Type *new_type(TypeKind k) {
@@ -158,7 +167,17 @@ static Type *array_of(Type *t, int64_t n) {
     return a;
 }
 
-static bool is_agg(Type *t) { return t->kind == TY_STRUCT || t->kind == TY_ARRAY; }
+// []T: a pointer and a length, two words that are copied around like a small struct.
+static Type *slice_of(Type *t) {
+    if (!t->slice_cache) {
+        t->slice_cache = new_type(TY_SLICE);
+        t->slice_cache->elem = t;
+    }
+    return t->slice_cache;
+}
+
+static bool is_agg(Type *t) { return t->kind == TY_STRUCT || t->kind == TY_ARRAY || t->kind == TY_SLICE; }
+static bool is_byte(Type *t) { return t->kind == TY_INT && t->bits == 8; }
 static bool is_ptrlike(Type *t) { return t->kind == TY_PTR || t->kind == TY_FN; }
 static int cls_of(Type *t) { return t->kind == TY_FLOAT ? CLS_XMM : CLS_GP; }
 static bool tsign(Type *t) { return t->kind == TY_INT && t->sign; }
@@ -169,7 +188,8 @@ static bool type_eq(Type *a, Type *b) {
     switch (a->kind) {
     case TY_INT: return a->bits == b->bits && a->sign == b->sign;
     case TY_FLOAT: return a->bits == b->bits;
-    case TY_PTR: return type_eq(a->elem, b->elem);
+    case TY_PTR:
+    case TY_SLICE: return type_eq(a->elem, b->elem);
     case TY_ARRAY: return a->len == b->len && type_eq(a->elem, b->elem);
     case TY_FN:
         if (a->nparams != b->nparams || !type_eq(a->ret, b->ret)) return false;
@@ -196,6 +216,10 @@ static void type_str_sb(StrBuf *sb, Type *t) {
         type_str_sb(sb, t->elem);
         break;
     case TY_STRUCT: sb_puts(sb, t->name); break;
+    case TY_SLICE:
+        sb_puts(sb, "[]");
+        type_str_sb(sb, t->elem);
+        break;
     case TY_FN:
         sb_puts(sb, "fn(");
         for (int i = 0; i < t->nparams; i++) {
@@ -219,11 +243,17 @@ static const char *type_str(Type *t) {
 
 typedef struct CV CV;
 static Type *resolve(TypeExpr *te);
+static Type *resolve_alias(Decl *d);
 static bool const_eval(Expr *e, CV *out);
+static double int_to_fconst(Type *t, int64_t v, bool is_unsigned);
 
 static void ensure_fields(Type *t) {
-    if (t->fields_done) return;
-    t->fields_done = true;
+    if (t->fields_done) {
+        if (t->fields_busy) // e.g. struct S { a: [sizeof(S)]u8 }
+            error_at(t->decl->loc, "the layout of struct `%s` depends on its own size", t->name);
+        return;
+    }
+    t->fields_done = t->fields_busy = true;
     Decl *d = t->decl;
     t->nfields = d->nparams;
     t->fields = xalloc(sizeof(Field) * (size_t)d->nparams);
@@ -236,13 +266,16 @@ static void ensure_fields(Type *t) {
         if (t->fields[i].ty->kind == TY_VOID)
             error_at(d->params[i].loc, "field `%s` cannot have type `void`", d->params[i].name);
     }
+    t->fields_busy = false;
 }
 
+#define MAX_OBJECT 0x7fffffffLL // displacements are 32-bit, so no object may be larger
 static int64_t type_size(Type *t);
 
 static int64_t type_align(Type *t) {
     switch (t->kind) {
     case TY_ARRAY: return type_align(t->elem);
+    case TY_SLICE: return 8;
     case TY_STRUCT:
         type_size(t);
         return t->align;
@@ -258,7 +291,15 @@ static int64_t type_size(Type *t) {
     case TY_FLOAT: return t->bits / 8;
     case TY_PTR:
     case TY_FN: return 8;
-    case TY_ARRAY: return t->len * type_size(t->elem);
+    case TY_SLICE: return 16; // { ptr, len }
+    case TY_ARRAY: {
+        int64_t es = type_size(t->elem);
+        if (es && t->len > MAX_OBJECT / es) {
+            if (t->loc.file) error_at(t->loc, "array type is too large: objects are limited to 2 GiB");
+            fatal("array type is too large: objects are limited to 2 GiB");
+        }
+        return t->len * es;
+    }
     case TY_STRUCT:
         if (!t->laid_out) {
             ensure_fields(t);
@@ -273,6 +314,7 @@ static int64_t type_size(Type *t) {
                 off += type_size(t->fields[i].ty);
                 if (a > al) al = a;
             }
+            if (off > MAX_OBJECT) error_at(t->decl->loc, "struct `%s` is too large: objects are limited to 2 GiB", t->name);
             t->size = (off + al - 1) / al * al;
             t->align = al;
             t->computing = false;
@@ -376,7 +418,7 @@ static bool const_eval(Expr *e, CV *out) {
             int64_t v = a.kind == 1 ? (int64_t)a.f : a.i;
             *out = (CV){0, wrap_int(t, v), 0};
         } else if (t->kind == TY_FLOAT) {
-            double f = a.kind == 1 ? a.f : (double)a.i;
+            double f = a.kind == 1 ? a.f : int_to_fconst(t, a.i, false);
             *out = (CV){1, 0, t->bits == 32 ? (double)(float)f : f};
         } else if (t->kind == TY_BOOL && a.kind != 1) {
             *out = (CV){2, a.i != 0, 0};
@@ -483,20 +525,53 @@ static bool is_const_expr(Expr *e) {
     }
 }
 
+// `type Name = T;` Aliases are resolved on first use, so they can refer to
+// each other and to structs in any order.
+static Type *resolve_alias(Decl *d) {
+    Type *t = map_get(&types, d->name);
+    if (t) return t;
+    if (d->evaluating) error_at(d->loc, "type alias `%s` is defined in terms of itself", d->name);
+    d->evaluating++;
+    t = resolve(d->tex);
+    d->evaluating--;
+    map_put(&types, d->name, t);
+    // an alias of an enum also names its members: `type C = Color;` gives `C.Red`
+    Decl *en = d->tex->kind == TE_NAME ? map_get(&enum_decls, d->tex->name) : NULL;
+    if (en) {
+        map_put(&enum_decls, d->name, en);
+        for (int j = 0; j < en->nmembers; j++)
+            map_put(&enum_vals, sfmt("%s.%s", d->name, en->members[j]),
+                    map_get(&enum_vals, sfmt("%s.%s", en->name, en->members[j])));
+    }
+    return t;
+}
+
 static Type *resolve(TypeExpr *te) {
     switch (te->kind) {
     case TE_NAME: {
         Type *t = map_get(&types, te->name);
-        if (!t) error_at(te->loc, "unknown type `%s`", te->name);
+        if (!t) {
+            Decl *al = map_get(&aliases, te->name);
+            if (al) return resolve_alias(al);
+            error_at(te->loc, "unknown type `%s`", te->name);
+        }
         return t;
     }
     case TE_PTR: return ptr_to(resolve(te->elem));
+    case TE_SLICE: {
+        Type *el = resolve(te->elem);
+        if (el->kind == TY_VOID) error_at(te->loc, "slice element type cannot be `void`");
+        return slice_of(el);
+    }
     case TE_ARRAY: {
         int64_t n = const_int(te->len, "array length");
         if (n < 0) error_at(te->loc, "array length cannot be negative");
         Type *el = resolve(te->elem);
         if (el->kind == TY_VOID) error_at(te->loc, "array element type cannot be `void`");
-        return array_of(el, n);
+        if (n > MAX_OBJECT) error_at(te->loc, "array type is too large: objects are limited to 2 GiB");
+        Type *arr = array_of(el, n);
+        arr->loc = te->loc;
+        return arr;
     }
     case TE_FN: {
         Type *t = new_type(TY_FN);
@@ -563,8 +638,50 @@ static int new_block(void) {
 
 static void start_block(int b);
 
+// Bounds checks that are known to have passed on the straight-line path
+// leading to the current instruction: (index vreg, length) pairs. A repeated
+// `a[i]` is then checked once. Entries die when one of their vregs is
+// redefined and when control flow merges (start_block).
+typedef struct {
+    int idx;         // vreg
+    int len_reg;     // vreg, or -1 when the length is the constant len_imm
+    int64_t len_imm;
+} Checked;
+static Checked checked[8];
+static int nchecked;
+static bool keep_checked; // start_block: the new block continues a passed check
+
+// What a loop guarantees about a variable inside its body: 0 <= i < hi, where
+// hi is a constant or the length vreg of a slice variable that the body does
+// not assign. Indexing with i then needs no check when the length is at
+// least hi. `for i in a..b` gives this for the whole body; `while i < b`
+// gives it until the body changes i (see while_fact).
+typedef struct RangeFact {
+    int reg;
+    bool hi_is_imm;
+    int64_t hi_imm;
+    int hi_reg;
+    struct RangeFact *next;
+} RangeFact;
+static RangeFact *range_facts;
+
+static void forget_checks(int reg) {
+    int n = 0;
+    for (int i = 0; i < nchecked; i++)
+        if (checked[i].idx != reg && checked[i].len_reg != reg) checked[n++] = checked[i];
+    nchecked = n;
+}
+
+// vreg `reg` is about to change: what was known about its value is gone.
+static void redefined(int reg) {
+    if (nchecked) forget_checks(reg);
+    for (RangeFact *f = range_facts; f; f = f->next)
+        if (f->reg == reg) f->reg = -1;
+}
+
 static Ins *emit(Ins i) {
     if (terminated) start_block(new_block()); // unreachable code still gets type-checked
+    if (i.dst >= 0) redefined(i.dst);
     Block *b = &F->blocks[cur];
     i.file = cur_loc.file;
     i.line = cur_loc.line;
@@ -586,6 +703,7 @@ static void start_block(int b) {
     PUSH(F->order, F->norder, b);
     cur = b;
     terminated = false;
+    if (!keep_checked) nchecked = 0;
 }
 
 // Can control reach the end of the block being built?
@@ -610,6 +728,12 @@ static bool cur_reachable(void) {
 
 static Val v_void(void) { return (Val){.ty = ty_void, .k = VK_VOID}; }
 static Val v_imm(Type *t, int64_t v) { return (Val){.ty = t, .k = VK_IMM, .imm = wrap_int(t, v)}; }
+// An integer constant as a float constant of type `t`, rounded once (not via f64 for f32).
+static double int_to_fconst(Type *t, int64_t v, bool is_unsigned) {
+    if (t->bits == 32) return is_unsigned ? (double)(float)(uint64_t)v : (double)(float)v;
+    return is_unsigned ? (double)(uint64_t)v : (double)v;
+}
+
 static Val v_fimm(Type *t, double d) { return (Val){.ty = t, .k = VK_FIMM, .fimm = t->bits == 32 ? (double)(float)d : d}; }
 static Val v_reg(Type *t, int r) { return (Val){.ty = t, .k = VK_REG, .reg = r}; }
 static Val v_mem(Type *t, Mem m, bool lvalue, bool mut) {
@@ -645,8 +769,10 @@ static bool last_def_is(int reg) {
 static void assign_reg(int dst, Val v) {
     if (v.k == VK_IMM) INS(.op = OP_IMM, .dst = dst, .imm = v.imm);
     else if (v.k == VK_FIMM) INS(.op = OP_FIMM, .dst = dst, .fimm = v.fimm, .size = (uint8_t)(v.ty->bits / 8));
-    else if (!v.is_var && last_def_is(v.reg)) F->blocks[cur].ins[F->blocks[cur].n - 1].dst = dst;
-    else if (v.reg != dst) INS(.op = OP_MOV, .dst = dst, .a = v.reg);
+    else if (!v.is_var && last_def_is(v.reg)) {
+        F->blocks[cur].ins[F->blocks[cur].n - 1].dst = dst;
+        redefined(dst);
+    } else if (v.reg != dst) INS(.op = OP_MOV, .dst = dst, .a = v.reg);
 }
 
 // A value that stays valid even if the variable it came from changes.
@@ -760,6 +886,42 @@ static Var *declare_var(const char *name, Type *ty, bool mut) {
     return v;
 }
 
+// The two words of a slice variable, kept in vregs (see Var.sl_cached).
+static void reload_slice(Var *v) {
+    if (!v->sl_cached) return;
+    Mem lm = v->m;
+    lm.disp += 8;
+    INS(.op = OP_LOAD, .dst = v->sl_ptr, .m = v->m, .size = 8);
+    INS(.op = OP_LOAD, .dst = v->sl_len, .m = lm, .size = 8);
+}
+
+// Call after the memory of slice variable `v` was written with `val` (or with
+// something unknown when `val` is NULL).
+static void slice_written(Var *v, Val *val) {
+    if (v->ty->kind != TY_SLICE) return;
+    if (!v->sl_cached) {
+        if (map_get(&addr_direct, v->name)) return; // can change behind our back
+        v->sl_cached = true;
+        v->sl_ptr = new_vreg(CLS_GP);
+        v->sl_len = new_vreg(CLS_GP);
+    }
+    if (val && val->parts) {
+        INS(.op = OP_MOV, .dst = v->sl_ptr, .a = val->part_ptr);
+        INS(.op = OP_MOV, .dst = v->sl_len, .a = val->part_len);
+    } else {
+        reload_slice(v);
+    }
+}
+
+// The local slice variable named by `e`, if its words are available in vregs.
+static Var *slice_var(Expr *e) {
+    if (e->kind != E_IDENT) return NULL;
+    for (Scope *s = scope; s; s = s->parent)
+        for (Var *v = s->vars; v; v = v->next)
+            if (strcmp(v->name, e->str) == 0) return v->sl_cached ? v : NULL;
+    return NULL;
+}
+
 // Does a local called `name` of type `ty` need to live in memory?
 static bool needs_memory(const char *name, Type *ty) { return is_agg(ty) || map_get(&addr_taken, name); }
 
@@ -779,6 +941,9 @@ static void add_ref(int fn) {
 
 static Val gen_expr(Expr *e, Type *hint);
 static Place gen_place(Expr *e);
+static bool gen_field(Expr *e, Place *p, Val *v);
+static Val gen_slice(Expr *e);
+static Expr *addr_of_index; // the `a[i]` whose address is being taken by the enclosing `&`
 static void gen_stmt(Stmt *s);
 static void gen_branch(Expr *e, int bt, int bf);
 
@@ -788,13 +953,249 @@ static bool ptr_compatible(Type *from, Type *to) {
     return from->elem->kind == TY_ARRAY && type_eq(from->elem->elem, to->elem); // *[N]T -> *T
 }
 
+// Build a slice value { ptr, len } in a fresh temporary.
+static Val make_slice(Type *st, Val ptr, Val len) {
+    Mem tmp = NOMEM, lm;
+    tmp.slot = new_slot(16, 8);
+    lm = tmp;
+    lm.disp += 8;
+    ptr.ty = ptr_to(st->elem);
+    len.ty = ty_i64;
+    int pr = val_reg(ptr), lr = val_reg(len);
+    INS(.op = OP_STORE, .m = tmp, .a = pr, .size = 8);
+    if (len.k == VK_IMM && fits32(len.imm)) INS(.op = OP_STORE, .m = lm, .b_imm = true, .imm = len.imm, .size = 8);
+    else INS(.op = OP_STORE, .m = lm, .a = lr, .size = 8);
+    Val v = v_mem(st, tmp, false, false);
+    v.parts = true;
+    v.part_ptr = pr;
+    v.part_len = lr;
+    return v;
+}
+
 static Val coerce(Val v, Type *to, Loc loc, const char *what) {
     if (type_eq(v.ty, to)) return v;
     if (ptr_compatible(v.ty, to)) {
         v.ty = to;
         return v;
     }
-    error_at(loc, "type mismatch in %s: expected `%s`, found `%s`", what, type_str(to), type_str(v.ty));
+    Type *from = v.ty;
+    if (to->kind == TY_SLICE && from->kind == TY_PTR && from->elem->kind == TY_ARRAY && type_eq(from->elem->elem, to->elem))
+        return make_slice(to, v, v_imm(ty_i64, from->elem->len)); // *[N]T -> []T
+    const char *note = "";
+    if (to->kind == TY_SLICE && from->kind == TY_ARRAY && type_eq(from->elem, to->elem))
+        note = " (take a slice of the array with `a[..]` or `&a`)";
+    else if (to->kind == TY_SLICE && from->kind == TY_PTR && type_eq(from->elem, to->elem))
+        note = " (a pointer has no length; slice it with `p[lo..hi]`)";
+    else if (to->kind == TY_PTR && from->kind == TY_SLICE && type_eq(from->elem, to->elem))
+        note = " (use `.ptr` to get the pointer of a slice)";
+    else if (to->kind == TY_ARRAY && from->kind == TY_SLICE)
+        note = " (a slice does not convert to an array)";
+    error_at(loc, "type mismatch in %s: expected `%s`, found `%s`%s", what, type_str(to), type_str(from), note);
+}
+
+// ---------------------------------------------------------------- run-time checks
+//
+// A failed bounds check or `assert` leaves the normal flow through a small
+// "stub" block that records what went wrong and jumps to a per-function
+// "tail" block, which calls the runtime (std/core: rt_index_fail and friends)
+// and never returns. Stubs and tails contain no instruction that clobbers
+// registers on the normal path, and wherever it costs nothing they are laid
+// out away from the hot code so a passing check is one compare and one
+// branch that is not taken.
+//
+// Without the runtime (--no-std) there is nothing to call: the stub records a
+// fixed message and the tail writes it to stderr and exits with status 1,
+// using raw system calls.
+
+bool g_unchecked;
+
+enum { FAIL_INDEX, FAIL_SLICE, FAIL_ASSERT, NFAIL };
+static bool have_rt;         // the runtime's failure handlers exist
+static Fn *fail_fns[NFAIL];
+static Var *fail_vars[4];    // rt_fail_a, rt_fail_b, rt_fail_c, rt_fail_line
+static int raw_fail_sym = -1; // --no-std: { message pointer, length }
+static int fail_tail[NFAIL]; // per function: the tail block of each kind, or -1
+static const char *fail_file;
+static int *cold_fn, ncold_fn;     // stubs to place at the end of the function
+static int *cold_loop, ncold_loop; // stubs to place next to the innermost loop
+
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// A length that still sits in memory is described by a VK_MEM value of type i64.
+static Val len_val(Val len) {
+    if (len.k != VK_MEM) return len;
+    int r = new_vreg(CLS_GP);
+    INS(.op = OP_LOAD, .dst = r, .m = len.m, .size = 8);
+    return v_reg(ty_i64, r);
+}
+
+static void store_i64(Mem m, Val v) {
+    v = len_val(v);
+    if (v.k == VK_IMM && fits32(v.imm)) INS(.op = OP_STORE, .m = m, .b_imm = true, .imm = v.imm, .size = 8);
+    else INS(.op = OP_STORE, .m = m, .a = val_reg(v), .size = 8);
+}
+
+// Fill the failure stub `stub` and queue or place it. With `at_end` it goes to
+// the end of the function, with `near_loop` next to the innermost loop,
+// otherwise right here.
+
+// The line number a failed run-time check reports. MAGNESIUM_FIXED_LINES=1 makes it 0, so two
+// builds of sources that differ only in layout (see tests/check_mgfmt.sh) are byte-identical.
+static int fail_line(Loc loc) { return getenv("MAGNESIUM_FIXED_LINES") ? 0 : loc.line; }
+
+static void fail_stub(int stub, int kind, Val *vals, int nvals, Loc loc, bool at_end, bool near_loop) {
+    int k = have_rt ? kind : 0;
+    if (fail_tail[k] < 0) {
+        fail_tail[k] = new_block();
+        F->blocks[fail_tail[k]].depth = 0;
+        fail_file = loc.file;
+    }
+    F->blocks[stub].depth = 0;
+    int saved_cur = cur;
+    bool saved_term = terminated;
+    if (at_end) PUSH(cold_fn, ncold_fn, stub);
+    else if (near_loop) PUSH(cold_loop, ncold_loop, stub);
+    else PUSH(F->order, F->norder, stub);
+    cur = stub;
+    terminated = false;
+    if (have_rt) {
+        for (int i = 0; i < nvals; i++) store_i64(fail_vars[i]->m, vals[i]);
+        store_i64(fail_vars[3]->m, v_imm(ty_i64, fail_line(loc)));
+    } else {
+        static const char *const what[NFAIL] = {"index out of range", "slice bounds out of range", "assertion failed"};
+        const char *msg = sfmt("panic: %s at %s:%d\n", what[kind], base_name(loc.file), fail_line(loc));
+        if (raw_fail_sym < 0) raw_fail_sym = add_sym("__panic_message", SEC_BSS, 16, 8, NULL);
+        Mem sm = NOMEM, gm = NOMEM;
+        sm.sym = str_sym(msg, (int)strlen(msg));
+        gm.sym = raw_fail_sym;
+        INS(.op = OP_STORE, .m = gm, .a = mem_addr(sm), .size = 8);
+        gm.disp = 8;
+        store_i64(gm, v_imm(ty_i64, (int64_t)strlen(msg)));
+    }
+    INS(.op = OP_JMP, .t1 = fail_tail[k]);
+    cur = saved_cur;
+    terminated = saved_term;
+}
+
+// The tails, emitted once the function body is complete.
+static void gen_fail_tails(void) {
+    for (int i = 0; i < ncold_fn; i++) PUSH(F->order, F->norder, cold_fn[i]);
+    ncold_fn = 0;
+    for (int k = 0; k < NFAIL; k++) {
+        if (fail_tail[k] < 0) continue;
+        PUSH(F->order, F->norder, fail_tail[k]);
+        cur = fail_tail[k];
+        terminated = false;
+        if (have_rt) {
+            const char *file = base_name(fail_file);
+            Mem sm = NOMEM;
+            sm.sym = str_sym(file, (int)strlen(file));
+            int *args = xalloc(sizeof(int));
+            args[0] = mem_addr(sm);
+            add_ref(fail_fns[k]->id);
+            INS(.op = OP_CALL, .fn = fail_fns[k]->id, .args = args, .nargs = 1);
+        } else { // write(2, message, length); exit(1)
+            bool mac = g_target_os == OS_MACOS;
+            Mem gm = NOMEM;
+            gm.sym = raw_fail_sym;
+            int *wa = xalloc(sizeof(int) * 4), *ea = xalloc(sizeof(int) * 2);
+            wa[0] = val_reg(v_imm(ty_i64, mac ? 0x2000004 : 1));
+            wa[1] = val_reg(v_imm(ty_i64, 2));
+            wa[2] = new_vreg(CLS_GP);
+            INS(.op = OP_LOAD, .dst = wa[2], .m = gm, .size = 8);
+            gm.disp = 8;
+            wa[3] = new_vreg(CLS_GP);
+            INS(.op = OP_LOAD, .dst = wa[3], .m = gm, .size = 8);
+            INS(.op = OP_SYSCALL, .dst = new_vreg(CLS_GP), .args = wa, .nargs = 4);
+            ea[0] = val_reg(v_imm(ty_i64, mac ? 0x2000001 : 231));
+            ea[1] = val_reg(v_imm(ty_i64, 1));
+            INS(.op = OP_SYSCALL, .dst = new_vreg(CLS_GP), .args = ea, .nargs = 2);
+        }
+        INS(.op = OP_JMP, .t1 = fail_tail[k]); // not reached: the handler does not return
+        terminated = true;
+        fail_tail[k] = -1;
+    }
+}
+
+// Place the stubs queued since `mark` at position `at` of the block layout
+// (-1: at the end). They sit just outside the loop that contains the checks.
+static void place_loop_stubs(int mark, int at) {
+    int n = ncold_loop - mark;
+    if (n <= 0) return;
+    int old = F->norder;
+    if (at < 0 || at > old) at = old;
+    for (int i = 0; i < n; i++) PUSH(F->order, F->norder, 0);
+    memmove(&F->order[at + n], &F->order[at], sizeof(int) * (size_t)(old - at));
+    memcpy(&F->order[at], &cold_loop[mark], sizeof(int) * (size_t)n);
+    ncold_loop = mark;
+}
+
+static int flip_cc(int cc);
+
+// Carry on only if `a cc b`; otherwise fail with `kind`, reporting `vals`.
+// `a` and `b` are integers (b may still be in memory); not both constant.
+static void guard(Val a, int cc, Val b, int kind, Val *vals, int nvals, Loc loc) {
+    b = len_val(b);
+    if (a.k == VK_IMM) {
+        Val t = a;
+        a = b;
+        b = t;
+        cc = flip_cc(cc);
+    }
+    int ok = new_block(), stub = new_block();
+    if (b.k == VK_IMM && fits32(b.imm))
+        INS(.op = OP_BR, .cc = (uint8_t)cc, .a = val_reg(a), .b_imm = true, .imm = b.imm, .t1 = ok, .t2 = stub);
+    else INS(.op = OP_BR, .cc = (uint8_t)cc, .a = val_reg(a), .b = val_reg(b), .t1 = ok, .t2 = stub);
+    terminated = true;
+    // Where does the stub go? Whatever it reads stays alive (holds a register,
+    // or gets spilled) all the way to it. Constants can be reported from the
+    // end of the function at no cost. Inside a loop the stub goes just outside
+    // the loop, so that the check itself falls through when it passes.
+    // Elsewhere it stays right here and a passing check jumps over it.
+    bool consts = true;
+    for (int i = 0; i < nvals; i++)
+        if (vals[i].k != VK_IMM) consts = false;
+    if (!have_rt) consts = true; // the fixed message needs no values
+    keep_checked = true;
+    fail_stub(stub, kind, vals, nvals, loc, consts, loop_depth > 0);
+    start_block(ok);
+    keep_checked = false;
+}
+
+static const char *int_str(Val v) {
+    return v.ty->kind == TY_INT && !v.ty->sign ? sfmt("%llu", (unsigned long long)v.imm) : sfmt("%lld", (long long)v.imm);
+}
+
+// `idx` must be below `len` (an i64: constant, vreg, or in memory when VK_MEM).
+// With `end_ok` it may also equal `len`: `&a[len]` is the address just past
+// the last element, a valid end pointer that is never read through `a`.
+static void index_check(Val idx, Val len, Loc loc, bool end_ok) {
+    if (idx.k == VK_IMM && (idx.imm < 0 || (len.k == VK_IMM && idx.imm >= len.imm + (end_ok ? 1 : 0)))) {
+        if (len.k == VK_IMM)
+            error_at(loc, "index %s is out of range for an array of length %lld", int_str(idx), (long long)len.imm);
+        error_at(loc, "index %s is out of range: an index cannot be negative", int_str(idx));
+    }
+    if (g_unchecked || (idx.k == VK_IMM && len.k == VK_IMM)) return;
+    if (idx.k == VK_REG)
+        for (RangeFact *f = range_facts; f; f = f->next)
+            if (f->reg == idx.reg && (len.k == VK_IMM ? f->hi_is_imm && f->hi_imm <= len.imm
+                                                      : len.k == VK_REG && !f->hi_is_imm && f->hi_reg == len.reg))
+                return; // the loop bounds already guarantee it
+    bool cacheable = idx.k == VK_REG && len.k != VK_MEM;
+    if (cacheable)
+        for (int i = 0; i < nchecked; i++)
+            if (checked[i].idx == idx.reg &&
+                (len.k == VK_IMM ? checked[i].len_reg < 0 && checked[i].len_imm == len.imm : checked[i].len_reg == len.reg))
+                return; // already checked on this path
+    Val vals[2] = {idx, len};
+    guard(idx, end_ok ? CC_BE : CC_B, len, FAIL_INDEX, vals, 2, loc); // unsigned: a negative index is a huge one
+    if (cacheable && !end_ok) {
+        if (nchecked == 8) memmove(checked, checked + 1, sizeof(Checked) * (size_t)--nchecked);
+        checked[nchecked++] = (Checked){idx.reg, len.k == VK_IMM ? -1 : len.reg, len.k == VK_IMM ? len.imm : 0};
+    }
 }
 
 // Re-establish the canonical form after an operation that can overflow a narrow integer.
@@ -833,7 +1234,7 @@ static Val gen_cast(Val v, Type *to, Loc loc) {
     }
     if ((fk == TY_INT || fk == TY_BOOL) && tk == TY_FLOAT) {
         bool u64 = fk == TY_INT && !from->sign && from->bits == 64;
-        if (v.k == VK_IMM) return v_fimm(to, u64 ? (double)(uint64_t)v.imm : (double)v.imm);
+        if (v.k == VK_IMM) return v_fimm(to, int_to_fconst(to, v.imm, u64));
         d = new_vreg(CLS_XMM);
         INS(.op = u64 ? OP_UI2F : OP_SI2F, .dst = d, .a = v.reg, .size = (uint8_t)(to->bits / 8));
         return v_reg(to, d);
@@ -842,9 +1243,14 @@ static Val gen_cast(Val v, Type *to, Loc loc) {
         bool u64 = !to->sign && to->bits == 64;
         if (v.k == VK_FIMM) {
             double f = v.fimm;
-            if (f != f) return v_imm(to, 0);
-            if (u64) return v_imm(to, f >= 18446744073709551616.0 || f < 0 ? 0 : (int64_t)(uint64_t)f);
-            return v_imm(to, f >= 9223372036854775808.0 || f < -9223372036854775808.0 ? 0 : (int64_t)f);
+            // Same result as the machine code: cvttsd2si yields INT64_MIN for NaN and out-of-range
+            // values, and the u64 path converts f - 2^63 and flips the top bit when f >= 2^63.
+            const double two63 = 9223372036854775808.0;
+            bool nan = f != f;
+            int64_t r;
+            if (u64 && !nan && f >= two63) r = (f - two63 >= two63 ? INT64_MIN : (int64_t)(f - two63)) ^ INT64_MIN;
+            else r = nan || f >= two63 || f < -two63 ? INT64_MIN : (int64_t)f;
+            return v_imm(to, r);
         }
         d = new_vreg(CLS_GP);
         INS(.op = u64 ? OP_F2UI : OP_F2SI, .dst = d, .a = v.reg, .size = (uint8_t)(from->bits / 8));
@@ -880,7 +1286,10 @@ static bool is_literalish(Expr *e, int depth) {
 }
 
 static Val int_literal(Loc loc, Type *hint, uint64_t mag, bool neg, bool is_char) {
-    if (hint && hint->kind == TY_FLOAT) return v_fimm(hint, neg ? -(double)mag : (double)mag);
+    if (hint && hint->kind == TY_FLOAT) {
+        double d = int_to_fconst(hint, (int64_t)mag, true);
+        return v_fimm(hint, neg ? -d : d);
+    }
     Type *t = hint && hint->kind == TY_INT ? hint : is_char ? ty_u8 : ty_i64;
     check_fits(loc, t, mag, neg);
     return v_imm(t, neg ? (int64_t)(0 - mag) : (int64_t)mag);
@@ -1311,6 +1720,10 @@ static int agg_arg(Val a) {
     return mem_addr(tmp);
 }
 
+// The name functions of a type are registered under: an alias of a struct
+// stands for the struct itself.
+static const char *type_name(Type *t, const char *written) { return t->kind == TY_STRUCT ? t->name : written; }
+
 static Fn *need_fn(const char *name, Loc loc) {
     Fn *f = map_get(&fns, name);
     if (!f) error_at(loc, "the runtime function `%s` is missing (is the standard library loaded?)", name);
@@ -1371,14 +1784,38 @@ static bool gen_builtin(Expr *e, const char *name, Val *out) {
             Val a = gen_expr(e->args[i], NULL);
             Loc loc = e->args[i]->loc;
             Type *t = a.ty;
-            if (t->kind == TY_PTR && t->elem->kind == TY_INT && t->elem->bits == 8) call_void1("print_str", val_reg(a), loc);
+            bool bytes = t->kind == TY_PTR && t->elem->kind == TY_INT && t->elem->bits == 8;
+            bool byte_array = t->kind == TY_PTR && t->elem->kind == TY_ARRAY && t->elem->elem->kind == TY_INT &&
+                              t->elem->elem->bits == 8; // &buf, where buf is a [N]u8 holding a C string
+            if (bytes || byte_array) call_void1("print_str", val_reg(a), loc);
             else if (t->kind == TY_INT) call_void1(t->sign ? "print_int" : "print_uint", val_reg(a), loc);
             else if (t->kind == TY_BOOL) call_void1("print_bool", val_reg(a), loc);
             else if (t->kind == TY_FLOAT) call_void1("print_float", val_reg(gen_cast(a, ty_f64, loc)), loc);
             else if (is_ptrlike(t)) call_void1("print_hex", val_reg(a), loc);
-            else error_at(loc, "cannot print a value of type `%s`", type_str(t));
+            else if (t->kind == TY_SLICE && is_byte(t->elem)) { // the bytes of a []u8
+                Fn *f = need_fn("print_bytes", loc);
+                int *args = xalloc(sizeof(int) * 2);
+                Mem lm = a.m;
+                lm.disp += 8;
+                args[0] = new_vreg(CLS_GP), args[1] = new_vreg(CLS_GP);
+                INS(.op = OP_LOAD, .dst = args[0], .m = a.m, .size = 8);
+                INS(.op = OP_LOAD, .dst = args[1], .m = lm, .size = 8);
+                add_ref(f->id);
+                INS(.op = OP_CALL, .fn = f->id, .args = args, .nargs = 2);
+            } else if (t->kind == TY_SLICE) {
+                error_at(loc, "cannot print a value of type `%s` (only `[]u8` prints as text; print the elements in a loop)",
+                         type_str(t));
+            } else error_at(loc, "cannot print a value of type `%s`", type_str(t));
         }
         if (name[5]) call_void1("print_char", val_reg(v_imm(ty_u8, '\n')), e->loc);
+        return true;
+    }
+    if (strcmp(name, "assert") == 0) { // always checked, also with --unchecked
+        if (e->nargs != 1) error_at(e->loc, "`assert` takes one argument, the condition");
+        int ok = new_block(), stub = new_block();
+        gen_branch(e->args[0], ok, stub);
+        fail_stub(stub, FAIL_ASSERT, NULL, 0, e->loc, true, false);
+        start_block(ok);
         return true;
     }
     return false;
@@ -1392,13 +1829,13 @@ static Val gen_call(Expr *e) {
     Val self = {0};
     int has_self = 0;
 
-    if (c->kind == E_IDENT && !find_var(c->str)) {
+    if (c->kind == E_IDENT && !find_var(c->str) && !map_get(&consts, c->str)) {
         direct = map_get(&fns, c->str);
         Val bv;
         if (!direct && gen_builtin(e, c->str, &bv)) return bv;
         if (!direct) error_at(c->loc, "undefined function `%s`", c->str);
     } else if (c->kind == E_FIELD && c->a->kind == E_IDENT && !find_var(c->a->str) && map_get(&types, c->a->str)) {
-        direct = map_get(&fns, sfmt("%s.%s", c->a->str, c->str)); // Type.function(...)
+        direct = map_get(&fns, sfmt("%s.%s", type_name(map_get(&types, c->a->str), c->a->str), c->str)); // Type.function(...)
         if (!direct) error_at(c->loc, "type `%s` has no function `%s`", c->a->str, c->str);
     } else if (c->kind == E_FIELD) {
         Val bv = gen_expr(c->a, NULL);
@@ -1486,7 +1923,10 @@ static Val gen_expr(Expr *e, Type *hint) {
     case E_STR: {
         Mem m = NOMEM;
         m.sym = str_sym(e->str, e->slen);
-        return v_reg(ptr_to(ty_u8), mem_addr(m));
+        Val p = v_reg(ptr_to(ty_u8), mem_addr(m));
+        // where a []u8 is wanted, the literal is one (without its terminating NUL)
+        if (hint && hint->kind == TY_SLICE && type_eq(hint->elem, ty_u8)) return make_slice(hint, p, v_imm(ty_i64, e->slen));
+        return p;
     }
     case E_UNDEF: error_at(e->loc, "`undefined` is only allowed as a variable initializer");
     case E_SIZEOF: {
@@ -1496,7 +1936,11 @@ static Val gen_expr(Expr *e, Type *hint) {
     }
     case E_IDENT: {
         Var *v = find_var(e->str);
-        if (v) return place_val((Place){.ty = v->ty, .is_reg = v->in_reg, .reg = v->reg, .m = v->m, .mut = v->mut}, e->loc);
+        if (v) {
+            Val r = place_val((Place){.ty = v->ty, .is_reg = v->in_reg, .reg = v->reg, .m = v->m, .mut = v->mut}, e->loc);
+            if (v->sl_cached) r.parts = true, r.part_ptr = v->sl_ptr, r.part_len = v->sl_len;
+            return r;
+        }
         Decl *c = map_get(&consts, e->str);
         if (c) {
             if (c->evaluating) error_at(c->loc, "constant `%s` is defined in terms of itself", c->name);
@@ -1561,6 +2005,7 @@ static Val gen_expr(Expr *e, Type *hint) {
                 Fn *f = map_get(&fns, e->a->str);
                 if (f) return fn_value(f);
             }
+            if (e->a->kind == E_INDEX) addr_of_index = e->a; // `&a[i]` may point one past the end
             Place p = gen_place(e->a);
             if (p.is_reg) fatal("internal error: address of a register variable");
             return v_reg(ptr_to(p.ty), mem_addr(p.m));
@@ -1573,18 +2018,26 @@ static Val gen_expr(Expr *e, Type *hint) {
         if (e->a->kind == E_IDENT && !find_var(e->a->str)) {
             int64_t *ev = map_get(&enum_vals, sfmt("%s.%s", e->a->str, e->str));
             if (ev) return v_imm(ty_i32, *ev);
-            if (map_get(&types, e->a->str)) {
-                Fn *f = map_get(&fns, sfmt("%s.%s", e->a->str, e->str)); // Type.function as a value
+            Type *nt = map_get(&types, e->a->str);
+            if (nt) {
+                Fn *f = map_get(&fns, sfmt("%s.%s", type_name(nt, e->a->str), e->str)); // Type.function as a value
                 if (f) return fn_value(f);
                 error_at(e->loc, "`%s` has no member `%s`", e->a->str, e->str);
             }
         }
-        return place_val(gen_place(e), e->loc);
+        {
+            Place fp;
+            Val fv;
+            return gen_field(e, &fp, &fv) ? place_val(fp, e->loc) : fv;
+        }
     case E_INDEX: return place_val(gen_place(e), e->loc);
+    case E_SLICE: return gen_slice(e);
     case E_CAST: {
         Type *to = resolve(e->tex);
         if (e->a->kind == E_INT && to->kind == TY_INT) return v_imm(to, (int64_t)e->a->ival); // literal: just wrap
-        Val v = gen_expr(e->a, NULL);
+        Val v = gen_expr(e->a, to->kind == TY_SLICE ? to : NULL);
+        if (to->kind == TY_SLICE && v.ty->kind == TY_PTR && v.ty->elem->kind == TY_ARRAY)
+            return coerce(v, to, e->loc, "cast"); // *[N]T as []T
         if (is_agg(v.ty) || is_agg(to) || to->kind == TY_VOID || v.ty->kind == TY_VOID) {
             if (type_eq(v.ty, to)) return v;
             error_at(e->loc, "cannot cast `%s` to `%s`", type_str(v.ty), type_str(to));
@@ -1654,6 +2107,128 @@ static void mem_index(Mem *m, Val idx, int64_t esz) {
     }
 }
 
+// `base.name`. Most fields are places (returns true, *p); the length of a
+// fixed array and the words of a slice held in vregs are plain values (*v).
+static bool gen_field(Expr *e, Place *p, Val *v) {
+    Var *sv = slice_var(e->a);
+    bool is_len = strcmp(e->str, "len") == 0;
+    if (sv && (is_len || strcmp(e->str, "ptr") == 0)) {
+        *v = is_len ? v_reg(ty_i64, sv->sl_len) : v_reg(ptr_to(sv->ty->elem), sv->sl_ptr);
+        v->is_var = true;
+        return false;
+    }
+    Val b = gen_expr(e->a, NULL);
+    Type *st = b.ty->kind == TY_PTR ? b.ty->elem : b.ty;
+    Mem m = NOMEM;
+    bool mut = true;
+    if (b.ty->kind == TY_PTR) m.base = val_reg(b);
+    else if (is_agg(b.ty)) m = b.m, mut = b.lvalue && b.mut;
+    if (st->kind == TY_ARRAY && is_len) {
+        *v = v_imm(ty_i64, st->len);
+        return false;
+    }
+    if (st->kind == TY_SLICE) { // read-only: a slice changes only as a whole
+        if (is_len) m.disp += 8;
+        else if (strcmp(e->str, "ptr") != 0)
+            error_at(e->loc, "a slice has no field `%s` (only `len` and `ptr`)", e->str);
+        *p = (Place){.ty = is_len ? ty_i64 : ptr_to(st->elem), .m = m, .mut = false, .slice_part = true};
+        return true;
+    }
+    if (st->kind != TY_STRUCT) error_at(e->loc, "type `%s` has no field `%s`", type_str(b.ty), e->str);
+    int fi = find_field(st, e->str);
+    if (fi < 0) error_at(e->loc, "struct `%s` has no field `%s`", st->name, e->str);
+    m.disp += (int32_t)st->fields[fi].offset;
+    *p = (Place){.ty = st->fields[fi].ty, .m = m, .mut = mut};
+    return true;
+}
+
+static int64_t slice_const(Val v, const char *what, Loc loc) { // a constant bound, checked to be sane
+    if (v.imm < 0) error_at(loc, "slice %s %lld is negative", what, (long long)v.imm);
+    return v.imm;
+}
+
+// base[lo..hi]: a slice of an array, of another slice, or of the memory behind a pointer.
+static Val gen_slice(Expr *e) {
+    Type *elem;
+    Mem bm = NOMEM, slice_m = NOMEM;
+    bool from_mem = false, raw = false;
+    Val len = {0};
+    Var *sv = slice_var(e->a);
+    if (sv) {
+        elem = sv->ty->elem;
+        bm.base = sv->sl_ptr;
+        len = v_reg(ty_i64, sv->sl_len);
+        len.is_var = true;
+    } else {
+        Val b = gen_expr(e->a, NULL);
+        Type *bt = b.ty;
+        if (bt->kind == TY_ARRAY) {
+            elem = bt->elem;
+            bm = b.m;
+            len = v_imm(ty_i64, bt->len);
+        } else if (bt->kind == TY_SLICE) {
+            elem = bt->elem;
+            slice_m = b.m;
+            from_mem = true;
+        } else if (bt->kind == TY_PTR && bt->elem->kind == TY_ARRAY) {
+            elem = bt->elem->elem;
+            bm.base = val_reg(b);
+            len = v_imm(ty_i64, bt->elem->len);
+        } else if (bt->kind == TY_PTR) {
+            if (bt->elem->kind == TY_VOID) error_at(e->loc, "cannot slice `*void`; cast it first");
+            if (!e->c) error_at(e->loc, "a pointer has no length: give the slice an end, `p[lo..hi]`");
+            elem = bt->elem;
+            bm.base = val_reg(b);
+            raw = true;
+        } else {
+            error_at(e->loc, "cannot slice a value of type `%s`", type_str(bt));
+        }
+    }
+    Val lo = e->b ? gen_expr(e->b, ty_i64) : v_imm(ty_i64, 0);
+    if (lo.ty->kind != TY_INT) error_at(e->b->loc, "slice bounds must be integers, found `%s`", type_str(lo.ty));
+    Val hi = {0};
+    if (e->c) {
+        hi = gen_expr(e->c, ty_i64);
+        if (hi.ty->kind != TY_INT) error_at(e->c->loc, "slice bounds must be integers, found `%s`", type_str(hi.ty));
+    }
+    if (from_mem) {
+        Mem lm = slice_m;
+        lm.disp += 8;
+        bm.base = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = bm.base, .m = slice_m, .size = 8);
+        int lr = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = lr, .m = lm, .size = 8);
+        len = v_reg(ty_i64, lr);
+    }
+    if (!e->c) hi = len;
+    if (lo.k == VK_IMM && !raw) slice_const(lo, "start", e->b ? e->b->loc : e->loc);
+    if (hi.k == VK_IMM && e->c && !raw) slice_const(hi, "end", e->c->loc);
+    Val vals[3] = {lo, hi, raw ? v_imm(ty_i64, -1) : len};
+    // lo <= hi <= len; two unsigned comparisons also rule out negative values
+    if (!raw && e->c) {
+        if (hi.k == VK_IMM && len.k == VK_IMM) {
+            if (hi.imm > len.imm)
+                error_at(e->c->loc, "slice end %lld is out of range for an array of length %lld", (long long)hi.imm,
+                         (long long)len.imm);
+        } else if (!g_unchecked) {
+            guard(hi, CC_BE, len, FAIL_SLICE, vals, 3, e->loc);
+        }
+    }
+    if (lo.k == VK_IMM && hi.k == VK_IMM) {
+        if (lo.imm > hi.imm)
+            error_at(e->loc, "slice start %lld is past its end %lld", (long long)lo.imm, (long long)hi.imm);
+    } else if (!(lo.k == VK_IMM && lo.imm == 0 && !raw) && !g_unchecked) {
+        // a raw pointer may be sliced at any offsets, as long as they are in order
+        guard(lo, raw ? CC_LE : CC_BE, hi, FAIL_SLICE, vals, 3, e->loc);
+    }
+    lo.ty = hi.ty = ty_i64;
+    Val n = int_arith(T_MINUS, ty_i64, hi, lo, e->loc);
+    mem_index(&bm, lo, type_size(elem));
+    int pr = new_vreg(CLS_GP);
+    INS(.op = OP_LEA, .dst = pr, .m = bm);
+    return make_slice(slice_of(elem), v_reg(ptr_to(elem), pr), n);
+}
+
 static Place gen_place(Expr *e) {
     switch (e->kind) {
     case E_IDENT: {
@@ -1674,41 +2249,62 @@ static Place gen_place(Expr *e) {
         }
         break;
     case E_INDEX: {
-        Val b = gen_expr(e->a, NULL);
-        Type *bt = b.ty, *elem;
-        Mem m = NOMEM;
-        bool mut = true;
-        if (bt->kind == TY_ARRAY) {
-            m = b.m;
-            elem = bt->elem;
-            mut = b.lvalue && b.mut; // temporaries are not assignable
-        } else if (bt->kind == TY_PTR && bt->elem->kind == TY_ARRAY) {
-            m.base = val_reg(b);
-            elem = bt->elem->elem;
-        } else if (bt->kind == TY_PTR) {
-            if (bt->elem->kind == TY_VOID) error_at(e->loc, "cannot index `*void`; cast it first");
-            m.base = val_reg(b);
-            elem = bt->elem;
+        Type *elem;
+        Mem m = NOMEM, slice_m = NOMEM;
+        bool mut = true, from_mem = false, end_ok = e == addr_of_index;
+        addr_of_index = NULL;
+        Val len = {0}; // the length to check against; none (ty == NULL) for raw pointers
+        Var *sv = slice_var(e->a);
+        if (sv) {
+            elem = sv->ty->elem;
+            m.base = sv->sl_ptr;
+            len = v_reg(ty_i64, sv->sl_len);
+            len.is_var = true;
         } else {
-            error_at(e->loc, "cannot index a value of type `%s`", type_str(bt));
+            Val b = gen_expr(e->a, NULL);
+            Type *bt = b.ty;
+            if (bt->kind == TY_ARRAY) {
+                m = b.m;
+                elem = bt->elem;
+                mut = b.lvalue && b.mut; // temporaries are not assignable
+                len = v_imm(ty_i64, bt->len);
+            } else if (bt->kind == TY_SLICE) {
+                elem = bt->elem;
+                slice_m = b.m; // its words are loaded after the index is known
+                from_mem = true;
+            } else if (bt->kind == TY_PTR && bt->elem->kind == TY_ARRAY) {
+                m.base = val_reg(b);
+                elem = bt->elem->elem;
+                len = v_imm(ty_i64, bt->elem->len);
+            } else if (bt->kind == TY_PTR) {
+                if (bt->elem->kind == TY_VOID) error_at(e->loc, "cannot index `*void`; cast it first");
+                m.base = val_reg(b);
+                elem = bt->elem;
+            } else {
+                error_at(e->loc, "cannot index a value of type `%s`", type_str(bt));
+            }
         }
         Val iv = gen_expr(e->b, ty_i64);
         if (iv.ty->kind != TY_INT) error_at(e->b->loc, "expected an integer index, found `%s`", type_str(iv.ty));
+        if (from_mem) {
+            Mem lm = slice_m;
+            lm.disp += 8;
+            len = (Val){.ty = ty_i64, .k = VK_MEM, .m = lm};
+        }
+        if (len.ty) index_check(iv, len, e->loc, end_ok);
+        if (from_mem) {
+            m.base = new_vreg(CLS_GP);
+            INS(.op = OP_LOAD, .dst = m.base, .m = slice_m, .size = 8);
+        }
         mem_index(&m, iv, type_size(elem));
         return (Place){.ty = elem, .m = m, .mut = mut};
     }
     case E_FIELD: {
-        Val b = gen_expr(e->a, NULL);
-        Type *st = b.ty->kind == TY_PTR ? b.ty->elem : b.ty;
-        if (st->kind != TY_STRUCT) error_at(e->loc, "type `%s` has no field `%s`", type_str(b.ty), e->str);
-        int fi = find_field(st, e->str);
-        if (fi < 0) error_at(e->loc, "struct `%s` has no field `%s`", st->name, e->str);
-        Mem m = NOMEM;
-        bool mut = true;
-        if (b.ty->kind == TY_PTR) m.base = val_reg(b);
-        else m = b.m, mut = b.lvalue && b.mut;
-        m.disp += (int32_t)st->fields[fi].offset;
-        return (Place){.ty = st->fields[fi].ty, .m = m, .mut = mut};
+        Place fp;
+        Val fv;
+        if (gen_field(e, &fp, &fv)) return fp;
+        if (slice_var(e->a)) error_at(e->loc, "the `len` and `ptr` of a slice are read-only; assign a new slice instead");
+        error_at(e->loc, "the `len` of an array is a constant: it has no address and cannot be assigned");
     }
     default: break;
     }
@@ -1771,6 +2367,238 @@ static void gen_body(Stmt *s) {
 
 static void gen_stmt_inner(Stmt *s);
 
+// Does the statement assign to a variable called `name`?
+static bool assigns_name(Stmt *s, const char *name) {
+    if (!s) return false;
+    if (s->kind == S_ASSIGN && s->e->kind == E_IDENT && strcmp(s->e->str, name) == 0) return true;
+    if (assigns_name(s->body, name) || assigns_name(s->els, name)) return true;
+    for (int i = 0; i < s->nstmts; i++)
+        if (assigns_name(s->stmts[i], name)) return true;
+    return false;
+}
+
+// Is the start `a` of the range in `s` known to be >= 0?
+static bool start_nonneg(Stmt *s, Val a) {
+    if (a.k == VK_IMM) return a.imm >= 0;
+    if (!a.ty->sign) return true; // the loop compares unsigned, like the bounds check does
+    // `for j in i..n` or `for j in i + 1..n`, where i is an enclosing loop's
+    // variable with a known range (i + 1 cannot wrap: i is below its end)
+    Expr *e = s->e;
+    if (e->kind == E_BINARY && e->op == T_PLUS && e->b->kind == E_INT && e->b->ival <= 1) e = e->a;
+    if (e->kind != E_IDENT) return false;
+    Var *v = find_var(e->str);
+    if (!v || !v->in_reg) return false;
+    for (RangeFact *f = range_facts; f; f = f->next)
+        if (f->reg == v->reg) return true;
+    return false;
+}
+
+// The range fact for `for <reg> in a..b` (or a..=b), if there is one.
+static bool loop_fact(Stmt *s, Place ip, Val a, Val b, RangeFact *out) {
+    if (g_unchecked || !ip.is_reg || !start_nonneg(s, a)) return false;
+    *out = (RangeFact){.reg = ip.reg, .hi_reg = -1, .next = range_facts};
+    if (b.k == VK_IMM) {
+        if (b.imm < 0 || b.imm == INT64_MAX) return false;
+        out->hi_is_imm = true;
+        out->hi_imm = b.imm + (s->incl ? 1 : 0);
+        return true;
+    }
+    if (s->incl || s->e2->kind != E_FIELD || strcmp(s->e2->str, "len") != 0) return false;
+    Var *sv = slice_var(s->e2->a); // for i in 0..xs.len
+    if (!sv || assigns_name(s->body, sv->name)) return false;
+    out->hi_reg = sv->sl_len;
+    return true;
+}
+
+// Locals that can never be negative, by name: every declaration in the function
+// is `var i = <literal>` and every assignment is `i = <literal>` or
+// `i += <small literal>`. (An i64 cannot be counted up until it wraps.)
+static Map nonneg; // name -> 1 if so, 2 if not
+
+static void scan_nonneg(Stmt *s) {
+    if (!s) return;
+    const char *name = NULL;
+    bool ok = false;
+    if (s->kind == S_LET) {
+        name = s->name;
+        ok = !s->tex && s->e && s->e->kind == E_INT && !s->e->is_char && s->e->ival < ((uint64_t)1 << 62);
+    } else if (s->kind == S_ASSIGN && s->e->kind == E_IDENT) {
+        name = s->e->str;
+        ok = s->e2->kind == E_INT && !s->e2->is_char &&
+             ((s->op == T_ASSIGN && s->e2->ival < ((uint64_t)1 << 62)) || (s->op == T_PLUS && s->e2->ival <= 16));
+    } else if (s->kind == S_FOR) {
+        name = s->name;
+    }
+    if (name && (!ok || !map_get(&nonneg, name))) map_put(&nonneg, name, (void *)(intptr_t)(ok ? 1 : 2));
+    scan_nonneg(s->body);
+    scan_nonneg(s->els);
+    for (int i = 0; i < s->nstmts; i++) scan_nonneg(s->stmts[i]);
+}
+
+// Find `i < bound` (or `bound > i`) among the conditions joined by `&&` in `c`
+// that gives a range fact for the body of `while c { body }`.
+static bool while_fact(Expr *c, Stmt *body, RangeFact *out) {
+    if (c->kind == E_BINARY && c->op == T_ANDAND) return while_fact(c->a, body, out) || while_fact(c->b, body, out);
+    if (c->kind != E_BINARY || (c->op != T_LT && c->op != T_GT)) return false;
+    Expr *var = c->op == T_LT ? c->a : c->b, *bound = c->op == T_LT ? c->b : c->a;
+    if (var->kind != E_IDENT || map_get(&nonneg, var->str) != (void *)1) return false;
+    Var *v = NULL;
+    for (Scope *sc = scope; sc && !v; sc = sc->parent)
+        for (Var *x = sc->vars; x && !v; x = x->next)
+            if (strcmp(x->name, var->str) == 0) v = x;
+    if (!v || !v->in_reg || v->ty != ty_i64) return false;
+    // the body may change the variable only with plain statements of its own
+    // block: what is generated before the first of them also runs before it
+    for (int i = 0; i < body->nstmts; i++) {
+        Stmt *st = body->stmts[i];
+        if (st->kind == S_ASSIGN && st->e->kind == E_IDENT && strcmp(st->e->str, v->name) == 0) continue;
+        if (assigns_name(st, v->name)) return false;
+    }
+    *out = (RangeFact){.reg = v->reg, .hi_reg = -1, .next = range_facts};
+    CV cv;
+    if (bound->kind == E_INT || (bound->kind == E_IDENT && !find_var(bound->str))) { // a literal or a named constant
+        if (!const_eval(bound, &cv) || cv.kind != 0 || cv.i < 0) return false;
+        out->hi_is_imm = true;
+        out->hi_imm = cv.i;
+        return true;
+    }
+    if (bound->kind != E_FIELD || strcmp(bound->str, "len") != 0 || bound->a->kind != E_IDENT) return false;
+    Var *sv = slice_var(bound->a); // while i < xs.len
+    if (sv) {
+        if (assigns_name(body, sv->name)) return false;
+        out->hi_reg = sv->sl_len;
+        return true;
+    }
+    Var *av = find_var(bound->a->str); // while i < array.len
+    if (!av || av->ty->kind != TY_ARRAY) return false;
+    out->hi_is_imm = true;
+    out->hi_imm = av->ty->len;
+    return true;
+}
+
+// The body of `while c { ... }` is entered only through c, so an index check
+// that c performs every time it turns out true has passed when the body
+// starts. Record those of the simple form `xs[i]` (a register variable
+// indexing an array or slice variable), as if the body had just made them.
+static void note_check(Expr *e) {
+    if (e->a->kind != E_IDENT || e->b->kind != E_IDENT || nchecked == 8) return;
+    Var *iv = find_var(e->b->str), *sv = slice_var(e->a), *av = sv ? NULL : find_var(e->a->str);
+    if (!iv || !iv->in_reg || iv->ty->kind != TY_INT) return;
+    if (sv) checked[nchecked++] = (Checked){iv->reg, sv->sl_len, 0};
+    else if (av && av->ty->kind == TY_ARRAY) checked[nchecked++] = (Checked){iv->reg, -1, av->ty->len};
+}
+
+// `always`: e is evaluated for its value; otherwise it is a condition that must hold.
+static void cond_checks(Expr *e, bool always) {
+    if (!e) return;
+    bool logic = e->kind == E_BINARY && (e->op == T_ANDAND || e->op == T_OROR);
+    if (logic && !always && e->op == T_ANDAND) { // both sides were evaluated, and were true
+        cond_checks(e->a, false);
+        cond_checks(e->b, false);
+        return;
+    }
+    if (logic) { // only the left side is certain to have been evaluated
+        cond_checks(e->a, true);
+        return;
+    }
+    if (e->kind == E_UNARY && e->op == T_AMP && e->a->kind == E_INDEX) { // `&xs[i]` only proves i <= len
+        cond_checks(e->a->a, true);
+        cond_checks(e->a->b, true);
+        return;
+    }
+    if (e->kind == E_INDEX) note_check(e);
+    if (e->kind == E_STRUCT_LIT || e->kind == E_ARRAY_LIT) return;
+    cond_checks(e->a, true);
+    cond_checks(e->b, true);
+    cond_checks(e->c, true);
+    for (int i = 0; i < e->nargs; i++) cond_checks(e->args[i], true);
+}
+
+// for x in collection { ... }: x is each element of an array or slice in turn, by value.
+static void gen_foreach(Stmt *s) {
+    Type *elem;
+    Mem base = NOMEM;
+    Val len;
+    Var *sv = slice_var(s->e);
+    if (sv) { // the slice as it is now: assigning to the variable in the body does not change the loop
+        elem = sv->ty->elem;
+        base.base = new_vreg(CLS_GP);
+        INS(.op = OP_MOV, .dst = base.base, .a = sv->sl_ptr);
+        len = stable((Val){.ty = ty_i64, .k = VK_REG, .reg = sv->sl_len, .is_var = true});
+    } else {
+        Val c = gen_expr(s->e, NULL);
+        Type *ct = c.ty;
+        if (ct->kind == TY_ARRAY) { // iterated in place, not copied first
+            elem = ct->elem;
+            len = v_imm(ty_i64, ct->len);
+            if (c.m.base < 0 && c.m.index < 0 && c.m.sym < 0) {
+                base = c.m;
+            } else {
+                base.base = new_vreg(CLS_GP);
+                INS(.op = OP_LEA, .dst = base.base, .m = c.m);
+            }
+        } else if (ct->kind == TY_PTR && ct->elem->kind == TY_ARRAY) {
+            elem = ct->elem->elem;
+            len = v_imm(ty_i64, ct->elem->len);
+            base.base = val_reg(stable(c));
+        } else if (ct->kind == TY_SLICE) {
+            Mem lm = c.m;
+            lm.disp += 8;
+            elem = ct->elem;
+            base.base = new_vreg(CLS_GP);
+            INS(.op = OP_LOAD, .dst = base.base, .m = c.m, .size = 8);
+            int lr = new_vreg(CLS_GP);
+            INS(.op = OP_LOAD, .dst = lr, .m = lm, .size = 8);
+            len = v_reg(ty_i64, lr);
+        } else {
+            error_at(s->e->loc, "cannot iterate over a value of type `%s` (expected an array, a slice, or a range `a..b`)",
+                     type_str(ct));
+        }
+    }
+    push_scope();
+    Scope *outer = scope->parent;
+    int i = new_vreg(CLS_GP), mark = ncold_loop;
+    INS(.op = OP_IMM, .dst = i, .imm = 0);
+    int pre = loop_begin(), be = new_block();
+    loop_depth++;
+    int bc = new_block(), bb = new_block(), bn = new_block();
+    jump(bc);
+    int first_idx = F->norder;
+    start_block(bb);
+    // x = collection[i]; no bounds check needed, i < len here
+    Val idx = v_reg(ty_i64, i);
+    idx.is_var = true;
+    Mem em = base;
+    mem_index(&em, idx, type_size(elem));
+    Val ev = place_val((Place){.ty = elem, .m = em}, s->loc);
+    Var *xv = declare_var(s->name, elem, false);
+    if (needs_memory(s->name, elem)) {
+        xv->m.slot = new_slot(type_size(elem), type_align(elem));
+        store((Place){.ty = elem, .m = xv->m, .mut = true}, ev);
+        slice_written(xv, NULL);
+    } else {
+        xv->in_reg = true;
+        xv->reg = ev.reg;
+    }
+    Loop lp = {be, bn, outer, false, loop};
+    loop = &lp;
+    gen_block(s->body);
+    loop = lp.parent;
+    cur_loc = s->loc;
+    start_block(bn);
+    INS(.op = OP_ADD, .dst = i, .a = i, .b_imm = true, .imm = 1);
+    start_block(bc);
+    if (len.k == VK_IMM && fits32(len.imm))
+        INS(.op = OP_BR, .cc = CC_LT, .a = i, .b_imm = true, .imm = len.imm, .t1 = bb, .t2 = be);
+    else INS(.op = OP_BR, .cc = CC_LT, .a = i, .b = val_reg(len), .t1 = bb, .t2 = be);
+    terminated = true;
+    loop_depth--;
+    loop_end(pre, first_idx);
+    place_loop_stubs(mark, first_idx);
+    scope = outer;
+    start_block(be);
+}
+
 static void gen_stmt(Stmt *s) {
     Loc saved = cur_loc;
     cur_loc = s->loc;
@@ -1816,15 +2644,21 @@ static void gen_stmt_inner(Stmt *s) {
                 else store(p, ty->kind == TY_FLOAT ? v_fimm(ty, 0) : v_imm(ty, 0));
             }
         }
+        slice_written(var, has_init ? &v : NULL);
         scope->vars = var;
         break;
     }
     case S_ASSIGN: {
         Place p = gen_place(s->e);
+        if (p.slice_part)
+            error_at(s->loc, "the `len` and `ptr` of a slice are read-only; assign a new slice instead");
         if (!p.mut)
             error_at(s->loc, "cannot assign: target is immutable (a `let` binding, parameter, constant or temporary)");
         if (s->op == T_ASSIGN) {
-            store(p, coerce(gen_expr(s->e2, p.ty), p.ty, s->e2->loc, "assignment"));
+            Val v = coerce(gen_expr(s->e2, p.ty), p.ty, s->e2->loc, "assignment");
+            store(p, v);
+            Var *sv = slice_var(s->e);
+            if (sv) slice_written(sv, &v);
         } else {
             if (is_agg(p.ty)) error_at(s->loc, "operator `%s=` cannot be applied to `%s`", op_str(s->op), type_str(p.ty));
             Val curv = place_val(p, s->loc);
@@ -1857,7 +2691,7 @@ static void gen_stmt_inner(Stmt *s) {
     case S_WHILE: {
         if (s->e->kind == E_BOOL && s->e->ival) goto infinite; // `while true` is `loop`
         // Rotated loop: the test sits at the bottom, one branch per iteration.
-        int pre = loop_begin(), be = new_block();
+        int pre = loop_begin(), be = new_block(), mark = ncold_loop;
         loop_depth++;
         int bc = new_block(), bb = new_block();
         jump(bc);
@@ -1865,19 +2699,25 @@ static void gen_stmt_inner(Stmt *s) {
         start_block(bb);
         Loop lp = {be, bc, scope, false, loop};
         loop = &lp;
+        RangeFact fact;
+        bool has_fact = !g_unchecked && while_fact(s->e, s->body, &fact);
+        if (has_fact) range_facts = &fact;
+        if (!g_unchecked) cond_checks(s->e, false);
         gen_block(s->body);
+        if (has_fact) range_facts = fact.next;
         loop = lp.parent;
         cur_loc = s->loc;
         start_block(bc);
         gen_branch(s->e, bb, be);
         loop_depth--;
         loop_end(pre, first_idx);
+        place_loop_stubs(mark, first_idx); // between the jump to the test and the body
         start_block(be);
         break;
     }
     infinite:
     case S_LOOP: {
-        int pre = loop_begin(), be = new_block();
+        int pre = loop_begin(), be = new_block(), mark = ncold_loop;
         loop_depth++;
         int bb = new_block();
         int first_idx = F->norder;
@@ -1889,10 +2729,15 @@ static void gen_stmt_inner(Stmt *s) {
         jump(bb);
         loop_depth--;
         loop_end(pre, first_idx);
+        place_loop_stubs(mark, -1); // after the jump back
         if (lp.brk_used) start_block(be);
         break;
     }
     case S_FOR: {
+        if (!s->e2) {
+            gen_foreach(s);
+            break;
+        }
         Val a, b;
         if (is_literalish(s->e, 0) && !is_literalish(s->e2, 0)) {
             b = gen_expr(s->e2, NULL);
@@ -1916,6 +2761,53 @@ static void gen_stmt_inner(Stmt *s) {
             iv->reg = ip.reg = new_vreg(CLS_GP);
         }
         store(ip, stable(a));
+        int mark = ncold_loop;
+        RangeFact fact;
+        bool has_fact = loop_fact(s, ip, a, b, &fact);
+        if (s->incl) {
+            // a..=b: the end can be the largest value of the type, so the test
+            // `i <= b` could never fail. Check once that the range is not
+            // empty, then run the body until i reaches b; i + 1 may wrap, but
+            // only on the way out.
+            int be = new_block(), entry = new_block();
+            int cc = ty->sign ? CC_LE : CC_BE;
+            if (a.k == VK_IMM && b.k == VK_IMM) {
+                jump(eval_cc(cc, a.imm, b.imm) ? entry : be);
+            } else {
+                int ireg = place_val(ip, s->loc).reg;
+                if (b.k == VK_IMM && fits32(b.imm))
+                    INS(.op = OP_BR, .cc = (uint8_t)cc, .a = ireg, .b_imm = true, .imm = b.imm, .t1 = entry, .t2 = be);
+                else INS(.op = OP_BR, .cc = (uint8_t)cc, .a = ireg, .b = val_reg(b), .t1 = entry, .t2 = be);
+                terminated = true;
+            }
+            start_block(entry);
+            Val stop = stable(int_arith(T_PLUS, ty, b, v_imm(ty, 1), s->loc)); // b + 1, wrapped
+            int pre = loop_begin();
+            loop_depth++;
+            int bb = new_block(), bn = new_block();
+            int first_idx = F->norder;
+            start_block(bb);
+            Loop lp = {be, bn, outer, false, loop};
+            loop = &lp;
+            if (has_fact) range_facts = &fact;
+            gen_block(s->body);
+            if (has_fact) range_facts = fact.next;
+            loop = lp.parent;
+            cur_loc = s->loc;
+            start_block(bn);
+            store(ip, int_arith(T_PLUS, ty, place_val(ip, s->loc), v_imm(ty, 1), s->loc));
+            int ireg = place_val(ip, s->loc).reg;
+            if (stop.k == VK_IMM && fits32(stop.imm))
+                INS(.op = OP_BR, .cc = CC_NE, .a = ireg, .b_imm = true, .imm = stop.imm, .t1 = bb, .t2 = be);
+            else INS(.op = OP_BR, .cc = CC_NE, .a = ireg, .b = val_reg(stop), .t1 = bb, .t2 = be);
+            terminated = true;
+            loop_depth--;
+            loop_end(pre, first_idx);
+            place_loop_stubs(mark, first_idx);
+            scope = outer;
+            start_block(be);
+            break;
+        }
         int pre = loop_begin(), be = new_block();
         loop_depth++;
         int bc = new_block(), bb = new_block(), bn = new_block();
@@ -1924,7 +2816,9 @@ static void gen_stmt_inner(Stmt *s) {
         start_block(bb);
         Loop lp = {be, bn, outer, false, loop};
         loop = &lp;
+        if (has_fact) range_facts = &fact;
         gen_block(s->body);
+        if (has_fact) range_facts = fact.next;
         loop = lp.parent;
         cur_loc = s->loc;
         start_block(bn);
@@ -1939,6 +2833,7 @@ static void gen_stmt_inner(Stmt *s) {
         terminated = true;
         loop_depth--;
         loop_end(pre, first_idx);
+        place_loop_stubs(mark, first_idx);
         scope = outer;
         start_block(be);
         break;
@@ -2036,11 +2931,19 @@ static void scan_expr(Expr *e) {
     if (!e) return;
     if (e->kind == E_UNARY && e->op == T_AMP) {
         Expr *root = e->a;
-        while (root->kind == E_FIELD || root->kind == E_INDEX) root = root->a;
-        if (root->kind == E_IDENT) map_put(&addr_taken, root->str, (void *)1);
+        bool indexed = false; // `&x[i]` reaches through x, it does not expose x's own storage
+        while (root->kind == E_FIELD || root->kind == E_INDEX) {
+            if (root->kind == E_INDEX) indexed = true;
+            root = root->a;
+        }
+        if (root->kind == E_IDENT) {
+            map_put(&addr_taken, root->str, (void *)1);
+            if (!indexed) map_put(&addr_direct, root->str, (void *)1);
+        }
     }
     scan_expr(e->a);
     scan_expr(e->b);
+    scan_expr(e->c);
     for (int i = 0; i < e->nargs; i++) scan_expr(e->args[i]);
 }
 
@@ -2064,6 +2967,13 @@ static void gen_fn(Fn *f) {
     fn_ret = ft->ret;
     loop_depth = defer_depth = 0;
     addr_taken = (Map){0};
+    addr_direct = (Map){0};
+    nonneg = (Map){0};
+    for (int i = 0; i < d->nparams; i++) map_put(&nonneg, d->params[i].name, (void *)2);
+    scan_nonneg(d->body);
+    nchecked = ncold_fn = ncold_loop = 0;
+    range_facts = NULL;
+    for (int k = 0; k < NFAIL; k++) fail_tail[k] = -1;
     scan_stmt(d->body);
 
     cur_loc = d->loc;
@@ -2081,6 +2991,7 @@ static void gen_fn(Fn *f) {
         Var *v = declare_var(d->params[i].name, pt, false);
         if (is_agg(pt)) {
             v->m.base = preg; // the caller handed us a private copy
+            slice_written(v, NULL);
         } else if (needs_memory(v->name, pt)) {
             v->m.slot = new_slot(type_size(pt), type_align(pt));
             INS(.op = OP_STORE, .m = v->m, .a = preg, .size = (uint8_t)type_size(pt));
@@ -2097,12 +3008,17 @@ static void gen_fn(Fn *f) {
         else if (cur_reachable()) error_at(d->loc, "function `%s` can reach its end without returning a value", d->name);
         else INS(.op = OP_RET);
     }
+    terminated = true;
+    cur_loc = d->loc;
+    place_loop_stubs(0, -1);
+    gen_fail_tails();
 }
 
 // ---------------------------------------------------------------- top level
 
 static void check_free_name(const char *name, Loc loc) {
-    if (map_get(&types, name) || map_get(&fns, name) || map_get(&globals, name) || map_get(&consts, name))
+    if (map_get(&types, name) || map_get(&fns, name) || map_get(&globals, name) || map_get(&consts, name) ||
+        map_get(&aliases, name))
         error_at(loc, "`%s` is already defined", name);
 }
 
@@ -2119,17 +3035,20 @@ static void declare_fn(Decl *d) {
                 error_at(d->params[i].loc, "duplicate parameter `%s`", d->params[i].name);
     }
     ft->ret = d->tex ? resolve(d->tex) : ty_void;
-    if (map_get(&fns, d->name)) error_at(d->loc, "function `%s` is already defined", d->name);
-    check_free_name(d->name, d->loc);
 
     const char *dot = strchr(d->name, '.');
+    Type *recv = NULL;
     if (dot) {
-        Type *recv = map_get(&types, xstrndup(d->name, (size_t)(dot - d->name)));
+        recv = map_get(&types, xstrndup(d->name, (size_t)(dot - d->name)));
         if (!recv || recv->kind != TY_STRUCT)
             error_at(d->loc, "`%.*s` is not a struct type", (int)(dot - d->name), d->name);
-        if (find_field(recv, dot + 1) >= 0)
-            error_at(d->loc, "struct `%s` already has a field named `%s`", recv->name, dot + 1);
+        d->name = sfmt("%s.%s", recv->name, dot + 1); // written through an alias: file it under the struct
+        dot = strchr(d->name, '.');
     }
+    if (map_get(&fns, d->name)) error_at(d->loc, "function `%s` is already defined", d->name);
+    check_free_name(d->name, d->loc);
+    if (recv && find_field(recv, dot + 1) >= 0)
+        error_at(d->loc, "struct `%s` already has a field named `%s`", recv->name, dot + 1);
     if (strcmp(d->name, "main") == 0) {
         bool ok = ft->ret->kind == TY_VOID || type_eq(ft->ret, ty_i64) || type_eq(ft->ret, ty_i32);
         if (ft->nparams == 2)
@@ -2156,8 +3075,28 @@ static void put_le(uint8_t *p, uint64_t v, int n) {
 }
 
 // Write the constant initializer `e` of type `t` into buf[off...] of data symbol `sym`.
+// Evaluate a scalar initializer with exactly the typed constant folding that ordinary code
+// gets (wrapping at the declared width, unsigned division and shifts, f32 rounding, range
+// checks on literals). Returns false if the expression needs any run-time computation.
+static bool const_scalar(Expr *e, Type *t, Val *out) {
+    static Func scratch;
+    Func *saved_f = F;
+    int saved_cur = cur;
+    bool saved_term = terminated;
+    Scope *saved_scope = scope;
+    Loop *saved_loop = loop;
+    Loc saved_loc = cur_loc;
+    memset(&scratch, 0, sizeof scratch);
+    F = &scratch, terminated = true, scope = NULL, loop = NULL;
+    Val v = coerce(gen_expr(e, t), t, e->loc, "initializer");
+    bool emitted = scratch.nblocks > 0; // anything emitted means it was not a constant
+    F = saved_f, cur = saved_cur, terminated = saved_term, scope = saved_scope, loop = saved_loop, cur_loc = saved_loc;
+    *out = v;
+    return !emitted && (v.k == VK_IMM || v.k == VK_FIMM);
+}
+
 static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
-    CV cv;
+    Val cv;
     if (e->kind == E_IDENT) { // look through named constants
         Decl *c = map_get(&consts, e->str);
         if (c && (is_agg(t) || is_ptrlike(t))) {
@@ -2168,22 +3107,22 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
     DataReloc dr = {sym, off, -1, -1, 0};
     switch (t->kind) {
     case TY_INT:
-        if (const_eval(e, &cv) && cv.kind == 0) {
-            put_le(buf + off, (uint64_t)cv.i, t->bits / 8);
+        if (const_scalar(e, t, &cv) && cv.k == VK_IMM) {
+            put_le(buf + off, (uint64_t)cv.imm, t->bits / 8);
             return;
         }
         break;
     case TY_FLOAT:
-        if (const_eval(e, &cv) && cv.kind != 2) {
-            double d = cv.kind == 1 ? cv.f : (double)cv.i;
+        if (const_scalar(e, t, &cv) && cv.k == VK_FIMM) {
+            double d = cv.fimm;
             float f = (float)d;
             memcpy(buf + off, t->bits == 32 ? (void *)&f : (void *)&d, (size_t)(t->bits / 8));
             return;
         }
         break;
     case TY_BOOL:
-        if (const_eval(e, &cv) && cv.kind == 2) {
-            buf[off] = (uint8_t)cv.i;
+        if (const_scalar(e, t, &cv) && cv.k == VK_IMM) {
+            buf[off] = (uint8_t)cv.imm;
             return;
         }
         break;
@@ -2216,6 +3155,33 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
             }
         }
         break;
+    case TY_SLICE: {
+        // a string, `&array`, or `array[lo..hi]` with constant bounds, of a global array
+        if (e->kind == E_STR && type_eq(t->elem, ty_u8)) {
+            dr.target_sym = str_sym(e->str, e->slen);
+            PUSH(g_mod.drelocs, g_mod.ndrelocs, dr);
+            put_le(buf + off + 8, (uint64_t)e->slen, 8);
+            return;
+        }
+        Expr *arr = e->kind == E_UNARY && e->op == T_AMP ? e->a : e->kind == E_SLICE ? e->a : NULL;
+        Var *g = arr && arr->kind == E_IDENT ? map_get(&globals, arr->str) : NULL;
+        if (g && g->ty->kind == TY_ARRAY && type_eq(g->ty->elem, t->elem)) {
+            int64_t lo = 0, hi = g->ty->len;
+            if (e->kind == E_SLICE) {
+                if (e->b) lo = const_int(e->b, "the slice start in a global initializer");
+                if (e->c) hi = const_int(e->c, "the slice end in a global initializer");
+                if (lo < 0 || lo > hi || hi > g->ty->len)
+                    error_at(e->loc, "slice [%lld..%lld] is out of range for an array of length %lld", (long long)lo,
+                             (long long)hi, (long long)g->ty->len);
+            }
+            dr.target_sym = g->m.sym;
+            dr.addend = lo * type_size(t->elem);
+            PUSH(g_mod.drelocs, g_mod.ndrelocs, dr);
+            put_le(buf + off + 8, (uint64_t)(hi - lo), 8);
+            return;
+        }
+        break;
+    }
     case TY_ARRAY:
         if (e->kind == E_ARRAY_LIT) {
             if (e->nargs > t->len) error_at(e->loc, "too many elements: array has length %lld", (long long)t->len);
@@ -2267,9 +3233,13 @@ void gen_module(Program *prog) {
         } else if (d->kind == D_ENUM) {
             check_free_name(d->name, d->loc);
             map_put(&types, d->name, ty_i32);
+            map_put(&enum_decls, d->name, d);
         } else if (d->kind == D_CONST) {
             check_free_name(d->name, d->loc);
             map_put(&consts, d->name, d);
+        } else if (d->kind == D_ALIAS) {
+            check_free_name(d->name, d->loc);
+            map_put(&aliases, d->name, d);
         }
     }
     // 2. enum members
@@ -2286,6 +3256,9 @@ void gen_module(Program *prog) {
             map_put(&enum_vals, key, box);
         }
     }
+    // type aliases (after the enums, whose members an alias can take over)
+    for (int i = 0; i < prog->n; i++)
+        if (prog->decls[i]->kind == D_ALIAS) resolve_alias(prog->decls[i]);
     // 3. struct layouts
     for (int i = 0; i < prog->n; i++)
         if (prog->decls[i]->kind == D_STRUCT) type_size(map_get(&types, prog->decls[i]->name));
@@ -2327,6 +3300,19 @@ void gen_module(Program *prog) {
         Decl *d = prog->decls[i];
         if (d->kind == D_CONST && !is_const_expr(d->init))
             error_at(d->init->loc, "`const` initializer must be a compile-time constant expression");
+    }
+    // the runtime's handlers for failed checks (std/core); without them a check fails with raw system calls
+    static const char *const fail_fn_names[NFAIL] = {"rt_index_fail", "rt_slice_fail", "rt_assert_fail"};
+    static const char *const fail_var_names[4] = {"rt_fail_a", "rt_fail_b", "rt_fail_c", "rt_fail_line"};
+    have_rt = true;
+    for (int k = 0; k < NFAIL; k++) {
+        Fn *f = fail_fns[k] = map_get(&fns, fail_fn_names[k]);
+        if (!f || f->ty->nparams != 1 || !type_eq(f->ty->params[0], ptr_to(ty_u8)) || f->ty->ret->kind != TY_VOID)
+            have_rt = false;
+    }
+    for (int k = 0; k < 4; k++) {
+        fail_vars[k] = map_get(&globals, fail_var_names[k]);
+        if (!fail_vars[k] || !type_eq(fail_vars[k]->ty, ty_i64)) have_rt = false;
     }
     // 6. function bodies
     for (int i = 0; i < nfn_list; i++) gen_fn(fn_list[i]);

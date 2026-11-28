@@ -1,0 +1,215 @@
+# std/core
+
+`lib/std/core.mg` is the Magnesium runtime. It is included in every program automatically (leave it out with `--no-std`) and provides output, input, memory allocation, a few string functions, process exit, the system-call wrappers everything else is built on, and the handlers the compiler calls when a bounds check or an `assert` fails. It is about 500 lines of Magnesium; reading it is the quickest way to see how a program talks to the kernel.
+
+The [built-in functions](../language.md#11-built-in-functions-and-constants) `print`, `println`, `assert`, `syscall`, `sqrt`, `mem_copy`, `mem_fill` and `sizeof` are part of the compiler, not of this module, but `print` and `println` call the `print_*` functions below, and failed checks call the [`rt_*` handlers](#failed-run-time-checks).
+
+**Contents:** [Output](#output) · [Input](#input) · [Memory](#memory) · [Strings and bytes](#strings-and-bytes) · [Ending the program](#ending-the-program) · [Failed run-time checks](#failed-run-time-checks) · [System calls](#system-calls) · [Reserved names](#reserved-names)
+
+## Output
+
+Output to standard output is **buffered** in an 8 KB array. The buffer is written out (flushed):
+
+- when it is full;
+- when the program ends through `exit`, `panic` or by returning from `main`;
+- before `read_byte` (and so `read_line`) waits for input, so prompts appear in time;
+- by `eprint`, so that stdout and stderr appear in order;
+- when you call `flush()`.
+
+It is **not** flushed when the program is killed by a signal (a crash) or ends through `sys_exit`: whatever is still in the buffer is lost. If you write to file descriptor 1 yourself with `sys_write`, call `flush()` first.
+
+| Function | Prints |
+| --- | --- |
+| `print_str(s: *u8)` | the NUL-terminated string `s` |
+| `print_bytes(s: *u8, n: i64)` | exactly `n` bytes starting at `s` (zero bytes included); `n` of 8 KB or more is written directly |
+| `print_char(c: u8)` | one byte |
+| `print_int(x: i64)` | `x` in decimal, with a `-` if negative |
+| `print_uint(x: u64)` | `x` in decimal |
+| `print_hex(x: u64)` | `0x` and `x` in lowercase hexadecimal, no leading zeros (`0x0`, `0xff`) |
+| `print_bool(b: bool)` | `true` or `false` |
+| `print_float(x: f64)` | up to 6 decimals, trailing zeros removed (`2`, `0.5`, `3.141593`); from 1e15 up, a mantissa and an exponent (`1.5e20`); `nan`, `inf`, `-inf`. Negative zero prints as `0`. |
+| `print_fixed(x: f64, digits: i64)` | exactly `digits` decimals, rounded (`print_fixed(2.0 / 3.0, 3)` prints `0.667`); `nan`, `inf`. `digits` is clamped to 0 to 18 (the fraction is built in a 64-bit integer), so asking for more prints 18. Values of 2^64 and above are divided by 10 until they fit and get an `e` exponent. |
+| `flush()` | writes the buffered output now |
+| `eprint(s: *u8)` | flushes stdout, then writes `s` to standard error, unbuffered |
+
+`print(a, b, ...)` chooses among these by the type of each argument: `*u8` and `*i8` strings, and pointers to byte arrays (`&buf`, a `*[N]u8`), with `print_str` (so the array must contain a zero byte), a `[]u8` slice with `print_bytes` (exactly its `len` bytes), signed integers with `print_int`, unsigned ones with `print_uint` (so a `u8` character prints as a number; use `print_char` for the character), `bool` with `print_bool`, floats with `print_float` (an `f32` is widened first), and other pointers and function values with `print_hex`.
+
+```rust
+fn main() {
+    print_str("str ");
+    print_bytes("bytes!", 5);
+    print_char('\n');
+    print_int(-42); print_char(' ');
+    print_uint(18446744073709551615); print_char(' ');
+    print_hex(255); print_char(' ');
+    print_bool(1 < 2); print_char('\n');
+    print_float(3.0); print_char(' ');
+    print_float(0.1 + 0.2); print_char(' ');
+    print_float(1.0 / 3.0); print_char(' ');
+    print_float(2.5e20); print_char(' ');
+    let zero = 0.0;
+    print_float(-1.0 / zero); print_char('\n');
+    print_fixed(2.0 / 3.0, 3); print_char(' ');
+    print_fixed(1.5, 0); print_char(' ');
+    print_fixed(-0.125, 2); print_char('\n');
+}
+```
+
+```text
+str bytes
+-42 18446744073709551615 0xff true
+3 0.3 0.333333 2.5e20 -inf
+0.667 2 -0.13
+```
+
+(`print_fixed` rounds the halfway case `0.125` away from zero, after the sign is printed.)
+
+## Input
+
+Standard input is buffered too, in an 8 KB array.
+
+| Function | Returns |
+| --- | --- |
+| `read_byte() i64` | the next byte of standard input (0 to 255), or -1 at the end of input or on a read error. Flushes output before it has to wait. |
+| `read_line(buf: *u8, cap: i64) i64` | reads one line into `buf`: at most `cap - 1` bytes, then a terminating zero. The newline is not stored. Returns the number of bytes stored, or -1 at the end of input when nothing was read. A last line without a newline is still returned. A line longer than `cap - 1` is cut short: the rest of it is read and thrown away. A `\r` before the newline is kept. |
+
+<!-- check: stdin="first line\nsecond, longer line\nlast" -->
+```rust
+fn main() {
+    var buf: [12]u8;
+    loop {
+        let n = read_line(&buf, 12);
+        if n < 0 { break; }
+        println(n, " [", &buf[0], "]");
+    }
+}
+```
+
+```text
+10 [first line]
+11 [second, lon]
+4 [last]
+```
+
+## Memory
+
+| Function | |
+| --- | --- |
+| `alloc(size: i64) *void` | Allocates `size` bytes, aligned to 16. The contents are not cleared (fresh memory from the kernel is zero, reused memory is not). Never returns null: when the system has no memory left, it panics with `out of memory`. |
+| `alloc_zeroed(size: i64) *void` | The same, filled with zeros. |
+| `realloc(p: *void, size: i64) *void` | Resizes a block from `alloc`, keeping its contents; returns the (possibly new) address. `realloc(null, n)` is `alloc(n)`. If the block is already big enough it is returned unchanged; it never shrinks. |
+| `free(p: *void)` | Returns a block to the allocator. `free(null)` does nothing. |
+
+The allocator is simple and fast. Every block is a power of two in size, at least 32 bytes, and starts with a 16-byte header holding its size class, so a request of `n` bytes uses the next power of two at or above `n + 16`. Freed blocks go onto a free list for their class and are reused by the next request of that class; memory is never returned to the system, except for blocks of 1 MB and more, which are mapped and unmapped individually. Smaller blocks are carved out of 1 MB chunks obtained with `mmap`.
+
+Using a block after `free`, freeing it twice, or freeing an address that did not come from `alloc` corrupts the free lists and is [undefined behaviour](../language.md#undefined-behaviour-and-traps); nothing checks.
+
+```rust
+fn main() {
+    let n = 5;
+    let squares: *i64 = alloc(n * sizeof(i64));
+    defer free(squares);
+    for i in 0..n { squares[i] = i * i; }
+
+    var grown: *i64 = alloc_zeroed(2 * sizeof(i64));
+    grown = realloc(grown, 4 * sizeof(i64));     // the two zeros are kept
+    grown[2] = 7;
+    defer free(grown);
+
+    println(squares[4], " ", grown[0], " ", grown[2], " ", (squares as u64) % 16);
+}
+```
+
+```text
+16 0 7 0
+```
+
+## Strings and bytes
+
+Strings are NUL-terminated `*u8`.
+
+| Function | |
+| --- | --- |
+| `strlen(s: *u8) i64` | the number of bytes before the terminating zero |
+| `str_eq(a: *u8, b: *u8) bool` | whether the two strings are equal |
+| `mem_eq(a: *u8, b: *u8, n: i64) bool` | whether the first `n` bytes at `a` and `b` are equal |
+| `parse_int(s: *u8) i64` | the decimal number at the start of `s`, with an optional `+` or `-`; stops at the first character that is not a digit and returns what it has so far (0 if there are no digits). There is no error indication and no overflow check: too many digits wrap around. |
+
+The built-ins `mem_copy(dst, src, n)` and `mem_fill(dst, byte, n)` copy and fill bytes.
+
+```rust
+fn main() {
+    println(strlen("hello"), " ", strlen(""));
+    println(str_eq("abc", "abc"), " ", str_eq("abc", "abd"), " ", str_eq("ab", "abc"));
+    println(mem_eq("abcdef", "abcxyz", 3), " ", mem_eq("abcdef", "abcxyz", 4));
+    println(parse_int("123"), " ", parse_int("-45kg"), " ", parse_int("+7"), " ", parse_int("x1"));
+}
+```
+
+```text
+5 0
+true false false
+true false
+123 -45 7 0
+```
+
+## Ending the program
+
+| Function | |
+| --- | --- |
+| `exit(code: i64)` | Flushes output and ends the process with status `code` (the system keeps the low 8 bits). Does not return. Deferred statements do not run. |
+| `panic(msg: *u8)` | Flushes output, writes `panic: ` and `msg` and a newline to standard error, and exits with status 1. Does not return. |
+
+Returning from `main` calls `exit` with `main`'s result (0 for a `main` that returns nothing); see [program entry and exit](../language.md#12-program-entry-and-exit).
+
+## Failed run-time checks
+
+When a [bounds check](../language.md#bounds-checks) or an `assert` fails, the code the compiler generated stores the details in four globals and calls one of three handlers with the name of the source file (its base name, `prog.mg`). Programs do not call these themselves.
+
+| | |
+| --- | --- |
+| `rt_index_fail(file: *u8)` | prints `panic: index A out of range for length B at file:LINE` |
+| `rt_slice_fail(file: *u8)` | prints `panic: slice [A..B] out of range for length C at file:LINE`, or `panic: slice [A..B] ends before it starts at file:LINE` for a raw pointer sliced backwards |
+| `rt_assert_fail(file: *u8)` | prints `panic: assertion failed at file:LINE` |
+| `rt_fail_a`, `rt_fail_b`, `rt_fail_c`, `rt_fail_line` | `i64` globals the compiler fills in before the call: the index or slice start, the length or slice end, the length of the sliced object (-1 for a raw pointer), and the source line |
+
+Each handler flushes buffered output, writes its message to standard error in one `write`, and exits with status 1 (deferred statements do not run). The message is built in a fixed 256-byte buffer, so it needs no memory allocation.
+
+With `--no-std` these functions do not exist; the compiler then writes a fixed message such as `panic: index out of range at prog.mg:8` with a raw system call instead. A `--no-std` program can define the three functions and four globals itself (with exactly these names and types), and the compiler calls those.
+
+## System calls
+
+These wrap the `syscall` built-in with the right call number for the target system. Each returns the kernel's result, which is negative (`-errno`) on failure, on macOS as on Linux.
+
+| Function | System call |
+| --- | --- |
+| `sys_read(fd: i64, buf: *u8, len: i64) i64` | `read`: bytes read, 0 at end of file |
+| `sys_write(fd: i64, buf: *u8, len: i64) i64` | `write`: bytes written (bypasses the output buffer) |
+| `sys_open(path: *u8, flags: i64, mode: i64) i64` | `open`: a new file descriptor. Flags 0, 1 and 2 are read-only, write-only and read-write on both systems; the other flag bits differ (create, truncate and append are `0x40`, `0x200`, `0x400` on Linux and `0x200`, `0x400`, `0x8` on macOS), so test `OS_MACOS` when you need them, as `std/fs` does. |
+| `sys_close(fd: i64) i64` | `close` |
+| `sys_exit(code: i64)` | ends the process at once: `exit_group` on Linux, `exit` on macOS. Does **not** flush the output buffer; use `exit` unless you mean it. |
+| `sys_mmap(len: i64) *void` | `mmap` of `len` bytes of private, anonymous, zeroed, readable and writable memory; null on failure |
+| `sys_munmap(p: *void, len: i64) i64` | `munmap` |
+
+The constants `STDIN`, `STDOUT` and `STDERR` are 0, 1 and 2 (untyped, so they adapt like literals).
+
+## Reserved names
+
+Because every program includes `std/core` and there is [one global namespace](../language.md#one-global-namespace), none of these names can be declared again anywhere in a program (as a function, global, constant or type):
+
+```text
+STDIN STDOUT STDERR
+sys_read sys_write sys_open sys_close sys_exit sys_mmap sys_munmap
+exit panic
+strlen str_eq mem_eq parse_int
+flush print_bytes print_char print_str print_uint print_int print_hex
+print_bool print_fixed print_float eprint
+read_byte read_line
+alloc alloc_zeroed free realloc
+rt_index_fail rt_slice_fail rt_assert_fail rt_fail_a rt_fail_b rt_fail_c rt_fail_line
+rt_fail_exit rt_msg_str rt_msg_int rt_msg rt_msg_len RT_MSG_CAP
+OUT_CAP out_buf out_len IN_CAP in_buf in_pos in_len
+HEAP_CHUNK HEAP_HEADER heap_free heap_cur heap_end
+```
+
+The last four lines are internal (the check handlers, the buffers and the allocator state); do not use them directly. More generally, names starting with `rt_` are reserved for code the compiler calls. A local variable may still shadow any of these names inside its scope.

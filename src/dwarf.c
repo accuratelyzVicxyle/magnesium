@@ -7,6 +7,8 @@
 // That is enough for debuggers to show and step through source lines, set
 // breakpoints by file:line, and for disassemblers to interleave source
 // positions. Local variables and types are not described.
+// A fourth section, .debug_frame (unwind tables), is written for every
+// executable that is not stripped: see dwarf_frame_build at the end.
 #include "magnesium.h"
 
 #include <stdlib.h>
@@ -145,4 +147,74 @@ void dwarf_build(int64_t text_addr, Buf *abbrev, Buf *info, Buf *line) {
         u8(line, 0), uleb(line, 1), u8(line, DW_LNE_end_sequence);
     }
     patch32(line, 0, (uint32_t)(line->n - 4));
+}
+
+// ---------------------------------------------------------------- .debug_frame
+//
+// Call frame information: for every code address, where the caller's frame
+// is. Debuggers use it to walk the stack; without it they have to guess from
+// the instructions at the start of each function, which fails for functions
+// that set up their frame late or not on every path.
+
+static void cfi_pad(Buf *f, int64_t start) { // entries are a multiple of 8 bytes long
+    while ((f->n - start) % 8) u8(f, 0); // DW_CFA_nop
+    patch32(f, start, (uint32_t)(f->n - start - 4));
+}
+
+static int64_t fde_begin(Buf *f, int64_t addr, int64_t len) {
+    int64_t start = f->n;
+    un(f, 0, 4);                // length, patched by cfi_pad
+    un(f, 0, 4);                // the CIE at offset 0
+    un(f, (uint64_t)addr, 8);
+    un(f, (uint64_t)len, 8);
+    return start;
+}
+
+void dwarf_frame_build(int64_t text_addr, Buf *f) {
+    Module *M = &g_mod;
+    // common information entry: on entry to a function CFA = rsp + 8, return address at CFA - 8
+    int64_t start = f->n;
+    un(f, 0, 4);
+    un(f, 0xffffffff, 4); // marks a CIE
+    u8(f, 1);             // version
+    u8(f, 0);             // no augmentation
+    uleb(f, 1);           // code alignment factor
+    sleb(f, -8);          // data alignment factor
+    u8(f, 16);            // return address column
+    u8(f, 0x0c), uleb(f, 7), uleb(f, 8); // DW_CFA_def_cfa: rsp + 8
+    u8(f, 0x80 | 16), uleb(f, 1);        // DW_CFA_offset: return address at CFA - 8
+    cfi_pad(f, start);
+
+    // the entry stub is the outermost frame: it has nowhere to return to
+    int64_t stub_len = g_code_len;
+    for (int i = 0; i < M->nfuncs; i++)
+        if (M->funcs[i]->reachable && M->funcs[i]->code_off < stub_len) stub_len = M->funcs[i]->code_off;
+    start = fde_begin(f, text_addr, stub_len);
+    u8(f, 0x07), uleb(f, 16); // DW_CFA_undefined: return address
+    cfi_pad(f, start);
+
+    for (int i = 0; i < M->nfuncs; i++) {
+        Func *fn = M->funcs[i];
+        if (!fn->reachable) continue;
+        start = fde_begin(f, text_addr + fn->code_off, fn->code_len);
+        int loc = fn->code_off;
+        for (int k = fn->cfi_first; k < fn->cfi_first + fn->cfi_count; k++) {
+            CfiNote *n = &g_cfi[k];
+            if (n->off >= fn->code_off + fn->code_len) break; // (rules for code after the last instruction)
+            int delta = n->off - loc;
+            loc = n->off;
+            if (delta > 0 && delta < 64) u8(f, 0x40 | delta);       // DW_CFA_advance_loc
+            else if (delta >= 64 && delta < 256) u8(f, 0x02), u8(f, delta);
+            else if (delta >= 256 && delta < 65536) u8(f, 0x03), un(f, (uint64_t)delta, 2);
+            else if (delta >= 65536) u8(f, 0x04), un(f, (uint64_t)delta, 4);
+            switch (n->op) {
+            case CFI_CFA_OFFSET: u8(f, 0x0e), uleb(f, (uint64_t)n->val); break;       // DW_CFA_def_cfa_offset
+            case CFI_SAVE: u8(f, 0x80 | n->reg), uleb(f, (uint64_t)n->val / 8); break; // DW_CFA_offset
+            case CFI_RESTORE: u8(f, 0xc0 | n->reg); break;                            // DW_CFA_restore
+            case CFI_REMEMBER: u8(f, 0x0a); break;                                    // DW_CFA_remember_state
+            case CFI_RECALL: u8(f, 0x0b); break;                                      // DW_CFA_restore_state
+            }
+        }
+        cfi_pad(f, start);
+    }
 }

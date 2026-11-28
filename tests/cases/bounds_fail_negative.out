@@ -1,0 +1,6 @@
+a[3] ok, sum 4
+a[2] ok, sum 7
+a[1] ok, sum 9
+a[0] ok, sum 10
+panic: index -1 out of range for length 4 at bounds_fail_negative.mg:7
+exit code: 1

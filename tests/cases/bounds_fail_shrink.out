@@ -1,0 +1,6 @@
+21
+s[0] = 1 of 6
+s[1] = 2 of 6
+s[2] = 3 of 6
+s[3] = panic: index 3 out of range for length 3 at bounds_fail_shrink.mg:9
+exit code: 1

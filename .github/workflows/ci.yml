@@ -1,0 +1,18 @@
+# Build the compiler and run the test suite on Linux for every push and pull request.
+# The test suite (tests/run.sh) needs only a C compiler, make and a POSIX shell,
+# all of which the ubuntu-latest image provides.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make
+      - name: Test
+        run: make test

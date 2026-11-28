@@ -3,3 +3,4 @@ magnesium
 bench/bin
 *.o
 .git
+__pycache__

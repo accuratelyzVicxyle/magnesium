@@ -1,0 +1,27 @@
+div_loop zero 0
+div_loop 62
+rem_loop zero 1
+rem_loop 485
+iv_steps 299420
+iv_steps 0 0
+countdown 32849
+countdown 0 -73
+matrix 1304
+traverse 899
+traverse limit 201
+traverse none 0
+moving_bound 2107
+narrow_counter 4563983
+invariants 774
+invariants 0 0
+bytes_scan 1170152412256843640
+bytes_scan 1 162
+iv_alias 810
+find 41
+find none -1
+find empty -1
+two_counters 39323
+search2d 306
+search2d none -1
+total 997986766021464341
+exit code: 0

@@ -1,0 +1,38 @@
+wall clock after 2024 and before 2100: true
+nanoseconds in range: true
+time_unix agrees: true
+monotonic never goes back: true
+monotonic split: true
+sleep 30 ms measured: true
+wall clock moved too: true
+0 = 1970-01-01T00:00:00Z = Thu, 01 Jan 1970 00:00:00 GMT (yday 0)
+951782400 = 2000-02-29T00:00:00Z = Tue, 29 Feb 2000 00:00:00 GMT (yday 59)
+1234567890 = 2009-02-13T23:31:30Z = Fri, 13 Feb 2009 23:31:30 GMT (yday 43)
+1700000000 = 2023-11-14T22:13:20Z = Tue, 14 Nov 2023 22:13:20 GMT (yday 317)
+2147483647 = 2038-01-19T03:14:07Z = Tue, 19 Jan 2038 03:14:07 GMT (yday 18)
+2147483648 = 2038-01-19T03:14:08Z = Tue, 19 Jan 2038 03:14:08 GMT (yday 18)
+4102444800 = 2100-01-01T00:00:00Z = Fri, 01 Jan 2100 00:00:00 GMT (yday 0)
+-1 = 1969-12-31T23:59:59Z = Wed, 31 Dec 1969 23:59:59 GMT (yday 364)
+-31536000 = 1969-01-01T00:00:00Z = Wed, 01 Jan 1969 00:00:00 GMT (yday 0)
+-2208988800 = 1900-01-01T00:00:00Z = Mon, 01 Jan 1900 00:00:00 GMT (yday 0)
+253402300799 = 9999-12-31T23:59:59Z = Fri, 31 Dec 9999 23:59:59 GMT (yday 364)
+-62135596800 = 0001-01-01T00:00:00Z = Mon, 01 Jan 0001 00:00:00 GMT (yday 0)
+-62167219200 = 0000-01-01T00:00:00Z = Sat, 01 Jan 0000 00:00:00 GMT (yday 0)
+-62198755200 = -0001-01-01T00:00:00Z = Fri, 01 Jan -0001 00:00:00 GMT (yday 0)
+leap: 1900 false, 2000 true, 2024 true, 2026 false
+days in Feb 2024 29, Feb 2100 28, Apr 30, month 13 0
+days from civil: 0 11017 -1
+Sun Sat Jan Dec ???
+2023-11-14T22:13:20.123Z 2023-11-14T22:13:20.123456789Z length 27 2023-11-14T22:13:20.123456Z
+checked 292560 consecutive days: true
+parse 1970-01-01T00:00:00Z -> 0
+parse 2026-11-27T09:05:00Z -> 1795770300
+parse 2026-11-27T10:05:00+01:00 -> 1795770300
+parse 2026-11-27T04:05-0500 -> 1795770300
+parse 2000-02-29 -> 951782400
+parse 2026-11-27 09:05:00.250Z -> 1795770300
+parse 2001-02-29 -> rejected
+parse 2026-13-01 -> rejected
+parse 2026-11-27T25:00:00Z -> rejected
+parse 2026-11-27T09:05:00Zjunk -> rejected
+exit code: 0

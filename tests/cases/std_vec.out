@@ -1,0 +1,30 @@
+empty: 0 -1
+[0 10 20 30 40] len 5
+[-1 0 10 15 20 30 40 99] len 8
+removed -1 15 99
+[0 10 20 30 40] len 5
+swap_remove 0 last 30 index_of 11: 1
+[40 11 20 30] len 4
+pop 30 20
+[40 11] len 2
+[] len 0
+100000 pushes ok: true, cap 131072
+popped sum 14999850000
+random workload agrees: true, final length 8906
+sorted: true
+after free: 0 0
+bytes empty: 0
+hello world 11 111 100
+12 zero tail: 0 0
+Jel
+bytes grown 300000 sum 37494610
+taken 300000 last 54 nul 0 left 0
+take of empty: 0
+vec empty: 0 pop: false
+removed key 5 order 0
+0:9:j 1:4:e 3:3:d 3:7:h 4:1:b 4:100:X 5:5:f 7:6:g 9:2:c 9:8:i 
+pop true 9 len 9
+set: 9
+50000 sorted descending: true
+panic: VecI64.get: index out of range
+exit code: 1

@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MG_VERSION "0.1.0"
+#define MG_VERSION "0.2.0"
 
 #define NORETURN __attribute__((noreturn))
 #define PRINTF(a, b) __attribute__((format(printf, a, b)))
@@ -67,7 +67,7 @@ typedef enum {
     T_UNDEFINED, T_IMPORT, T_MATCH,
     // punctuation
     T_LPAREN, T_RPAREN, T_LBRACE, T_RBRACE, T_LBRACK, T_RBRACK,
-    T_COMMA, T_SEMI, T_COLON, T_DOT, T_DOTDOT, T_ARROW,
+    T_COMMA, T_SEMI, T_COLON, T_DOT, T_DOTDOT, T_DOTDOTEQ, T_ARROW,
     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT,
     T_AMP, T_PIPE, T_CARET, T_SHL, T_SHR,
     T_TILDE, T_BANG, T_ANDAND, T_OROR,
@@ -98,13 +98,13 @@ typedef struct Expr Expr;
 typedef struct Stmt Stmt;
 typedef struct TypeExpr TypeExpr;
 
-typedef enum { TE_NAME, TE_PTR, TE_ARRAY, TE_FN } TypeExprKind;
+typedef enum { TE_NAME, TE_PTR, TE_ARRAY, TE_FN, TE_SLICE } TypeExprKind;
 
 struct TypeExpr {
     TypeExprKind kind;
     Loc loc;
     const char *name;  // TE_NAME
-    TypeExpr *elem;    // TE_PTR, TE_ARRAY
+    TypeExpr *elem;    // TE_PTR, TE_ARRAY, TE_SLICE
     Expr *len;         // TE_ARRAY
     TypeExpr **params; // TE_FN
     int nparams;
@@ -115,6 +115,7 @@ typedef enum {
     E_INT, E_FLOAT, E_STR, E_BOOL, E_NULL, E_UNDEF, E_IDENT,
     E_UNARY, E_BINARY, E_CALL, E_INDEX, E_FIELD, E_CAST, E_SIZEOF,
     E_STRUCT_LIT, E_ARRAY_LIT,
+    E_SLICE, // a[b..c]; b and c may be NULL
 } ExprKind;
 
 struct Expr {
@@ -127,6 +128,8 @@ struct Expr {
     int slen;           // E_STR
     int op;             // TokKind for E_UNARY / E_BINARY
     Expr *a, *b;        // operands; callee; base
+    Expr *c;            // E_SLICE: the end bound
+    int depth;          // height of the tree below this node (leaves are 0)
     Expr **args;        // call args / literal elements
     int nargs;
     const char **names; // E_STRUCT_LIT field names
@@ -145,6 +148,8 @@ struct Stmt {
     bool mut;         // S_LET: declared with `var`
     TypeExpr *tex;    // S_LET
     Expr *e, *e2;     // init / lhs,rhs / cond / range start,end / value
+                      // S_FOR without e2: `for x in collection`
+    bool incl;        // S_FOR: `a..=b` (the end is included)
     int op;           // S_ASSIGN: T_ASSIGN or the binary operator token
     Stmt *body, *els;
     Stmt **stmts;     // S_BLOCK statements / S_MATCH arms
@@ -153,7 +158,7 @@ struct Stmt {
     int npats;
 };
 
-typedef enum { D_FN, D_STRUCT, D_ENUM, D_CONST, D_VAR } DeclKind;
+typedef enum { D_FN, D_STRUCT, D_ENUM, D_CONST, D_VAR, D_ALIAS } DeclKind;
 
 typedef struct {
     const char *name;
@@ -167,13 +172,13 @@ typedef struct Decl {
     const char *name;
     Param *params; // fn parameters / struct fields
     int nparams;
-    TypeExpr *tex; // fn return type (NULL = void) / const, var type
+    TypeExpr *tex; // fn return type (NULL = void) / const, var type / alias target
     Stmt *body;
     Expr *init;
     const char **members; // enum
     Expr **member_vals;
     int nmembers;
-    int evaluating; // cycle guard for constants
+    int evaluating; // cycle guard for constants and type aliases
 } Decl;
 
 typedef struct {
@@ -182,6 +187,7 @@ typedef struct {
 } Program;
 
 extern const char *g_lib_dir;
+extern bool g_unchecked; // --unchecked: no run-time bounds checks (gen.c)
 void parse_file(Program *prog, const char *path, const Loc *from);
 
 // ---------------------------------------------------------------- IR
@@ -237,11 +243,19 @@ typedef enum {
     OP_BR,      // if (a cc (b | imm)) goto t1 else goto t2
     OP_FBR,     // same, floating point         (size 4/8)
     OP_RET,     // return a? (or imm when b_imm)
+    // created by the backend only:
+    OP_SWITCH,  // goto args[a - imm] when 0 <= a - imm < nargs, else goto t1   (args[] are block ids)
+    OP_SELECT,  // dst = (a cc (b | imm)) ? args[0] : args[1]
+    OP_RMW,     // [m] = [m] `cc` (a | imm), where `cc` holds OP_ADD/OP_SUB/OP_AND/OP_OR/OP_XOR   (size)
 } Op;
 
 // Condition codes. Float comparisons use CC_EQ..CC_GE with IEEE semantics
 // (every comparison with NaN is false, except `!=`).
-enum { CC_EQ, CC_NE, CC_LT, CC_LE, CC_GT, CC_GE, CC_B, CC_BE, CC_A, CC_AE };
+enum {
+    CC_EQ, CC_NE, CC_LT, CC_LE, CC_GT, CC_GE, CC_B, CC_BE, CC_A, CC_AE,
+    // created by the backend only: (a & b) == 0, (a & b) != 0
+    CC_TZ, CC_TNZ,
+};
 
 typedef struct {
     uint8_t op, cc, size;
@@ -264,6 +278,7 @@ typedef struct {
     int n;
     int depth; // loop nesting depth
     bool keep; // a loop preheader: never bypassed by jump threading
+    bool cold; // only runs on the way to a call that never returns (set by the backend)
     // backend
     bool reachable;
     uint64_t *live_in, *live_out, *gen, *kill;
@@ -313,8 +328,12 @@ typedef struct Func {
     int nrefs;
     bool reachable;
     int inline_state; // 0 = not visited, 1 = being processed, 2 = done
-    bool inline_ok;   // small and non-recursive: calls to it are replaced by its body
+    bool inline_ok;   // non-recursive: calls to it may be replaced by its body
+    int inline_size;  // its size in IR instructions when that was decided
+    bool inline_leaf; // ... and it makes no calls of its own
+    bool noreturn;    // control never comes back from a call to it (exit, panic, failure handlers)
     int code_off, code_len;
+    int cfi_first, cfi_count; // its unwind notes in g_cfi
 } Func;
 
 // Data symbols: string literals, float constants and global variables.
@@ -383,6 +402,26 @@ typedef struct {
     int line;
 } LineRow;
 
+// Unwind information: how to find the caller's frame at every point of the code.
+// The CFA ("canonical frame address") is rsp before the call instruction pushed
+// the return address; a function starts with CFA = rsp + 8.
+enum {
+    CFI_CFA_OFFSET, // from `off` on, CFA = rsp + val
+    CFI_SAVE,       // register `reg` of the caller is stored at CFA - val
+    CFI_RESTORE,    // register `reg` holds the caller's value again
+    CFI_REMEMBER,   // push the current rules (before a return sequence in the middle of a function)
+    CFI_RECALL,     // pop them again (for the code after that return)
+};
+
+typedef struct {
+    int off; // code offset from which the note applies
+    uint8_t op, reg;
+    int32_t val;
+} CfiNote;
+
+extern CfiNote *g_cfi;
+extern int g_ncfi;
+
 extern LineRow *g_lines;
 extern int g_nlines;
 extern const char **g_dbg_files;
@@ -396,6 +435,8 @@ typedef struct {
 
 // dwarf.c: build the .debug_abbrev, .debug_info and .debug_line contents.
 void dwarf_build(int64_t text_addr, Buf *abbrev, Buf *info, Buf *line);
+// dwarf.c: build the .debug_frame contents (unwind tables for every function).
+void dwarf_frame_build(int64_t text_addr, Buf *frame);
 
 // exe.c: lay out sections, apply relocations, write the executable.
 void write_executable(const char *path);

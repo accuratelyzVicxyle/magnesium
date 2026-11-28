@@ -152,7 +152,9 @@ void write_executable(const char *path) {
 
     int nt = 1 + has_str + has_const, nd = has_dsect + has_bss;
     bool debug = g_debug && symbols;
-    int64_t hdr = mac ? 32 + 72 + (72 + 80 * nt) + (has_data ? 72 + 80 * nd : 0) + (debug ? 72 + 80 * 3 : 0) +
+    // debug sections: with -g the line tables; unless stripped, always the unwind tables
+    int ndw = !symbols ? 0 : debug ? 4 : 1;
+    int64_t hdr = mac ? 32 + 72 + (72 + 80 * nt) + (has_data ? 72 + 80 * nd : 0) + (ndw ? 72 + 80 * ndw : 0) +
                             (symbols ? 72 + 24 + 16 : 0) + 184
                       : 64 + 56 * (2 + (has_data ? 1 : 0));
 
@@ -199,11 +201,15 @@ void write_executable(const char *path) {
     // ---- the tail: debug sections (with -g), then symbol and string tables
     int64_t loaded_end = mac ? data_off + align_up(data_size, PAGE) : has_data ? data_off + data_size : ro_end;
     int64_t file_size = loaded_end;
-    Buf dw[3] = {{0}, {0}, {0}}; // .debug_abbrev, .debug_info, .debug_line
-    int64_t dw_off[3] = {0, 0, 0}, dw_total = 0;
-    if (debug) {
-        dwarf_build(text_addr, &dw[0], &dw[1], &dw[2]);
-        for (int i = 0; i < 3; i++) dw_off[i] = loaded_end + dw_total, dw_total += dw[i].n;
+    Buf dw[4] = {{0}, {0}, {0}, {0}}; // [.debug_abbrev, .debug_info, .debug_line,] .debug_frame
+    int64_t dw_off[4] = {0, 0, 0, 0}, dw_total = 0;
+    static const char *dw_elf_names[4] = {".debug_abbrev", ".debug_info", ".debug_line", ".debug_frame"};
+    static const char *dw_mac_names[4] = {"__debug_abbrev", "__debug_info", "__debug_line", "__debug_frame"};
+    int dw_first = debug ? 0 : 3; // index of the first section present in the two name tables
+    if (ndw) {
+        if (debug) dwarf_build(text_addr, &dw[0], &dw[1], &dw[2]);
+        dwarf_frame_build(text_addr, &dw[ndw - 1]);
+        for (int i = 0; i < ndw; i++) dw_off[i] = loaded_end + dw_total, dw_total += dw[i].n;
         file_size = mac ? loaded_end + align_up(dw_total, PAGE) : loaded_end + dw_total;
     }
     int64_t tail_start = file_size; // where the symbol tables begin
@@ -259,11 +265,7 @@ void write_executable(const char *path) {
         if (has_dsect) sx_data = SECTION(".data", 1, 2 | 1, base + data_off, data_off, data_size, 16, 0);
         if (has_bss) // NOBITS, alloc + write
             sx_bss = SECTION(".bss", 8, 2 | 1, base + data_off + bss_start, data_off + data_size, mem_data_size - bss_start, 16, 0);
-        if (debug) {
-            SECTION(".debug_abbrev", 1, 0, 0, dw_off[0], dw[0].n, 1, 0);
-            SECTION(".debug_info", 1, 0, 0, dw_off[1], dw[1].n, 1, 0);
-            SECTION(".debug_line", 1, 0, 0, dw_off[2], dw[2].n, 1, 0);
-        }
+        for (int i = 0; i < ndw; i++) SECTION(dw_elf_names[dw_first + i], 1, 0, 0, dw_off[i], dw[i].n, i == ndw - 1 ? 8 : 1, 0);
         int symtab_ix = SECTION(".symtab", 2, 0, 0, symtab_off, 24 * (int64_t)(nosyms + 2), 8, 24);
         sh[symtab_ix].link = (uint32_t)(symtab_ix + 1); // its string table
         sh[symtab_ix].info = 2;                         // index of the first global symbol
@@ -282,7 +284,7 @@ void write_executable(const char *path) {
         Sym *s = &M->syms[i];
         if (s->bytes && s->used && s->sect != SEC_BSS) memcpy(out + (s->addr - base), s->bytes, (size_t)s->size);
     }
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < ndw; i++)
         if (dw[i].n) memcpy(out + dw_off[i], dw[i].p, (size_t)dw[i].n);
     for (int i = 0; i < g_ncrelocs; i++) { // RIP-relative references from code
         CodeReloc *r = &g_crelocs[i];
@@ -301,7 +303,7 @@ void write_executable(const char *path) {
     wpos = 0;
     if (mac) {
         int64_t data_addr = base + data_off, data_vmsize = align_up(mem_data_size, PAGE);
-        int ncmds = 3 + (has_data ? 1 : 0) + (debug ? 1 : 0) + (symbols ? 3 : 0);
+        int ncmds = 3 + (has_data ? 1 : 0) + (ndw ? 1 : 0) + (symbols ? 3 : 0);
         // section numbers, as symbols refer to them: __text is 1, then the others in file order
         int sect_data = nt + 1, sect_bss = nt + (has_dsect ? 2 : 1);
         w32(0xfeedfacf);         // MH_MAGIC_64
@@ -322,12 +324,12 @@ void write_executable(const char *path) {
                 macho_section("__bss", "__DATA", data_addr + bss_start, mem_data_size - bss_start, 0, 4, 0x1); // zero fill
         }
         int64_t next_addr = has_data ? data_addr + data_vmsize : data_addr;
-        if (debug) { // like Go, keep the debug sections in the executable itself, in a __DWARF segment
+        if (ndw) { // like Go, keep the debug sections in the executable itself, in a __DWARF segment
             macho_segment("__DWARF", (uint64_t)next_addr, (uint64_t)align_up(dw_total, PAGE), (uint64_t)loaded_end,
-                          (uint64_t)dw_total, 1, 3);
-            static const char *names[3] = {"__debug_abbrev", "__debug_info", "__debug_line"};
-            for (int i = 0; i < 3; i++)
-                macho_section(names[i], "__DWARF", next_addr + (dw_off[i] - loaded_end), dw[i].n, dw_off[i], 0, 0x02000000);
+                          (uint64_t)dw_total, 1, ndw);
+            for (int i = 0; i < ndw; i++)
+                macho_section(dw_mac_names[dw_first + i], "__DWARF", next_addr + (dw_off[i] - loaded_end), dw[i].n, dw_off[i], 0,
+                              0x02000000);
             next_addr += align_up(dw_total, PAGE);
         }
         if (symbols) {

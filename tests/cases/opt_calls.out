@@ -1,0 +1,20 @@
+early neg 7
+early zero 5
+early 268
+many fast 78
+many 205
+fmany fast -75
+fmany 39862
+pressure 3456
+pressure 2 4606
+fpressure 21281
+parity 3
+sum_to 200010000
+tail_local 211
+via_pointer 128
+pairs 22912
+constants 12040290591480213
+ackermann 9
+hanoi 1023
+trace -4036090272237621428
+exit code: 0

@@ -20,10 +20,19 @@ build/%.o: src/%.c src/magnesium.h src/x64.h
 test: magnesium
 	./tests/run.sh
 
-# everything: the test suite, the encoder cross-check (needs nasm) and the binary-tool checks
+# everything: the test suite plus every check script (nasm, objdump, radare2 etc. are used
+# where installed; the last two take a few minutes)
 check: test
 	./tests/check_encoder.sh
 	./tests/check_tools.sh
+	./tests/check_bounds.sh
+	sh tests/check_docs.sh
+	sh tests/check_mgdis.sh
+	sh tests/check_mgfmt.sh
+
+# a short differential-fuzzing run against clang
+fuzz: magnesium
+	python3 tools/fuzz/mgfuzz.py --count 200 --seed 1
 
 bench: magnesium
 	python3 bench/run.py
@@ -36,4 +45,4 @@ install: magnesium
 clean:
 	rm -rf build magnesium
 
-.PHONY: all test check bench install clean
+.PHONY: all test check fuzz bench install clean

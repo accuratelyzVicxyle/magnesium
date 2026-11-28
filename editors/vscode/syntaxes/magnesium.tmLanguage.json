@@ -1,0 +1,300 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Magnesium",
+  "scopeName": "source.magnesium",
+  "fileTypes": [
+    "mg"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#characters"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#builtins"
+    },
+    {
+      "include": "#calls"
+    },
+    {
+      "include": "#names"
+    },
+    {
+      "include": "#properties"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.magnesium",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.magnesium",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        {
+          "name": "constant.character.escape.magnesium",
+          "match": "\\\\(?:[ntr0e\\\\\"']|x[0-9A-Fa-f]{2})"
+        },
+        {
+          "name": "invalid.illegal.escape.magnesium",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.magnesium",
+      "begin": "\"",
+      "end": "\"|$",
+      "patterns": [
+        {
+          "include": "#escapes"
+        }
+      ]
+    },
+    "characters": {
+      "name": "constant.character.magnesium",
+      "match": "'(?:[^'\\\\\\n]|\\\\(?:[ntr0e\\\\\"']|x[0-9A-Fa-f]{2}))'"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.magnesium",
+          "match": "\\b0[xX][0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.magnesium",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.magnesium",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.magnesium",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)\\b"
+        },
+        {
+          "name": "constant.numeric.integer.magnesium",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "comment": "fn name( and fn Type.method(",
+          "match": "\\b(fn)\\s+(?:([A-Za-z_][A-Za-z0-9_]*)(\\.))?([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.function.magnesium storage.type.function.magnesium"
+            },
+            "2": {
+              "name": "entity.name.type.magnesium"
+            },
+            "3": {
+              "name": "punctuation.accessor.magnesium"
+            },
+            "4": {
+              "name": "entity.name.function.magnesium"
+            }
+          }
+        },
+        {
+          "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.magnesium storage.type.magnesium"
+            },
+            "2": {
+              "name": "entity.name.type.magnesium"
+            }
+          }
+        },
+        {
+          "comment": "type Name = T;  (`type` is only a keyword at the start of a top-level declaration)",
+          "match": "^\\s*(type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?==)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.type.magnesium storage.type.magnesium"
+            },
+            "2": {
+              "name": "entity.name.type.magnesium"
+            }
+          }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.magnesium storage.modifier.magnesium"
+            },
+            "2": {
+              "name": "variable.other.constant.magnesium"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.magnesium",
+          "match": "\\b(if|else|while|for|in|loop|break|continue|return|defer|match)\\b"
+        },
+        {
+          "name": "keyword.control.import.magnesium",
+          "match": "\\bimport\\b"
+        },
+        {
+          "name": "keyword.declaration.magnesium storage.type.magnesium",
+          "match": "\\b(fn|struct|enum)\\b"
+        },
+        {
+          "name": "storage.modifier.magnesium",
+          "match": "\\b(let|var|const)\\b"
+        },
+        {
+          "name": "keyword.operator.word.magnesium",
+          "match": "\\b(as|sizeof)\\b"
+        }
+      ]
+    },
+    "types": {
+      "name": "support.type.primitive.magnesium storage.type.primitive.magnesium",
+      "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|isize|usize|f32|f64|bool|void)\\b"
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.magnesium",
+          "match": "\\b(true|false|null|undefined)\\b"
+        },
+        {
+          "name": "constant.language.os.magnesium",
+          "match": "\\b(OS_MACOS|OS_LINUX)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "name": "support.function.builtin.magnesium",
+      "match": "\\b(print|println|syscall|sqrt|mem_copy|mem_fill|assert)\\b(?=\\s*\\()"
+    },
+    "calls": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.call.magnesium"
+        }
+      }
+    },
+    "names": {
+      "patterns": [
+        {
+          "comment": "ALL_CAPS names are constants by convention",
+          "name": "variable.other.constant.magnesium",
+          "match": "\\b[A-Z][A-Z0-9_]+\\b"
+        },
+        {
+          "comment": "Capitalized names are types (structs, enums) by convention",
+          "name": "entity.name.type.magnesium",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "comment": "the `[]` of a slice type: []u8, [][]i64",
+          "name": "storage.modifier.slice.magnesium",
+          "match": "\\[\\](?=\\s*[*\\[A-Za-z_])"
+        },
+        {
+          "name": "keyword.operator.arrow.magnesium",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.range.magnesium",
+          "match": "\\.\\.=?"
+        },
+        {
+          "name": "keyword.operator.assignment.compound.magnesium",
+          "match": "(?:<<|>>|[-+*/%&|^])="
+        },
+        {
+          "name": "keyword.operator.comparison.magnesium",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.logical.magnesium",
+          "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.assignment.magnesium",
+          "match": "="
+        },
+        {
+          "name": "keyword.operator.bitwise.magnesium",
+          "match": "<<|>>|[&|^~]"
+        },
+        {
+          "name": "keyword.operator.arithmetic.magnesium",
+          "match": "[-+*/%]"
+        },
+        {
+          "name": "punctuation.accessor.magnesium",
+          "match": "\\."
+        },
+        {
+          "name": "punctuation.terminator.magnesium",
+          "match": ";"
+        },
+        {
+          "name": "punctuation.separator.magnesium",
+          "match": "[,:]"
+        }
+      ]
+    },
+    "properties": {
+      "match": "(\\.)(len|ptr)\\b(?!\\s*\\()",
+      "captures": {
+        "1": {
+          "name": "punctuation.accessor.magnesium"
+        },
+        "2": {
+          "name": "support.variable.property.magnesium"
+        }
+      }
+    }
+  }
+}

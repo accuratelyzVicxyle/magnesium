@@ -40,6 +40,8 @@ static Token *expect(TokKind k, const char *what) {
 static Expr *parse_expr(void);
 static Stmt *parse_stmt(void);
 static Stmt *parse_block(void);
+static int nesting; // current recursion depth of the parser itself
+static void enter(Loc loc);
 
 // ---------------------------------------------------------------- types
 
@@ -48,7 +50,16 @@ static bool type_start(void) {
     return k == T_IDENT || k == T_STAR || k == T_LBRACK || k == T_FN;
 }
 
+static TypeExpr *parse_type_inner(void);
+
 static TypeExpr *parse_type(void) {
+    enter(peek()->loc);
+    TypeExpr *te = parse_type_inner();
+    nesting--;
+    return te;
+}
+
+static TypeExpr *parse_type_inner(void) {
     TypeExpr *te = xalloc(sizeof *te);
     Token *t = next();
     te->loc = t->loc;
@@ -62,6 +73,11 @@ static TypeExpr *parse_type(void) {
         te->elem = parse_type();
         break;
     case T_LBRACK: {
+        if (accept(T_RBRACK)) { // []T
+            te->kind = TE_SLICE;
+            te->elem = parse_type();
+            break;
+        }
         te->kind = TE_ARRAY;
         bool saved = no_struct_lit;
         no_struct_lit = false;
@@ -95,6 +111,30 @@ static Expr *new_expr(ExprKind k, Loc loc) {
     Expr *e = xalloc(sizeof *e);
     e->kind = k;
     e->loc = loc;
+    return e;
+}
+
+// The compiler walks syntax trees recursively, so absurdly deep ones (machine-generated
+// code, mostly) are refused here with an error instead of overflowing the stack later.
+#define MAX_NESTING 1500
+
+static void enter(Loc loc) {
+    if (++nesting > MAX_NESTING)
+        error_at(loc, "code is nested too deeply (more than %d levels)", MAX_NESTING);
+}
+
+// Call on every finished interior node: records how tall the tree under it is.
+static Expr *fin(Expr *e) {
+    int d = 0;
+    if (e->a && e->a->depth > d) d = e->a->depth;
+    if (e->b && e->b->depth > d) d = e->b->depth;
+    if (e->c && e->c->depth > d) d = e->c->depth;
+    for (int i = 0; i < e->nargs; i++)
+        if (e->args[i]->depth > d) d = e->args[i]->depth;
+    e->depth = d + 1;
+    if (e->depth > MAX_NESTING)
+        error_at(e->loc, "expression is too deep or too long (more than %d levels); split it into several statements",
+                 MAX_NESTING);
     return e;
 }
 
@@ -149,10 +189,12 @@ static Expr *parse_primary(void) {
         }
         no_struct_lit = saved;
         expect(T_RBRACK, "`]`");
-        return e;
+        return fin(e);
     }
     case T_IDENT:
         // `Name { field: value, ... }` or `Name {}`
+        if (at(T_LBRACE) && no_struct_lit && peek2(1)->kind == T_IDENT && peek2(2)->kind == T_COLON)
+            error_at(t->loc, "a struct literal in a condition or loop header needs parentheses: `(%s { ... })`", t->str);
         if (at(T_LBRACE) && !no_struct_lit &&
             (peek2(1)->kind == T_RBRACE ||
              (peek2(1)->kind == T_IDENT && peek2(2)->kind == T_COLON))) {
@@ -172,7 +214,7 @@ static Expr *parse_primary(void) {
             }
             no_struct_lit = saved;
             expect(T_RBRACE, "`}`");
-            return e;
+            return fin(e);
         }
         e = new_expr(E_IDENT, t->loc);
         e->str = t->str;
@@ -198,21 +240,27 @@ static Expr *parse_postfix(void) {
             }
             no_struct_lit = saved;
             expect(T_RPAREN, "`)`");
-            e = c;
+            e = fin(c);
         } else if (accept(T_LBRACK)) {
+            // a[i], or a slice: a[lo..hi], a[lo..], a[..hi], a[..]
             Expr *ix = new_expr(E_INDEX, t->loc);
             ix->a = e;
             bool saved = no_struct_lit;
             no_struct_lit = false;
-            ix->b = parse_expr();
+            if (!at(T_DOTDOT) && !at(T_DOTDOTEQ)) ix->b = parse_expr();
+            if (at(T_DOTDOTEQ)) error_at(peek()->loc, "a slice excludes its end: write `lo..hi`, not `lo..=hi`");
+            if (accept(T_DOTDOT)) {
+                ix->kind = E_SLICE;
+                if (!at(T_RBRACK)) ix->c = parse_expr();
+            }
             no_struct_lit = saved;
             expect(T_RBRACK, "`]`");
-            e = ix;
+            e = fin(ix);
         } else if (accept(T_DOT)) {
             Expr *f = new_expr(E_FIELD, t->loc);
             f->a = e;
             f->str = expect(T_IDENT, "a field name after `.`")->str;
-            e = f;
+            e = fin(f);
         } else {
             return e;
         }
@@ -230,8 +278,10 @@ static Expr *parse_unary(void) {
         next();
         Expr *e = new_expr(E_UNARY, t->loc);
         e->op = t->kind;
+        enter(t->loc);
         e->a = parse_unary();
-        return e;
+        nesting--;
+        return fin(e);
     }
     case T_ANDAND: { // `&&x` is `&(&x)`
         next();
@@ -240,8 +290,8 @@ static Expr *parse_unary(void) {
         inner->a = parse_unary();
         Expr *e = new_expr(E_UNARY, t->loc);
         e->op = T_AMP;
-        e->a = inner;
-        return e;
+        e->a = fin(inner);
+        return fin(e);
     }
     default: return parse_postfix();
     }
@@ -253,7 +303,7 @@ static Expr *parse_cast(void) {
         Expr *c = new_expr(E_CAST, next()->loc);
         c->a = e;
         c->tex = parse_type();
-        e = c;
+        e = fin(c);
     }
     return e;
 }
@@ -274,11 +324,15 @@ static int binprec(TokKind k) {
 }
 
 static Expr *parse_binary(int minprec) {
+    enter(peek()->loc);
     Expr *lhs = parse_cast();
     for (;;) {
         Token *t = peek();
         int prec = binprec(t->kind);
-        if (!prec || prec < minprec) return lhs;
+        if (!prec || prec < minprec) {
+            nesting--;
+            return lhs;
+        }
         next();
         Expr *rhs = parse_binary(prec + 1);
         if (prec == 3 && binprec(peek()->kind) == 3)
@@ -287,7 +341,7 @@ static Expr *parse_binary(int minprec) {
         e->op = t->kind;
         e->a = lhs;
         e->b = rhs;
-        lhs = e;
+        lhs = fin(e);
     }
 }
 
@@ -312,11 +366,13 @@ static Stmt *new_stmt(StmtKind k, Loc loc) {
 
 static Stmt *parse_block(void) {
     Stmt *b = new_stmt(S_BLOCK, expect(T_LBRACE, "`{`")->loc);
+    enter(b->loc);
     while (!at(T_RBRACE)) {
         if (at(T_EOF)) error_at(b->loc, "unclosed `{`");
         Stmt *s = parse_stmt();
         PUSH(b->stmts, b->nstmts, s);
     }
+    nesting--;
     next();
     return b;
 }
@@ -343,7 +399,11 @@ static Stmt *parse_if(void) {
     Stmt *s = new_stmt(S_IF, next()->loc);
     s->e = parse_header_expr();
     s->body = parse_block();
-    if (accept(T_ELSE)) s->els = at(T_IF) ? parse_if() : parse_block();
+    if (accept(T_ELSE)) {
+        enter(s->loc); // an `else if` chain is as deep as it is long
+        s->els = at(T_IF) ? parse_if() : parse_block();
+        nesting--;
+    }
     return s;
 }
 
@@ -375,8 +435,10 @@ static Stmt *parse_stmt(void) {
         s->name = expect(T_IDENT, "a loop variable name")->str;
         expect(T_IN, "`in`");
         s->e = parse_header_expr();
-        expect(T_DOTDOT, "`..`");
-        s->e2 = parse_header_expr();
+        if (at(T_DOTDOT) || at(T_DOTDOTEQ)) { // for i in a..b / a..=b; otherwise for x in collection
+            s->incl = next()->kind == T_DOTDOTEQ;
+            s->e2 = parse_header_expr();
+        }
         s->body = parse_block();
         return s;
     }
@@ -566,6 +628,18 @@ void parse_file(Program *prog, const char *path, const Loc *from) {
             break;
         case T_LET:
             error_at(t->loc, "`let` is not allowed at top level; use `const` or `var`");
+        case T_IDENT:
+            // `type Name = T;` (`type` is only special here, so it stays usable as a name)
+            if (strcmp(t->str, "type") == 0 && peek2(1)->kind == T_IDENT) {
+                next();
+                d = new_decl(D_ALIAS, peek()->loc);
+                d->name = next()->str;
+                expect(T_ASSIGN, "`=` after the alias name");
+                d->tex = parse_type();
+                expect(T_SEMI, "`;`");
+                break;
+            }
+            // fallthrough
         default:
             error_at(t->loc, "expected a declaration, found `%.*s`", t->len, t->start);
         }

@@ -1,0 +1,63 @@
+argc: true
+unset variable: true
+every variable found: true
+pid positive: true
+signal 0 to self: true
+ENOENT EEXIST ECONNREFUSED ENOTEMPTY OK E?
+no such file or directory; permission denied
+mkdir: true
+mkdir again: EEXIST
+is dir: true
+create: true
+write: true
+seek end: true
+is file: true
+size: 13
+seek set: true
+read at 7: world
+seek cur: true
+fstat: true
+nlink 1: true
+mtime sane: true
+write to read-only fd: EBADF
+closed fd: EBADF
+appended: hello, world
+more
+ftruncate: true
+after truncate: 5
+chmod: true
+permissions now: 384
+rename: true
+old name: ENOENT, new size: 5
+mkdir sub: true
+dir open: true
+.(dir) ..(dir) b.txt(file) sub(dir) 
+list a file: ENOTDIR
+getcwd: true
+chdir: true
+cwd is sub: true
+tiny buffer: ENAMETOOLONG
+relative open: true
+chdir back: true
+rmdir non-empty: ENOTEMPTY
+open missing: ENOENT
+write a dir: EISDIR
+exclusive create: EEXIST
+cleanup: true
+gone: true
+pipe: true
+through the pipe: ping (4 bytes, then end of file)
+ignore SIGPIPE: true
+pipe again: true
+write with no reader: EPIPE
+restore SIGPIPE: true
+dup: true
+written via fd 9
+child: hello from pid true
+waitpid: true
+child exited: true, code 7
+sh exit 3 -> 3
+killed -> 137
+missing program -> 127
+sleep: true
+exit code: 0

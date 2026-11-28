@@ -11,11 +11,12 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#what-the-compiler-produces">Generated code</a> ·
-  <a href="#language-tour">Language tour</a> ·
-  <a href="#working-with-binary-tools">Binary tools</a> ·
+  <a href="docs/tutorial.md">Tutorial</a> ·
+  <a href="docs/language.md">Language reference</a> ·
+  <a href="docs/README.md#standard-library">Standard library</a> ·
+  <a href="#tools-written-in-magnesium">Tools</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#how-it-works">Internals</a>
+  <a href="docs/internals.md">Internals</a>
 </p>
 
 ---
@@ -27,23 +28,33 @@ fn Vec2.length(self: *Vec2) f64 {
     return sqrt(self.x * self.x + self.y * self.y);
 }
 
+fn total(lengths: []f64) f64 {
+    var sum = 0.0;
+    for x in lengths { sum += x; }
+    return sum;
+}
+
 fn main() {
-    let v = Vec2 { x: 3.0, y: 4.0 };
-    println("length = ", v.length());
+    var points: [3]Vec2 = [Vec2 { x: 3.0, y: 4.0 }, Vec2 { x: 6.0, y: 8.0 }, Vec2 { x: 5.0, y: 12.0 }];
+    var lengths: [3]f64;
+    for i in 0..3 { lengths[i] = points[i].length(); }
+    println("total length = ", total(&lengths));
 }
 ```
 
-The Magnesium compiler turns source code directly into x86-64 machine code and writes the executable file itself. Nothing else is in the pipeline: a Magnesium program is a static executable that talks to the operating system kernel through raw system calls. Even the runtime (printing, memory allocation, input) is written in Magnesium.
+The Magnesium compiler turns source code directly into x86-64 machine code and writes the executable file itself. Nothing else is in the pipeline: a Magnesium program is a static executable that talks to the operating system kernel through raw system calls. The runtime, the standard library, a disassembler and a code formatter are all written in Magnesium.
 
 ## At a glance
 
 | | |
 | --- | --- |
-| **Own backend** | Its own optimizer, instruction encoder, and Mach-O and ELF writers. The compiler is about 6,900 lines of C with no dependencies. |
-| **Tiny executables** | Hello world is under 6 KB with its symbol table. The smallest program is 248 bytes. |
-| **Fast code** | Within 15% of `clang -O1` on every benchmark, and 1.3 to 3.5 times faster than unoptimized C. |
+| **Own backend** | Its own optimizer, register allocator, instruction encoder, and Mach-O and ELF writers. The compiler is about 11,500 lines of C with no dependencies. |
+| **Fast code** | Faster than `clang -O1` on 7 of 14 benchmarks and level with it on 4 more; 1.3 to 7 times faster than unoptimized C on all of them. |
+| **Safe by default, raw when you ask** | Arrays and slices are bounds-checked with clear panic messages; raw pointers and `--unchecked` are there when you want none of it. |
+| **Small executables** | Hello world is under 9 KB with its symbol table; the smallest program is 248 bytes. |
 | **Cross-compiles** | macOS builds Linux executables and Linux builds macOS ones, with one flag. |
-| **Tool-friendly** | Executables carry named symbols and standard sections, and `-g` adds source line information, so objdump, radare2, gdb and lldb read them like any other program. |
+| **Tool-friendly** | Executables carry named symbols, standard sections and unwind tables, and `-g` adds source lines, so objdump, radare2, gdb and lldb read them like any other program. |
+| **A real library** | 16 modules written in Magnesium: strings, collections, hashing, files, processes, TCP networking, time, and a full math library with no libm underneath. |
 | **You can see everything** | `magnesium asm` prints exactly the instructions that will run. |
 
 ## Quick start
@@ -73,8 +84,6 @@ docker build -t magnesium .
 docker run --rm -v "$PWD":/work magnesium run examples/hello.mg
 ```
 
-### Commands
-
 | Command | Effect |
 | --- | --- |
 | `magnesium build file.mg [-o out]` | Compile to a native executable |
@@ -85,8 +94,23 @@ docker run --rm -v "$PWD":/work magnesium run examples/hello.mg
 | --- | --- |
 | `--target macos\|linux` | Operating system to build for (default: the one you are on) |
 | `-g` | Add debug information: source files and line numbers for gdb, lldb and objdump |
-| `--strip` | Leave out the symbol table |
+| `--unchecked` | Remove run-time bounds checks on arrays and slices (`assert` still runs) |
+| `--strip` | Leave out the symbol table, unwind tables and debug information |
 | `--no-std` | Leave out the runtime entirely; see `examples/tiny.mg`, which with `--strip` builds into a 248-byte Linux executable |
+
+## Documentation
+
+| | |
+| --- | --- |
+| [Tutorial](docs/tutorial.md) | From installing to real programs: structs and methods, pointers and memory, files, command-line arguments, system calls, debugging with `-g`, reading the assembly, cross-compiling. Every example is a complete program. |
+| [Language reference](docs/language.md) | Every rule: types, operators and their exact semantics, conversions, `defer` and `match`, compile-time constants, built-ins, what traps and what is undefined, imports, and the grammar. |
+| [Standard library](docs/README.md#standard-library) | One page per module. |
+| [Internals](docs/internals.md) | How the compiler works: the IR, the optimization passes, register allocation, the calling convention, instruction encoding, the Mach-O and ELF files it writes, DWARF, and the `_start` stub. |
+| [FAQ](docs/faq.md) | Why no LLVM, speed compared with C, what is missing, platform support, debugging and inspecting executables. |
+| [Editor support](editors/README.md) | Syntax highlighting for VS Code and Vim. |
+| [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) | Building, the test scripts, code conventions; what changed in each version. |
+
+Every complete program in the documentation is compiled and run by `tests/check_docs.sh`, which also checks that the output shown is what the program prints.
 
 ## What the compiler produces
 
@@ -100,27 +124,31 @@ fn sum_squares(n: i64) i64 {
 }
 ```
 
-compiles to:
+compiles to this (shown with `asm -g`, which keeps each function separate instead of inlining it into its caller):
 
 ```asm
 sum_squares:
     xor eax, eax
-    xor esi, esi
-    jmp .L2
+    xor edx, edx
+    test rdi, rdi
+    jle .L1
+    nop dword [byte rax+rax+0]
 .L3:
-    mov rdx, rsi
-    imul rdx, rsi
-    add rax, rdx
-    add rsi, 1
-.L2:
-    cmp rsi, rdi
+    mov rsi, rdx
+    imul rsi, rdx
+    add rax, rsi
+    add rdx, 1
+    cmp rdx, rdi
     jl .L3
+.L1:
     ret
 ```
 
-Variables live in registers, the loop test sits at the bottom so each iteration takes one branch, and no stack frame is needed.
+Variables live in registers, the loop is entered only if it will run and then takes one branch per iteration, its head is aligned with a padding `nop`, and no stack frame is needed.
 
 ## Language tour
+
+The [tutorial](docs/tutorial.md) and the [language reference](docs/language.md) cover everything; this is the short version.
 
 ### Variables and types
 
@@ -130,6 +158,7 @@ var b: u8 = 250;      // mutable
 var c: f32;           // zero-initialized
 var buf: [4096]u8 = undefined;   // explicitly left uninitialized
 const LIMIT = 1024;   // compile-time constant
+type Bytes = []u8;    // type alias
 ```
 
 | Types | |
@@ -137,18 +166,13 @@ const LIMIT = 1024;   // compile-time constant
 | `i8 i16 i32 i64`, `u8 u16 u32 u64`, `isize usize` | integers; arithmetic wraps on overflow |
 | `f32 f64` | floats |
 | `bool` | `true` / `false` |
-| `*T` | pointer; `*void` converts to and from any pointer |
+| `*T` | raw pointer; `*void` converts to and from any pointer |
 | `[N]T` | fixed-size array, a value type |
+| `[]T` | slice: a pointer and a length |
 | `struct` | value type with C-compatible layout |
 | `fn(A, B) R` | function pointer |
 
-Literals take the type their context asks for (`let x: u8 = 200;`, `let y: f32 = 1;`); otherwise integers are `i64` and floats `f64`. Character literals such as `'a'` are `u8`; string literals are NUL-terminated `*u8`. Everything else converts explicitly with `as`:
-
-```rust
-let ratio = count as f64 / total as f64;
-let low = big as u8;                  // truncates
-let addr = ptr as u64;                // pointer <-> integer
-```
+Literals take the type their context asks for (`let x: u8 = 200;`, `let y: f32 = 1;`); otherwise integers are `i64` and floats `f64`. Character literals such as `'a'` are `u8`; string literals are NUL-terminated `*u8`, or `[]u8` where a slice is wanted. Everything else converts explicitly with `as`.
 
 ### Functions and control flow
 
@@ -159,15 +183,13 @@ fn add(a: i64, b: i64) i64 {
 
 if x > 0 { ... } else if x < 0 { ... } else { ... }
 while n != 1 { n = n / 2; }
-for i in 0..n { ... }     // i runs from 0 to n-1
-loop {                    // forever, until break/return
+for i in 0..n { ... }      // 0 to n-1
+for i in 1..=n { ... }     // 1 to n
+for x in items { ... }     // every element of an array or slice
+loop {                     // forever, until break/return
     if done() { break; }
 }
-```
 
-`match` picks one arm by value. Arms take one or more compile-time constants (numbers, characters, enum members), there is no fall-through, and `else` catches the rest:
-
-```rust
 match c {
     '+', '-' => { kind = Kind.Sign; }
     ' ', '\n', '\t' => { kind = Kind.Space; }
@@ -175,7 +197,7 @@ match c {
 }
 ```
 
-Parameters are immutable. Conditions must be `bool`; `&&` and `||` short-circuit. Operators bind as you would expect: `x & mask == 0` means `(x & mask) == 0`. The entry point is `fn main()` or `fn main(argc: i64, argv: **u8)`, returning nothing or an integer exit code.
+Parameters are immutable. Conditions must be `bool`; `&&` and `||` short-circuit. Operators bind as you would expect: `x & mask == 0` means `(x & mask) == 0`. `match` arms take compile-time constants and never fall through. The entry point is `fn main()` or `fn main(argc: i64, argv: **u8)`, returning nothing, `i64` or `i32`.
 
 ### Structs, methods and enums
 
@@ -192,7 +214,36 @@ let q = p;                 // structs and arrays copy by value
 enum Color { Red, Green = 5, Blue }   // i32 constants: Color.Blue == 6
 ```
 
-Field access reaches through pointers (`ptr.field`). A struct literal directly inside an `if`/`while`/`for` header needs parentheses.
+### Slices and bounds checking
+
+```rust
+type Bytes = []u8;
+
+fn count(text: Bytes, wanted: u8) i64 {
+    var n = 0;
+    for c in text {
+        if c == wanted { n += 1; }
+    }
+    return n;
+}
+
+fn main() i64 {
+    var primes: [6]i64 = [2, 3, 5, 7, 11, 13];
+    let middle = primes[1..4];          // a slice: pointer + length, no copy
+    println(middle.len, " ", middle[0], " ", middle[2]);   // 3 3 7
+    println(count("mississippi", 's'));                    // 4
+    assert(middle.len == 3);
+    let i = 9;
+    println(primes[i]);                 // stops the program: index out of range
+    return 0;
+}
+```
+
+```text
+panic: index 9 out of range for length 6 at slices.mg:17
+```
+
+Indexing an array or a slice is checked at run time; a constant index that is out of range is a compile error. In the common loop shapes (`for i in 0..N`, `for x in xs`) the compiler proves the index is in range and emits no check at all. Where it cannot, a check costs one compare and a never-taken branch, which can be 20–40% in the very tightest loops. Raw pointers (`p[i]`, `s.ptr[i]`) are never checked, and `--unchecked` removes every check.
 
 ### Pointers and memory
 
@@ -200,10 +251,10 @@ Field access reaches through pointers (`ptr.field`). A struct literal directly i
 let xs: *i64 = alloc(n * sizeof(i64));
 defer free(xs);            // runs when the scope exits, however it exits
 
-xs[0] = 1;                 // indexing
+xs[0] = 1;                 // raw pointer indexing: unchecked
 *(xs + 1) = 2;             // arithmetic, in units of the element
 let first = &arr[0];       // address-of
-let view: *i64 = &arr;     // *[N]T converts to *T
+let view: []i64 = &arr;    // an array converts to a slice (or to *i64)
 ```
 
 `defer` runs a statement or block at scope exit, in reverse order of declaration, including on `return`, `break` and `continue`.
@@ -222,43 +273,75 @@ fn main() i64 {
 
 `OS_MACOS` and `OS_LINUX` are compile-time constants, so the branch that does not apply is never compiled in.
 
-### Built into the compiler
+## Standard library
 
-| | |
+`std/core` is loaded automatically; the rest is one `import "std/name";` away. Every module is written in Magnesium on top of raw system calls, and has a reference page under [docs/std/](docs/README.md#standard-library).
+
+| Module | What it gives you |
 | --- | --- |
-| `print(a, b, ...)`, `println(...)` | print any mix of strings, integers, floats, booleans and pointers |
-| `syscall(number, args...)` | raw system call with up to six arguments; errors return as negative numbers |
-| `sqrt(x)` | square root, one instruction |
-| `mem_copy(dst, src, n)`, `mem_fill(dst, byte, n)` | block copy and fill (`rep movsb` / `rep stosb`) |
-| `sizeof(T)` | size of a type in bytes |
-| `OS_MACOS`, `OS_LINUX` | compile-time booleans; an `if` on them costs nothing at run time |
+| `std/core` | `print`/`println` support, input, `alloc`/`free`, C-string basics, `exit`, `panic`, raw `sys_*` calls |
+| `std/str` | String helpers, number parsing and formatting (correctly rounded), a growable `StrBuf` |
+| `std/vec` | Growable arrays: `VecI64`, `Bytes`, and `Vec` for any fixed-size element |
+| `std/map` | Hash maps: `MapU64` and `MapStr` |
+| `std/hash` | FNV-1a, CRC-32, SHA-256, MD5 |
+| `std/encode` | Hex and Base64 |
+| `std/fs` | Read and write whole files |
+| `std/os` | Arguments and environment, processes, file descriptors, `stat`, directories, signals |
+| `std/net` | IPv4 TCP and UDP sockets |
+| `std/time` | Wall clock, monotonic clock, calendar dates, ISO-8601 |
+| `std/path` | `basename`, `dirname`, `join`, `clean` |
+| `std/math` | `sin`, `cos`, `exp`, `ln`, `pow` and the rest, within about 1 ulp of a correctly rounded result for most functions |
+| `std/bits` | Population count, leading/trailing zeros, rotates, byte swaps |
+| `std/complex` | Complex numbers |
+| `std/sort` | Quicksort for integers, generic sort with a comparison function |
+| `std/rand` | A seedable xorshift generator |
 
-### Standard library
-
-`lib/std/core.mg` is loaded automatically. Other modules are included with `import "std/math";`; import paths resolve relative to the importing file, then to `lib/`.
-
-| Module | Contents |
-| --- | --- |
-| `std/core` | `print_int`, `print_fixed(x, digits)`, `flush`, `eprint`; `read_byte`, `read_line`; `alloc`, `alloc_zeroed`, `realloc`, `free`; `strlen`, `str_eq`, `mem_eq`, `parse_int`; `exit`, `panic`; `sys_read`, `sys_write`, `sys_open`, `sys_close`, `sys_mmap`, `sys_munmap` |
-| `std/math` | `PI`, `abs`, `min`, `max`, `fabs`, `fmin`, `fmax`, `floor`, `ceil`, `trunc`, `powi`, `gcd` |
-| `std/fs` | `read_file(path, &len)`, `write_file(path, data, len)`, `read_fd(fd, &len)` |
-| `std/sort` | `sort_i64(xs, n)`; `sort_by(base, n, size, less)` for any element type |
-| `std/rand` | `Rng.new(seed)`, `rng.next()`, `rng.below(n)`, `rng.float()`: a reproducible xorshift generator |
-
-Output is buffered and flushed at exit, before input is read, and by `flush()`.
+`std/math` is a port of the fdlibm/musl algorithms and keeps their copyright notice in the file.
 
 ### Examples
 
-| File | Shows |
-| --- | --- |
-| `examples/hello.mg` | The smallest complete program |
-| `examples/shapes.mg` | Structs, methods, enums and function pointers |
-| `examples/arena.mg` | A bump allocator on memory taken straight from the kernel |
-| `examples/wc.mg` | Reading stdin: counts lines, words and bytes |
-| `examples/hexdump.mg` | A hex dump tool for files or stdin |
-| `examples/strings.mg` | Finds readable text in a binary, like the Unix `strings` |
-| `examples/brainfuck.mg` | A Brainfuck interpreter built around `match` |
-| `examples/tiny.mg` | No runtime at all, only a system call |
+`examples/` has 21 programs, among them: a ray tracer that writes a PPM image (`raytracer.mg`), an HTTP file server (`httpd.mg`) and client (`httpget.mg`), `sha256sum.mg`, a word-frequency counter (`wordfreq.mg`), `ls.mg` and `cat.mg`, a hex dumper (`hexdump.mg`), a `strings` clone, a Brainfuck interpreter, Conway's Life, a pi-digit spigot, a prime sieve, a bump allocator (`arena.mg`) and a 248-byte program with no runtime at all (`tiny.mg`).
+
+## Tools written in Magnesium
+
+Two larger programs in `apps/` show the language carrying real work, and take the first steps toward a toolchain that builds itself.
+
+### mgdis: a disassembler
+
+`apps/mgdis` is an x86-64 disassembler and binary inspector in about 4,100 lines of Magnesium. It reads the ELF and Mach-O executables the compiler writes (and other x86-64 ELF64 and Mach-O files) and prints an objdump-style listing:
+
+```sh
+./magnesium build apps/mgdis/mgdis.mg -o mgdis
+./mgdis prog              # disassembly with function labels
+./mgdis -h prog           # format, entry point, segments, sections
+./mgdis -s prog           # symbol table
+./mgdis -l -f main prog   # one function, with source lines (-g builds)
+```
+
+```
+00000000004005ee <Shape.area>:
+; examples/shapes.mg:16
+  4005ee:  48 63 07                       movsxd  rax, dword ptr [rdi]
+  4005f1:  48 85 c0                       test    rax, rax
+  4005f4:  0f 85 13 00 00 00              jne     0x40060d <Shape.area+0x1f>
+  4005fa:  f2 0f 10 47 08                 movsd   xmm0, qword ptr [rdi+0x8]
+  4005ff:  f2 0f 59 05 69 02 00 00        mulsd   xmm0, qword ptr [rip+0x269]     # 0x400870 (3.141593)
+```
+
+The compiler is its own test oracle: `tests/check_mgdis.sh` requires mgdis's output to match the compiler's own listing instruction for instruction, across every test, example, benchmark and app on both targets, including mgdis disassembling itself. Details are in [docs/mgdis.md](docs/mgdis.md).
+
+### mgfmt: a code formatter
+
+`apps/mgfmt` is a Magnesium lexer, parser and formatter in about 3,300 lines of Magnesium. Its parser mirrors the compiler's, down to identical error messages.
+
+```sh
+./magnesium build apps/mgfmt/mgfmt.mg -o mgfmt
+./mgfmt file.mg            # print the formatted source
+./mgfmt -w file.mg         # rewrite in place
+./mgfmt --check file.mg    # exit 1 if it would change
+```
+
+`tests/check_mgfmt.sh` checks, for every source file in the repository, that formatting is stable, loses no token and no comment, and that the formatted program compiles to a byte-identical executable. Details are in [docs/mgfmt.md](docs/mgfmt.md).
 
 ## Working with binary tools
 
@@ -266,50 +349,44 @@ Magnesium executables are ordinary, well-formed Mach-O and ELF files, so disasse
 
 - **Symbols.** Every function and every global variable is a named symbol with its address (and, on ELF, its size and type). Methods are named `Type.method`. The entry stub is `_start` (`start` on macOS).
 - **Sections.** Code, string literals, constants, initialized data and zeroed data sit in the conventional sections: `.text`, `.rodata`, `.data`, `.bss` on ELF and `__text`, `__cstring`, `__const`, `__data`, `__bss` on Mach-O.
-- **Familiar calling convention.** Arguments travel in `rdi rsi rdx rcx r8 r9` and `xmm0`-`xmm7`, results in `rax` or `xmm0`, as in the System V convention, so the default assumptions of analysis tools fit. Structs and arrays are passed by pointer.
+- **Unwind tables.** Every non-stripped executable carries `.debug_frame`, so debuggers can walk the stack.
+- **Familiar calling convention.** Arguments travel in `rdi rsi rdx rcx r8 r9` and `xmm0`-`xmm7`, results in `rax` or `xmm0`, as in the System V convention. Structs, arrays and slices are passed by pointer.
+- **Source lines with `-g`.** DWARF line tables and function entries; `-g` also turns inlining off so breakpoints and backtraces match the source. Local variables and types are not described yet.
 
 ```sh
 objdump -d -M intel prog            # disassembly with function labels and resolved calls
 nm -n prog                          # symbol list (readelf -s / otool -l for more)
 r2 -A prog                          # then: afl, pdf @ sym.Vec3.dot, axt sym.Vec3.dot, iz
-gdb prog                            # break main, break 'Vec3.dot', run, bt
+gdb prog                            # break main, break 'Vec3.dot', break prog.mg:12, run, bt
 lldb prog                           # b main, breakpoint set -F Vec3.dot, run, bt
 ```
 
-On macOS, symbol names carry the platform's leading underscore (`_main`, `sym._Vec3.dot` in radare2). Method names contain a dot, so gdb wants them quoted and lldb wants `-F`.
-
-### Source-level debugging
-
-Build with `-g` and the executable also carries DWARF debug information: which source file and line every instruction came from, and where each function is declared.
-
-```sh
-magnesium build -g prog.mg
-gdb prog          # break prog.mg:12, run, next, bt      (lldb: breakpoint set -f prog.mg -l 12)
-objdump -dl prog  # disassembly annotated with file:line
-```
-
-`-g` also turns inlining off, so every function stays a real function and breakpoints and backtraces match the source. Local variables and types are not described yet, so debuggers show lines and registers but cannot print a variable by name.
-
-Checked with llvm-objdump, GNU objdump, nm, otool, readelf, dwarfdump, radare2, rizin, gdb and lldb; `tests/check_tools.sh` automates most of that. Ghidra and IDA read the same tables but have not been tried.
-
-`--strip` removes the symbol table (and, on ELF, the section table) for the smallest possible file.
+On macOS, symbol names carry the platform's leading underscore (`_main`). Method names contain a dot, so gdb wants them quoted and lldb wants `-F`. Checked with llvm-objdump, GNU objdump, nm, otool, readelf, dwarfdump, radare2, rizin, gdb and lldb; Ghidra and IDA read the same tables but have not been tried.
 
 ## Benchmarks
 
 `make bench` (needs clang and python3) builds each program in `bench/` from Magnesium and from equivalent C at three optimization levels, checks that all outputs match, and reports the best CPU time of five runs.
 
-Measured on an x86-64 Mac (macOS 12, Apple clang 14). CPU seconds, lower is better:
+Measured on an x86-64 Mac (Intel i7-5650U, macOS 12, Apple clang 14). CPU seconds, lower is better:
 
-| Benchmark | What it stresses | Magnesium | C `-O0` | C `-O1` | C `-O2` | Magnesium / C `-O2` |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `fib` | recursive calls | 1.72 | 2.23 | 1.66 | 1.12 | 1.53× |
-| `mandelbrot` | branchy float loop | 0.56 | 1.04 | 0.55 | 0.55 | 1.01× |
-| `matmul` | 900×900 matrix product | 0.72 | 2.47 | 0.68 | 0.52 | 1.38× |
-| `nbody` | float math on structs | 2.32 | 5.36 | 2.02 | 1.56 | 1.49× |
-| `sieve` | 100 MB byte array | 1.36 | 2.38 | 1.40 | 1.26 | 1.08× |
-| `xorshift` | 64-bit shifts and xors | 2.06 | 7.30 | 2.34 | 2.00 | 1.03× |
+| Benchmark | What it stresses | Magnesium | C `-O0` | C `-O1` | C `-O2` | Magnesium / C `-O1` | Magnesium / C `-O2` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bintree` | allocation, pointer chasing | 0.89 | 1.54 | 1.09 | 0.99 | 0.82× | 0.90× |
+| `calls` | many small functions | 0.85 | 6.25 | 2.92 | 0.71 | 0.29× | 1.20× |
+| `fib` | recursion | 2.07 | 3.02 | 2.14 | 1.45 | 0.97× | 1.43× |
+| `hashmap` | open-addressing hash table | 0.57 | 1.34 | 0.61 | 0.44 | 0.93× | 1.31× |
+| `interp` | bytecode interpreter (`match`) | 0.51 | 1.09 | 0.55 | 0.41 | 0.93× | 1.24× |
+| `mandelbrot` | branchy float loop | 0.75 | 1.45 | 0.73 | 0.71 | 1.03× | 1.05× |
+| `matmul` | 900×900 matrix product | 0.79 | 3.64 | 0.92 | 0.61 | 0.86× | 1.30× |
+| `nbody` | float math on structs | 3.01 | 7.58 | 2.88 | 2.17 | 1.05× | 1.38× |
+| `particles` | struct arrays, float updates | 0.97 | 2.70 | 0.92 | 0.90 | 1.05× | 1.08× |
+| `queens` | recursion over global arrays | 1.17 | 1.47 | 0.85 | 0.86 | 1.38× | 1.36× |
+| `sieve` | 100 MB byte array | 1.28 | 3.43 | 1.33 | 1.44 | 0.96× | 0.89× |
+| `sort` | quicksort and heapsort on integers | 0.84 | 1.40 | 0.72 | 0.67 | 1.17× | 1.25× |
+| `strops` | byte and string processing | 1.07 | 2.41 | 0.90 | 0.72 | 1.19× | 1.49× |
+| `xorshift` | 64-bit shifts and xors | 2.89 | 10.08 | 2.89 | 2.74 | 1.00× | 1.05× |
 
-Magnesium runs within 15% of `clang -O1` on every program (and ahead of it on two) and 1.3 to 3.5 times faster than unoptimized C. `clang -O2` stays ahead by 1% to 53%, most where it vectorizes loops or rewrites recursion (`matmul`, `nbody`, `fib`), which Magnesium does not do.
+Against `clang -O1`, Magnesium is faster on seven of the fourteen, within 5% on four, and 17% to 38% slower on three (`sort`, `strops`, `queens`). It is 1.3 to 7 times faster than unoptimized C on every one. `clang -O2` stays ahead on twelve, by 5% to 49%: it vectorizes, and it splits live ranges where Magnesium keeps a value in one place for its whole life. These are single runs on one laptop; the ratios move by several percent between runs.
 
 ## How it works
 
@@ -318,44 +395,39 @@ source.mg -> lexer -> parser -> type checker + IR builder -> optimizer -> regist
           -> x86-64 encoder -> Mach-O / ELF writer -> executable
 ```
 
-The compiler is about 6,900 lines of C in `src/` with no dependencies; the runtime and library are about 600 lines of Magnesium in `lib/std/`.
-
 | File | Job |
 | --- | --- |
 | `lex.c`, `parse.c` | Source text to syntax tree |
-| `gen.c` | Type checking and lowering to a three-address IR over virtual registers |
+| `gen.c` | Type checking, bounds-check insertion and elimination, lowering to a three-address IR over virtual registers |
 | `back.c` | Inlining, optimization, register allocation, instruction selection |
 | `x64.c` | Encodes each instruction into bytes (and into the listing for `magnesium asm`) |
-| `dwarf.c` | Builds the debug information for `-g` |
+| `dwarf.c` | Unwind tables, and the debug information for `-g` |
 | `exe.c` | Lays out code and data, resolves addresses, writes the Mach-O or ELF file with its symbol and section tables |
 
-Optimizations:
-
-- **Inlining.** Calls to small functions, and to any function with a single call site, are replaced by the function's body. Functions that end up with no callers are dropped.
-- **Register allocation.** Linear scan over live intervals; scalar locals live in registers unless their address is taken or registers run out.
-- **Constant folding and dead-code elimination**, including whole branches on compile-time conditions.
-- **Loop-invariant code motion** and **common-subexpression elimination**.
-- **Division by constants** becomes multiplication by a precomputed reciprocal; division and remainder by powers of two become shifts and masks.
-- **Addressing modes.** Index arithmetic folds into `[base + index*scale + offset]`, and loads fold into the instruction that uses them.
-- **Compare-and-branch fusion** and bottom-tested loops: one conditional jump per iteration.
-- **Unreachable functions are dropped**, so a program only carries the runtime code it calls.
+What the optimizer does: inlining; constant folding and dead-code elimination; store-to-load forwarding, dead-store elimination and common-subexpression elimination with alias analysis; loop-invariant code motion, loop rotation and strength reduction; conditional moves for small branches and jump tables for `match`; division by constants via multiplication; x86 addressing modes and memory operands; graph-colouring register allocation with copy coalescing; shrink-wrapped stack frames, tail calls and cold-code layout. The alias analysis assumes an index stays inside its object, which the bounds checks enforce for arrays and slices. [docs/internals.md](docs/internals.md) walks through all of it.
 
 ## How it is tested
 
 ```sh
 make test     # the test suite
-make check    # the test suite, plus the encoder and binary-tool checks below
+make check    # everything below
 ```
 
-- `make test` runs 45 programs: 11 that must print exact expected output and 34 that must be rejected with a specific error. Each of the 11 is built twice, normally and with `-g` (no inlining, debug info), and both must give the same output. `LINUX=1 make test` also cross-compiles them for Linux and runs them in Docker.
-- Three of those (`backend.mg`, `calls.mg`, `constdiv.mg`) target the code generator: register pressure, calling-convention corner cases, and division by constants. Their expected outputs were checked value for value against equivalent C programs.
-- `tests/check_encoder.sh` verifies the instruction encoder against NASM: the compiler's own listing for every test, example and benchmark, for both targets, must reassemble into exactly the bytes the compiler emitted.
-- `tests/check_tools.sh` inspects built executables with nm, otool, objdump, dwarfdump, lldb and radare2 (and, with `LINUX=1`, readelf and gdb in Docker) and checks that functions, globals, sections, strings, cross-references and source lines are all found.
+- **`tests/run.sh`**: 52 programs that must print exact expected output and 87 that must be rejected with a specific error message. Each runnable program is built twice, normally and with `-g`, and both must give the same output; `LINUX=1` also cross-compiles them and runs them in Docker.
+- **C references.** The tests aimed at the code generator were validated value for value against equivalent C programs.
+- **`tests/check_encoder.sh`**: the instruction encoder is checked against NASM. The compiler's own listing for every test, example, benchmark and app, for both targets, must reassemble into exactly the bytes the compiler emitted.
+- **`tests/check_tools.sh`**: built executables are inspected with nm, otool, objdump, dwarfdump, lldb and radare2 (and readelf and gdb in Docker).
+- **`tests/check_bounds.sh`**: run-time checks under `--unchecked` and `--no-std`.
+- **`tests/check_docs.sh`**, **`check_mgdis.sh`**, **`check_mgfmt.sh`**: the documentation's programs, the disassembler and the formatter, as described above.
+- **`tools/fuzz/mgfuzz.py`**: a differential fuzzer. It generates random programs as both Magnesium and C, builds the C with clang as the oracle, and compares outputs across build modes and both targets. A campaign of 21,000 programs against version 0.1 found seven compiler bugs, all fixed and covered by regression tests; 2,050 fresh programs against this version found none. `make fuzz` runs a short batch.
 
 ## Limits
 
 - x86-64 only; no ARM backend. Programs are static and cannot link C libraries.
-- No generics, closures, or tagged unions yet.
-- No bounds checks. Out-of-range indexing, dangling pointers and oversized variable shifts are undefined; division by zero traps.
-- The optimizer does not vectorize, and debug information covers lines and functions but not variables.
-- On macOS, programs call the kernel directly. Apple does not promise that interface stays stable across OS releases (tested on macOS 12).
+- No generics, closures, or tagged unions yet; enums are plain integers.
+- One global namespace: there are no modules or file-private names, so libraries prefix theirs.
+- Raw pointers are unchecked, and slices do not own or track the memory they point into. Division by zero and `MIN / -1` trap; a division whose result is unused may be removed.
+- The optimizer does not vectorize, and floats that stay alive across a call are kept in memory.
+- Debug information covers lines, functions and unwinding, but not variables.
+- No license has been chosen yet, so the code is "all rights reserved" by default.
+- On macOS, programs call the kernel directly. Apple does not promise that interface stays stable across OS releases (tested on macOS 12), and a few `std/os` calls use documented workarounds there.

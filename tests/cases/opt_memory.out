@@ -1,0 +1,22 @@
+two_ptrs same 20027
+two_ptrs diff 10007
+fields same 250
+fields diff 203
+views 4822671036544937
+narrow 1160967
+narrow neg 12886732678
+across_calls 4052111
+loop same 45
+loop diff 35
+guarded null 15
+guarded 33
+zero_trip 5
+zero_trip 3 17
+chase 11
+chase null 0
+copies 131771
+rmw -2148278676
+rmw neg 6148657831
+edges 484923
+counter 5
+exit code: 0

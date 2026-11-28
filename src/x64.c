@@ -267,7 +267,18 @@ static void branch(int short_op, int near_op, const char *name, int label) {
     L("%s %s.L%d", name, x_strict ? "near " : "", label);
 }
 
+void x_use_label(int label) { labels[label].used = true; } // keep its line in the listing
+
 void x_jmp(int label) { branch(0xEB, 0xE9, "jmp", label); }
+
+// Leave the function for another one (a tail call).
+void x_jmp_fn(int fn) {
+    b1(0xE9);
+    CodeReloc r = {g_code_len, -1, fn, 0};
+    PUSH(g_crelocs, g_ncrelocs, r);
+    b4(0);
+    L("jmp %s%s", x_strict ? "near " : "", x_fn_name(fn));
+}
 void x_jcc(int xcc, int label) { branch(0x70 | xcc, 0x0F80 | xcc, sfmt("j%s", ccnames[xcc]), label); }
 
 // ---------------------------------------------------------------- integer instructions
@@ -378,6 +389,11 @@ void x_test_rr(int a, int b) {
     L("test %s, %s", rn(a, 8), rn(b, 8));
 }
 
+void x_test_mr(XMem m, int r) {
+    op_rm(0, 1, 0x85, r, m, false, 0);
+    L("test %s, %s", ms(m), rn(r, 8));
+}
+
 void x_imul_rr(int d, int s) {
     op_rr(0, 1, 0x0FAF, d, s, false);
     L("imul %s, %s", rn(d, 8), rn(s, 8));
@@ -482,6 +498,11 @@ void x_call_fn(int fn) {
     PUSH(g_crelocs, g_ncrelocs, r);
     b4(0);
     L("call %s", x_fn_name(fn));
+}
+
+void x_jmp_r(int r) {
+    op_rr(0, 0, 0xFF, 4, r, false);
+    L("jmp %s", rn(r, 8));
 }
 
 void x_call_r(int r) {
@@ -613,4 +634,150 @@ void x_movups_load(int d, XMem m) {
 void x_movups_store(XMem m, int s) {
     op_rm(0, 0, 0x0F11, s, m, false, 0);
     L("movups %s, %s", ms(m), xn(s));
+}
+
+// ---------------------------------------------------------------- more integer forms
+
+// d = imm without touching the flags (x_mov_ri may use xor)
+void x_mov_ri_keepflags(int d, int64_t imm) {
+    if (imm != 0) {
+        x_mov_ri(d, imm);
+        return;
+    }
+    rex(0, 0, -1, d, false);
+    b1(0xB8 | (d & 7));
+    b4(0);
+    L("mov %s, 0", rn(d, 4));
+}
+
+void x_cmov_rr(int xcc, int d, int s) {
+    op_rr(0, 1, 0x0F40 | xcc, d, s, false);
+    L("cmov%s %s, %s", ccnames[xcc], rn(d, 8), rn(s, 8));
+}
+
+void x_cmov_rm(int xcc, int d, XMem m) {
+    op_rm(0, 1, 0x0F40 | xcc, d, m, false, 0);
+    L("cmov%s %s, %s", ccnames[xcc], rn(d, 8), ms(m));
+}
+
+// Flags of r & imm. Only the zero flag is meaningful: the narrowest encoding is used.
+void x_test_ri(int r, int32_t imm) {
+    if (imm >= 0 && imm <= 255) {
+        if (r == RAX) {
+            b1(0xA8);
+        } else {
+            rex(0, 0, -1, r, r >= 4);
+            b1(0xF6);
+            b1(0xC0 | (r & 7));
+        }
+        b1(imm);
+        L("test %s, %d", rn(r, 1), imm);
+    } else {
+        int w = imm < 0;
+        if (r == RAX) {
+            if (w) b1(0x48);
+            b1(0xA9);
+        } else {
+            rex(w, 0, -1, r, false);
+            b1(0xF7);
+            b1(0xC0 | (r & 7));
+        }
+        b4(imm);
+        L("test %s, %d", rn(r, w ? 8 : 4), imm);
+    }
+}
+
+// An immediate as the assembler sees it for an operand of `size` bytes.
+static int32_t imm_for(int32_t imm, int size) {
+    return size == 1 ? (int32_t)(int8_t)imm : size == 2 ? (int32_t)(int16_t)imm : imm;
+}
+
+void x_test_mi(XMem m, int32_t imm, int size) {
+    imm = imm_for(imm, size);
+    if (size == 1) {
+        op_rm(0, 0, 0xF6, 0, m, false, 1);
+        b1(imm & 0xff);
+    } else if (size == 2) {
+        op_rm(0x66, 0, 0xF7, 0, m, false, 2);
+        b1(imm & 0xff);
+        b1((imm >> 8) & 0xff);
+    } else {
+        op_rm(0, size == 8, 0xF7, 0, m, false, 4);
+        b4(imm);
+    }
+    L("test %s %s, %d", szname(size), ms(m), imm);
+}
+
+// [m] op= r   (also cmp [m], r)
+void x_alu_mr(int op, XMem m, int r, int size) {
+    if (size == 1) op_rm(0, 0, op << 3, r, m, r >= 4, 0);
+    else op_rm(size == 2 ? 0x66 : 0, size == 8, op << 3 | 1, r, m, false, 0);
+    L("%s %s, %s", alu_names[op], ms(m), rn(r, size));
+}
+
+// [m] op= imm   (also cmp [m], imm)
+void x_alu_mi(int op, XMem m, int32_t imm, int size) {
+    imm = imm_for(imm, size);
+    if (size == 1) {
+        op_rm(0, 0, 0x80, op, m, false, 1);
+        b1(imm & 0xff);
+    } else if (imm >= -128 && imm <= 127) {
+        op_rm(size == 2 ? 0x66 : 0, size == 8, 0x83, op, m, false, 1);
+        b1(imm & 0xff);
+    } else if (size == 2) {
+        op_rm(0x66, 0, 0x81, op, m, false, 2);
+        b1(imm & 0xff);
+        b1((imm >> 8) & 0xff);
+    } else {
+        op_rm(0, size == 8, 0x81, op, m, false, 4);
+        b4(imm);
+    }
+    L("%s %s %s, %d", alu_names[op], szname(size), ms(m), imm);
+}
+
+// r op [m] with operands of `size` bytes (cmp al, [m] ...)
+void x_alu_rm_sized(int op, int r, XMem m, int size) {
+    if (size == 1) op_rm(0, 0, op << 3 | 2, r, m, r >= 4, 0);
+    else op_rm(size == 2 ? 0x66 : 0, size == 8, op << 3 | 3, r, m, false, 0);
+    L("%s %s, %s", alu_names[op], rn(r, size), ms(m));
+}
+
+void x_jmp_m(XMem m) {
+    op_rm(0, 0, 0xFF, 4, m, false, 0);
+    L("jmp qword %s", ms(m));
+}
+
+void x_xorps_m(int d, XMem m) {
+    op_rm(0, 0, 0x0F57, d, m, false, 0);
+    L("xorps %s, %s", xn(d), ms(m));
+}
+
+// Pad with no-ops up to a multiple of `boundary` bytes (at most `max` bytes of padding).
+void x_align(int boundary, int max) {
+    static const struct {
+        int len;
+        uint8_t bytes[9];
+        const char *text;
+    } nops[] = {
+        {9, {0x66, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0}, "nop word [dword rax+rax+0]"},
+        {8, {0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0}, "nop dword [dword rax+rax+0]"},
+        {7, {0x0F, 0x1F, 0x80, 0, 0, 0, 0}, "nop dword [dword rax+0]"},
+        {6, {0x66, 0x0F, 0x1F, 0x44, 0, 0}, "nop word [byte rax+rax+0]"},
+        {5, {0x0F, 0x1F, 0x44, 0, 0}, "nop dword [byte rax+rax+0]"},
+        {4, {0x0F, 0x1F, 0x40, 0}, "nop dword [byte rax+0]"},
+        {3, {0x0F, 0x1F, 0x00}, "nop dword [rax]"},
+        {2, {0x66, 0x90}, "o16 nop"},
+        {1, {0x90}, "nop"},
+    };
+    int pad = (boundary - g_code_len % boundary) % boundary;
+    if (pad > max) return;
+    while (pad) {
+        for (int i = 0; i < 9; i++) {
+            if (nops[i].len > pad) continue;
+            for (int j = 0; j < nops[i].len; j++) b1(nops[i].bytes[j]);
+            L("%s", nops[i].text);
+            pad -= nops[i].len;
+            break;
+        }
+    }
 }

@@ -1,0 +1,4 @@
+14 42
+all assertions held; popping an empty stack now
+panic: assertion failed at assert.mg:11
+exit code: 1

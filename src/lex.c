@@ -25,7 +25,7 @@ static const struct {
     TokKind k;
 } puncts[] = {
     // longest first
-    {"<<=", T_SHLEQ}, {">>=", T_SHREQ},
+    {"<<=", T_SHLEQ}, {">>=", T_SHREQ}, {"..=", T_DOTDOTEQ},
     {"..", T_DOTDOT}, {"=>", T_ARROW},  {"==", T_EQ},     {"!=", T_NE},     {"<=", T_LE},
     {">=", T_GE},     {"&&", T_ANDAND}, {"||", T_OROR},   {"<<", T_SHL},
     {">>", T_SHR},    {"+=", T_PLUSEQ}, {"-=", T_MINUSEQ}, {"*=", T_STAREQ},

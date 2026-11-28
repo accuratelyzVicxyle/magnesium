@@ -1,0 +1,41 @@
+0x3412 0x78563412 0xdeadbeef 0xa000001
+parse "127.0.0.1" -> 2130706433 -> 127.0.0.1
+parse "0.0.0.0" -> 0 -> 0.0.0.0
+parse "255.255.255.255" -> 4294967295 -> 255.255.255.255
+parse "192.168.001.010" -> 3232235786 -> 192.168.1.10
+parse "256.1.1.1" -> rejected
+parse "1.2.3" -> rejected
+parse "1.2.3.4.5" -> rejected
+parse "1..2.3" -> rejected
+parse "1.2.3.4 " -> rejected
+parse "" -> rejected
+host:port: true
+bad port: true
+listen: true
+local addr: true
+connect: true
+accept: true
+peer port is the client's port: true
+client's peer is the server: true
+nodelay: true
+reuseaddr was set: true
+send: true
+server got: hello, server
+client peeked: hello, then got: hello, client
+300000 bytes intact: true
+non-blocking recv: EAGAIN
+timeout: true
+recv with timeout: EAGAIN
+waited about 50 ms: true
+shutdown: true
+after shutdown, recv returns 0
+send to a closed peer fails cleanly: true
+connect to closed port: ECONNREFUSED
+port can be reused at once: true
+second listener on the same port: EADDRINUSE
+bind to a foreign address: EADDRNOTAVAIL
+udp sockets: true
+sendto: true
+udp got "datagram one" from the right port: true
+udp got "two"
+exit code: 0

@@ -37,6 +37,7 @@ static void usage(FILE *f) {
             "  --no-std                do not load the standard library (lib/std/core.mg)\n"
             "  -g                      add debug information (source lines for gdb, lldb, objdump)\n"
             "  --strip                 leave out the symbol table and section names\n"
+            "  --unchecked             no run-time bounds checks on arrays and slices (assert still runs)\n"
             "\n"
             "environment:\n"
             "  MAGNESIUM_LIB               directory searched by `import` (default: lib/ next to the compiler)\n");
@@ -106,6 +107,7 @@ int main(int argc, char **argv) {
             else fatal("unknown target `%s` (expected `macos` or `linux`)", t);
         } else if (!strcmp(a, "--no-std")) no_std = true;
         else if (!strcmp(a, "--strip")) g_strip = true;
+        else if (!strcmp(a, "--unchecked")) g_unchecked = true;
         else if (!strcmp(a, "--no-inline")) g_no_inline = true;
         else if (!strcmp(a, "-g")) g_debug = true;
         else if (!strcmp(a, "--strict-asm")) x_strict = true;

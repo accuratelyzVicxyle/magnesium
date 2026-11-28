@@ -1,0 +1,14 @@
+x=0x0 pop=0 par=0 clz=64 ctz=64 log2=-1 pow2=false next=0x1 rev=0x0 bswap=0x0 rotl13=0x0 rotr13=0x0 ext(8,12)=0x0 ins(56,8,0xab)=0xab00000000000000 
+x=0xffffffffffffffff pop=64 par=0 clz=0 ctz=0 log2=63 pow2=false next=0x0 rev=0xffffffffffffffff bswap=0xffffffffffffffff rotl13=0xffffffffffffffff rotr13=0xffffffffffffffff ext(8,12)=0xfff ins(56,8,0xab)=0xabffffffffffffff 
+x=0x1 pop=1 par=1 clz=63 ctz=0 log2=0 pow2=true next=0x1 rev=0x8000000000000000 bswap=0x100000000000000 rotl13=0x2000 rotr13=0x8000000000000 ext(8,12)=0x0 ins(56,8,0xab)=0xab00000000000001 
+x=0x8000000000000000 pop=1 par=1 clz=0 ctz=63 log2=63 pow2=true next=0x8000000000000000 rev=0x1 bswap=0x80 rotl13=0x1000 rotr13=0x4000000000000 ext(8,12)=0x0 ins(56,8,0xab)=0xab00000000000000 
+x=0x123456789abcdef pop=32 par=0 clz=7 ctz=0 log2=56 pow2=false next=0x200000000000000 rev=0xf7b3d591e6a2c480 bswap=0xefcdab8967452301 rotl13=0x68acf13579bde024 rotr13=0x6f78091a2b3c4d5e ext(8,12)=0xbcd ins(56,8,0xab)=0xab23456789abcdef 
+x=0xf0000000000000 pop=4 par=0 clz=8 ctz=52 log2=55 pow2=false next=0x100000000000000 rev=0xf00 bswap=0xf000 rotl13=0x1e rotr13=0x78000000000 ext(8,12)=0x0 ins(56,8,0xab)=0xabf0000000000000 
+x=0xf4240 pop=7 par=1 clz=44 ctz=6 log2=19 pow2=false next=0x100000 rev=0x242f00000000000 bswap=0x40420f0000000000 rotl13=0x1e8480000 rotr13=0x120000000000007a ext(8,12)=0xf42 ins(56,8,0xab)=0xab000000000f4240 
+bswap16(0x1234)=13330 bswap32(0x12345678)=2018915346 rev8(0x01)=128 rev32(1)=2147483648
+clz32(1)=31 clz32(0)=32 ctz32(0)=32 ctz32(0x80000000)=31
+rotl32(0x80000001,1)=3 rotr32(1,1)=2147483648 rotl(x,64)==x: true rotl(1,-1)=true
+next_pow2: 1 1 4 1024 2048 0
+mask(0)=0x0 mask(5)=0x1f mask(64)=0xffffffffffffffff extract(all)=0xdeadbeefcafef00d insert(all)=0xdeadbeefcafef00d lowest(0b10100)=4 lowest(0)=0
+random checks: 0 failures, checksum 0xaa17dff9ea4a8d3e
+exit code: 0

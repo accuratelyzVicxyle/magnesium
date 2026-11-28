@@ -1,0 +1,62 @@
+# Magnesium documentation
+
+Magnesium is a low-level programming language whose compiler turns source code directly into x86-64 machine code and writes a static macOS or Linux executable itself: no LLVM, no assembler, no linker, no C library. These pages describe version 0.2.0 (see the [changelog](../CHANGELOG.md) for what changed since 0.1.0).
+
+## Start here
+
+| Page | For |
+| --- | --- |
+| [Tutorial](tutorial.md) | Installing, then writing real programs step by step: variables, functions, control flow, arrays and slices, bounds checks and `assert`, structs and methods, pointers and memory, strings, input, command-line arguments, files, modules, system calls, debugging, reading the assembly, cross-compiling. |
+| [FAQ](faq.md) | Why there is no LLVM, how fast the code is compared with C, what is missing, which systems are supported, how to debug and inspect executables. |
+
+## Reference
+
+| Page | Contents |
+| --- | --- |
+| [Language reference](language.md) | Every rule of the language: lexical structure, types (including slices and type aliases), operators and their exact semantics, conversions, statements (`for` over ranges and collections, `defer`, `match`), bounds checks, constants, built-ins, program entry and exit, what traps and what is undefined, imports and the single global namespace, and the grammar in EBNF. |
+| [Standard library](#standard-library) | One page per module, below. |
+
+### Standard library
+
+`std/core` is part of every program. Every other module is included with `import "std/<name>";`. All modules share the program's [single global namespace](language.md#one-global-namespace), so each one prefixes its names.
+
+| Module | Contents |
+| --- | --- |
+| [std/core](std/core.md) | Buffered output (`print_*`, `flush`, `eprint`), input (`read_byte`, `read_line`), the heap (`alloc`, `realloc`, `free`), `strlen`, `str_eq`, `parse_int`, `exit`, `panic`, system-call wrappers, and the handlers for failed bounds checks and assertions |
+| [std/str](std/str.md) | C-string helpers and `StrBuf`, a growable string builder |
+| [std/vec](std/vec.md) | Growable arrays |
+| [std/map](std/map.md) | Hash maps with open addressing |
+| [std/sort](std/sort.md) | `sort_i64`, and `sort_by` for any element type |
+| [std/hash](std/hash.md) | Checksums and hash functions |
+| [std/encode](std/encode.md) | Hex and Base64 encoding and decoding |
+| [std/bits](std/bits.md) | Bit manipulation on unsigned integers |
+| [std/math](std/math.md) | Elementary functions (`sin`, `exp`, `ln`, `pow`, ...) written in Magnesium (no libm) |
+| [std/complex](std/complex.md) | Complex numbers |
+| [std/rand](std/rand.md) | `Rng`: a reproducible xorshift64\* generator |
+| [std/fs](std/fs.md) | `read_file`, `write_file`, `read_fd`: whole files at once |
+| [std/os](std/os.md) | Processes, files, directories and error codes |
+| [std/path](std/path.md) | Lexical operations on `/`-separated paths |
+| [std/time](std/time.md) | Clocks, calendar dates, ISO 8601 and HTTP date formatting |
+| [std/net](std/net.md) | IPv4 TCP and UDP sockets |
+
+## Inside the compiler
+
+| Page | Contents |
+| --- | --- |
+| [Internals](internals.md) | The pipeline, how slices and bounds checks are compiled, the IR, every optimization pass, graph-colouring register allocation, the calling convention, instruction encoding, the Mach-O and ELF files it writes, symbols, DWARF and unwind tables, the `_start` stub, and the tests. |
+| [Contributing](../CONTRIBUTING.md) | Building, testing, the check scripts, code conventions. |
+| [Changelog](../CHANGELOG.md) | What each version added. |
+
+## Tools
+
+| | |
+| --- | --- |
+| [mgdis](mgdis.md) | An x86-64 disassembler and binary inspector for ELF and Mach-O files, written in Magnesium (`apps/mgdis/`). |
+| [mgfmt](mgfmt.md) | The Magnesium source formatter, written in Magnesium (`apps/mgfmt/`). |
+| [mgfuzz](../tools/fuzz/README.md) | A differential fuzzer that compares random Magnesium programs with equivalent C compiled by clang (`make fuzz`). |
+| [Editor support](../editors/README.md) | Syntax highlighting for VS Code and Vim. |
+| `tests/check_docs.sh` | Compiles and runs every complete program in these pages and compares the output with the text; checks the links. |
+
+## Conventions in these pages
+
+Code blocks tagged `rust` are Magnesium (GitHub has no Magnesium highlighter, and Rust's is the closest). A block that contains `fn main` is a complete program, and when it is followed by a `text` block, that block is exactly what the program prints. `tests/check_docs.sh` verifies both. A block without `main` is a fragment. Shell commands are in `sh` blocks and are meant to be run from the root of the repository. The rules for marking up new examples (for arguments, input, expected exit codes and expected compile errors) are at the top of `tests/check_docs.py`.

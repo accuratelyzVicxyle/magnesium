@@ -68,6 +68,96 @@ fn panic(msg: *u8) {
     loop { }
 }
 
+// ---------------------------------------------------------------- failed run-time checks
+//
+// Called by compiler-generated code, not by programs: when an index or slice
+// bounds check or an `assert` fails, the compiler stores the details in the
+// rt_fail_* variables and calls one of the rt_*_fail functions with the name
+// of the source file. They report on stderr and exit with status 1.
+
+var rt_fail_a: i64;    // the index / the slice start
+var rt_fail_b: i64;    // the length / the slice end
+var rt_fail_c: i64;    // the length of the sliced object, -1 for a raw pointer
+var rt_fail_line: i64;
+
+const RT_MSG_CAP = 256;
+var rt_msg: [RT_MSG_CAP]u8;
+var rt_msg_len: i64;
+
+fn rt_msg_str(s: *u8) {
+    var i = 0;
+    while s[i] != 0 && rt_msg_len < RT_MSG_CAP - 1 {
+        rt_msg[rt_msg_len] = s[i];
+        rt_msg_len += 1;
+        i += 1;
+    }
+}
+
+fn rt_msg_int(x: i64) {
+    var digits: [24]u8 = undefined;
+    var n = 0;
+    var v = x as u64;
+    if x < 0 { v = 0 - v; }
+    loop {
+        digits[n] = (v % 10) as u8 + '0';
+        n += 1;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    if x < 0 {
+        digits[n] = '-';
+        n += 1;
+    }
+    while n > 0 && rt_msg_len < RT_MSG_CAP - 1 {
+        n -= 1;
+        rt_msg[rt_msg_len] = digits[n];
+        rt_msg_len += 1;
+    }
+}
+
+// Finish the message with " at file:line", write it out and end the program.
+fn rt_fail_exit(file: *u8) {
+    rt_msg_str(" at ");
+    rt_msg_str(file);
+    rt_msg_str(":");
+    rt_msg_int(rt_fail_line);
+    rt_msg[rt_msg_len] = '\n';
+    flush();
+    sys_write(STDERR, &rt_msg, rt_msg_len + 1);
+    sys_exit(1);
+    loop { }
+}
+
+fn rt_index_fail(file: *u8) {
+    rt_msg_len = 0;
+    rt_msg_str("panic: index ");
+    rt_msg_int(rt_fail_a);
+    rt_msg_str(" out of range for length ");
+    rt_msg_int(rt_fail_b);
+    rt_fail_exit(file);
+}
+
+fn rt_slice_fail(file: *u8) {
+    rt_msg_len = 0;
+    rt_msg_str("panic: slice [");
+    rt_msg_int(rt_fail_a);
+    rt_msg_str("..");
+    rt_msg_int(rt_fail_b);
+    if rt_fail_c < 0 {
+        rt_msg_str("] ends before it starts");
+    } else {
+        rt_msg_str("] out of range for length ");
+        rt_msg_int(rt_fail_c);
+    }
+    rt_fail_exit(file);
+}
+
+fn rt_assert_fail(file: *u8) {
+    rt_msg_len = 0;
+    rt_msg_str("panic: assertion failed");
+    rt_fail_exit(file);
+}
+
 // ---------------------------------------------------------------- strings and memory
 
 fn strlen(s: *u8) i64 {
@@ -185,6 +275,9 @@ fn print_bool(b: bool) {
 
 // Print `x` with exactly `digits` digits after the decimal point (0 to 18).
 fn print_fixed(x: f64, digits: i64) {
+    var nd = digits; // the fraction is built in a 64-bit integer: 18 digits is the most that fits
+    if nd > 18 { nd = 18; }
+    if nd < 0 { nd = 0; }
     if x != x {
         print_bytes("nan", 3);
         return;
@@ -204,7 +297,7 @@ fn print_fixed(x: f64, digits: i64) {
         exponent += 1;
     }
     var scale: u64 = 1;
-    for i in 0..digits { scale *= 10; }
+    for i in 0..nd { scale *= 10; }
     var whole = v as u64;
     var frac = ((v - whole as f64) * scale as f64 + 0.5) as u64;
     if frac >= scale {
@@ -212,9 +305,9 @@ fn print_fixed(x: f64, digits: i64) {
         frac -= scale;
     }
     print_uint(whole);
-    if digits > 0 {
+    if nd > 0 {
         var buf: [20]u8 = undefined;
-        var i = digits;
+        var i = nd;
         while i > 0 {
             let q = frac / 10;
             i -= 1;
@@ -222,7 +315,7 @@ fn print_fixed(x: f64, digits: i64) {
             frac = q;
         }
         print_char('.');
-        print_bytes(&buf, digits);
+        print_bytes(&buf, nd);
     }
     if exponent > 0 {
         print_char('e');

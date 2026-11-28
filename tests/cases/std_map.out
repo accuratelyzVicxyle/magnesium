@@ -1,0 +1,21 @@
+empty: len 0 get 0 found false has false remove false get_or 99
+iterate empty: false
+put new true put again false put zero key true max key true
+get 101 true 5 6 len 3
+entry: 102 1 len 4
+12 colliding keys: len 12 cap 16
+removal in collision run ok: true len 0 cap 16
+200000 keys: ok true cap 524288
+after removing 2/3: ok true len 66667
+random workload agrees: true len 2797 model 2797 iterated 2797 sums equal true
+cleared: 0 has false
+str empty: 0 false 0 false false
+put true true true false
+get 10 true 3 77 has changed false len 3
+beta 8 get_n 10 true
+''=3 'alpha'=10 'beta'=8 (3 entries)
+remove true false len 2
+50000 string keys: ok true len 25000 cap 131072
+cleared: 0 has 0: false
+reused: 1 1
+exit code: 0

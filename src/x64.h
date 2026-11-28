@@ -47,6 +47,7 @@ void x_alu_rr(int op, int d, int s);
 void x_alu_ri(int op, int d, int32_t imm);
 void x_alu_rm(int op, int d, XMem m);
 void x_test_rr(int a, int b);
+void x_test_mr(XMem m, int r);
 void x_imul_rr(int d, int s);
 void x_imul_rm(int d, XMem m);
 void x_imul_rri(int d, int s, int32_t imm);
@@ -62,9 +63,12 @@ void x_ext(int d, int s, int size, bool sign);
 void x_setcc(int xcc, int r);
 void x_movzx8(int d, int s);
 void x_jmp(int label);
+void x_jmp_fn(int fn);
+void x_use_label(int label);
 void x_jcc(int xcc, int label);
 void x_call_fn(int fn);
 void x_call_r(int r);
+void x_jmp_r(int r);
 void x_ret(void);
 void x_push(int r);
 void x_pop(int r);
@@ -88,5 +92,17 @@ void x_movq_xr(int x, int r);
 void x_movq_rx(int r, int x);
 void x_movups_load(int d, XMem m);
 void x_movups_store(XMem m, int s);
+
+void x_mov_ri_keepflags(int d, int64_t imm);
+void x_cmov_rr(int xcc, int d, int s);
+void x_cmov_rm(int xcc, int d, XMem m);
+void x_test_ri(int r, int32_t imm);                    // only the zero flag is meaningful afterwards
+void x_test_mi(XMem m, int32_t imm, int size);
+void x_alu_mr(int op, XMem m, int r, int size);        // [m] op= r
+void x_alu_mi(int op, XMem m, int32_t imm, int size);  // [m] op= imm
+void x_alu_rm_sized(int op, int r, XMem m, int size);  // r op [m], `size` bytes wide
+void x_jmp_m(XMem m);
+void x_xorps_m(int d, XMem m);
+void x_align(int boundary, int max);
 
 #endif

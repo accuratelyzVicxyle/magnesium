@@ -1,0 +1,31 @@
+''(0) 'Zg=='(4) 'Zm8='(4) 'Zm9v'(4) 'Zm9vYg=='(8) 'Zm9vYmE='(8) 'Zm9vYmFy'(8) 
+'' '-w' '-_8' '-__-' '-__-Pj8A' std: +//+Pj8A
+lengths: 0 4 4 8 max decoded 6 6
+12 fbfffe3e3f00
+FBFFFE3E3F00 empty '0'
+''
+b 'Zm9vYmFy' -> 6 bytes 666f6f626172
+b 'Zm9vYg==' -> 4 bytes 666f6f62
+b 'Zm9vYmE=' -> 5 bytes 666f6f6261
+b '' -> 0 bytes 
+b 'Zm9vYg' -> error at 6
+b 'Zm9vYg=' -> error at 6
+b 'Zm9v=Zm9' -> error at 4
+b 'Zm9vYmFy=' -> error at 8
+b 'Z===' -> error at 1
+b 'Zm9 vYg==' -> error at 3
+b 'Zm9v-_8=' -> error at 4
+b 'QR==' -> 1 bytes 41
+u '-_8' -> 2 bytes fbff
+u '-_8=' -> 2 bytes fbff
+u 'Zm9vYg' -> 4 bytes 666f6f62
+u 'Zm9vYg==' -> 4 bytes 666f6f62
+u 'Zm9vY' -> error at 5
+u '+/8=' -> error at 0
+h '00ff7Fa0' -> 4 bytes 00ff7fa0
+h '' -> 0 bytes 
+h 'abc' -> error at 3
+h '0g' -> error at 1
+h '12 34' -> error at 2
+round trips ok: true
+exit code: 0

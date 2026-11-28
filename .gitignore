@@ -2,3 +2,6 @@
 /magnesium
 /bench/bin/
 *.o
+__pycache__/
+*.pyc
+.DS_Store

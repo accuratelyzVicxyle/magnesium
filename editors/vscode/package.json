@@ -1,0 +1,39 @@
+{
+  "name": "magnesium",
+  "displayName": "Magnesium",
+  "description": "Syntax highlighting, comment toggling and bracket matching for the Magnesium language (.mg files)",
+  "version": "0.2.0",
+  "publisher": "magnesium-lang",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/accuratelyzVicxyle/magnesium.git"
+  },
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "magnesium",
+        "aliases": [
+          "Magnesium",
+          "magnesium"
+        ],
+        "extensions": [
+          ".mg"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "magnesium",
+        "scopeName": "source.magnesium",
+        "path": "./syntaxes/magnesium.tmLanguage.json"
+      }
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+2 2
+5 5
+now i = 4
+panic: index 4 out of range for length 4 at bounds_fail_recheck.mg:16
+exit code: 1
