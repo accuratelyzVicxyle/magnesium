@@ -8,7 +8,7 @@ IPv4 TCP and UDP sockets built directly on system calls for x86-64 macOS and Lin
 
 An address is a `u32` in **host byte order** (`127.0.0.1` is `0x7f000001`) plus an integer port; the module builds the kernel's `struct sockaddr_in`, which differs between the systems (macOS has a length byte before the family). Results are the kernel's: `>= 0` on success, a negative errno on failure; `os_errno_name` in std/os names them, but std/net does not need std/os.
 
-There is no DNS: hosts are given as dotted quads.
+`std/net` works with IPv4 addresses (dotted quads); to turn a host name into an address, use [`std/dns`](dns.md).
 
 ```rust
 let fd = net_tcp_connect(net_ipv4(127, 0, 0, 1), 8080);

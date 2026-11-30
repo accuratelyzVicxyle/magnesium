@@ -38,6 +38,7 @@ Magnesium is a low-level programming language whose compiler turns source code d
 | [std/path](std/path.md) | Lexical operations on `/`-separated paths |
 | [std/time](std/time.md) | Clocks, calendar dates, ISO 8601 and HTTP date formatting |
 | [std/net](std/net.md) | IPv4 TCP and UDP sockets |
+| [std/dns](std/dns.md) | Host-name lookup (`/etc/hosts`, then DNS over UDP and TCP to the servers of `/etc/resolv.conf`), and std/url: URL parsing, relative references, HTTP/1.1 headers and chunked bodies |
 
 ## Inside the compiler
 

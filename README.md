@@ -306,6 +306,7 @@ fn main() i64 {
 | `std/fs` | Read and write whole files |
 | `std/os` | Arguments and environment, processes, file descriptors, `stat`, directories, signals |
 | `std/net` | IPv4 TCP and UDP sockets |
+| `std/dns`, `std/url` | Host-name lookup (`/etc/hosts`, then DNS to the servers of `/etc/resolv.conf`); URL parsing and HTTP/1.1 helpers |
 | `std/time` | Wall clock, monotonic clock, calendar dates, ISO-8601 |
 | `std/path` | `basename`, `dirname`, `join`, `clean` |
 | `std/math` | `sin`, `cos`, `exp`, `ln`, `pow` and the rest, within about 1 ulp of a correctly rounded result for most functions |
@@ -323,7 +324,7 @@ fn main() i64 {
   <br><sub>Rendered by <code>examples/raytracer.mg</code>: 260 lines of Magnesium on top of <code>std/math</code>, which implements <code>pow</code> and <code>tan</code> in Magnesium too: no libm anywhere.<br><code>magnesium run examples/raytracer.mg scene.ppm 800 500</code></sub>
 </p>
 
-`examples/` has 21 programs, among them: a ray tracer that writes a PPM image (`raytracer.mg`), an HTTP file server (`httpd.mg`) and client (`httpget.mg`), `sha256sum.mg`, a word-frequency counter (`wordfreq.mg`), `ls.mg` and `cat.mg`, a hex dumper (`hexdump.mg`), a `strings` clone, a Brainfuck interpreter, Conway's Life, a pi-digit spigot, a prime sieve, a bump allocator (`arena.mg`) and a 248-byte program with no runtime at all (`tiny.mg`).
+`examples/` has 22 programs, among them: a ray tracer that writes a PPM image (`raytracer.mg`), an HTTP file server (`httpd.mg`), a small curl with DNS lookup, chunked bodies and redirects (`mgcurl.mg`), a minimal client (`httpget.mg`), `sha256sum.mg`, a word-frequency counter (`wordfreq.mg`), `ls.mg` and `cat.mg`, a hex dumper (`hexdump.mg`), a `strings` clone, a Brainfuck interpreter, Conway's Life, a pi-digit spigot, a prime sieve, a bump allocator (`arena.mg`) and a 248-byte program with no runtime at all (`tiny.mg`).
 
 ## Tools written in Magnesium
 

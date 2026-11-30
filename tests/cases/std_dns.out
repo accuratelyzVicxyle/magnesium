@@ -1,0 +1,175 @@
+query (33 bytes): be ef 01 00 00 01 00 00 00 00 00 00 03 77 77 77 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 01 00 01
+query too small for its buffer: true
+invalid names rejected: true
+63-byte label accepted: true
+64-byte label rejected: true
+253-byte name accepted: true
+254-byte name rejected: true
+name: a.b-c_d.example (15 bytes, next at 29)
+escaped: www\046ex\032\092m.com
+root: 0 bytes, next at 13
+pointer to itself: true
+forward pointer: true
+pointer loop from 14: true
+label then pointer back to itself: true
+pointer past the end: true
+label type 0x40: true
+label past the end: true
+name over 255 bytes: true
+4 labels of 60 are fine: true
+small output buffer: true
+one A record: 93.184.216.34
+asked with other case and a dot: 93.184.216.34
+asked for another name: the reply does not match the query
+all truncated packets malformed: true
+wrong id: the reply does not match the query
+a query, not a reply: the reply does not match the query
+TC bit: the reply was truncated and could not be fetched over TCP
+rcode 1: the name server returned an error
+rcode 2: the name server failed (SERVFAIL)
+rcode 3: no such host (NXDOMAIN)
+rcode 4: the name server returned an error
+rcode 5: the name server refused the query
+rdlength past the end: malformed reply from the name server
+SERVFAIL without a question: the name server failed (SERVFAIL)
+no question, no error: the reply does not match the query
+two questions: the reply does not match the query
+question of another type: the reply does not match the query
+NXDOMAIN: no such host (NXDOMAIN)
+no answers: the name has no IPv4 address
+three A records: 10.0.0.1 10.0.0.2 10.0.0.3
+with max 2: 10.0.0.1 10.0.0.2
+owner in capitals: 10.1.1.1
+A record of 3 bytes: malformed reply from the name server
+label with a dot in it: the name has no IPv4 address
+CNAME chain: 198.51.100.1 198.51.100.2 198.51.100.3
+CNAME chain, max 1: 198.51.100.1
+CNAME pointing forward: malformed reply from the name server
+CNAME loop: malformed reply from the name server
+CNAME without an address: the name has no IPv4 address
+CNAME with extra bytes: malformed reply from the name server
+fuzz: 20000 damaged replies, results valid: true, still answered: 3833
+hosts localhost: 127.0.0.1
+hosts BUILD.lan: 10.0.0.5 10.0.0.6
+hosts printer.: 192.168.1.20
+hosts ip6-localhost: 0
+hosts comment: 0
+hosts missing: 0
+hosts last line without newline: 1
+resolv.conf: 4 servers: 10.0.0.53:53 10.0.0.54:53 10.0.0.55:53 10.0.0.56:53, skipped 2
+search: corp.example lab.example; ndots 2, timeout 3000 ms, attempts 5
+empty resolv.conf: 0 servers, ndots 1, timeout 5000, attempts 2
+literal: 192.0.2.7
+  from address literal
+bad name: not a valid host name
+no servers: no name server configured (no nameserver line in /etc/resolv.conf)
+no room: buffer too small
+missing hosts file: no name server configured (no nameserver line in /etc/resolv.conf)
+server sockets: true
+loop.test, after three bogus replies: 10.9.8.7
+  from the test server: true
+trunc.test, over TCP: 10.0.0.1 10.0.0.2
+trunc-only.test, no TCP: the reply was truncated and could not be fetched over TCP
+nx.test: no such host (NXDOMAIN)
+refused.test: the name server refused the query
+printer (search list): 10.1.1.1
+a.b (search, then as is): 10.2.2.2
+printer. (absolute): no such host (NXDOMAIN)
+loop2.test, first server silent: 10.9.8.8
+only the silent server: no reply from the name servers (timed out)
+add server: true
+dns_resolve1 loop2.test: true
+dns_resolve1 nx.test: true
+server exit: 0
+url http://Example.COM/a/b?x=1&y=2#frag -> http | example.com | 80 | /a/b?x=1&y=2 | http://example.com/a/b?x=1&y=2
+url http://example.com -> http | example.com | 80 | / | http://example.com/
+url http://example.com:8080 -> http | example.com | 8080 | / | http://example.com:8080/
+url HTTP://example.com:/x -> http | example.com | 80 | /x | http://example.com/x
+url http://example.com?q=1 -> http | example.com | 80 | /?q=1 | http://example.com/?q=1
+url http://example.com:80/ -> http | example.com | 80 | / | http://example.com/
+url https://example.com/ -> https | example.com | 443 | / | https://example.com/
+url http://h/./a/b/../../c/./d/.. -> http | h | 80 | /c/ | http://h/c/
+url http://h/a/%7e/é -> http | h | 80 | /a/%7e/%C3%A9 | http://h/a/%7e/%C3%A9
+url http://10.0.0.1:65535/x/../ -> http | 10.0.0.1 | 65535 | / | http://10.0.0.1:65535/
+url example.com/path -> error: expected scheme://host[:port][/path]
+url http:/example.com/ -> error: expected scheme://host[:port][/path]
+url http:// -> error: invalid host name
+url http://:80/ -> error: invalid host name
+url http://h:0/ -> error: invalid port
+url http://h:65536/ -> error: invalid port
+url http://h:8a/ -> error: invalid port
+url http://user:pw@h/ -> error: user names and passwords in URLs are not supported
+url http://[::1]:80/ -> error: IPv6 addresses are not supported
+url http://h/a b -> error: spaces and control characters are not allowed in a URL
+CR LF in a URL refused: true
+tab in a URL refused: true
+url http://h!/ -> error: invalid host name
+url 1http://h/ -> error: expected scheme://host[:port][/path]
+relative to http://a:8080/b/c/d;p?q
+  "g" -> http://a:8080/b/c/g
+  "./g" -> http://a:8080/b/c/g
+  "g/" -> http://a:8080/b/c/g/
+  "/g" -> http://a:8080/g
+  "//g" -> http://g/
+  "?y" -> http://a:8080/b/c/d;p?y
+  "g?y" -> http://a:8080/b/c/g?y
+  "#s" -> http://a:8080/b/c/d;p?q
+  "g#s" -> http://a:8080/b/c/g
+  "g?y#s" -> http://a:8080/b/c/g?y
+  ";x" -> http://a:8080/b/c/;x
+  "g;x" -> http://a:8080/b/c/g;x
+  "" -> http://a:8080/b/c/d;p?q
+  "." -> http://a:8080/b/c/
+  "./" -> http://a:8080/b/c/
+  ".." -> http://a:8080/b/
+  "../" -> http://a:8080/b/
+  "../g" -> http://a:8080/b/g
+  "../.." -> http://a:8080/
+  "../../" -> http://a:8080/
+  "../../g" -> http://a:8080/g
+  "../../../g" -> http://a:8080/g
+  "../../../../g" -> http://a:8080/g
+  "/./g" -> http://a:8080/g
+  "/../g" -> http://a:8080/g
+  "g." -> http://a:8080/b/c/g.
+  ".g" -> http://a:8080/b/c/.g
+  "g.." -> http://a:8080/b/c/g..
+  "..g" -> http://a:8080/b/c/..g
+  "./../g" -> http://a:8080/b/g
+  "./g/." -> http://a:8080/b/c/g/
+  "g/./h" -> http://a:8080/b/c/g/h
+  "g/../h" -> http://a:8080/b/c/h
+  "g;x=1/./y" -> http://a:8080/b/c/g;x=1/y
+  "g;x=1/../y" -> http://a:8080/b/c/y
+  "https://secure/x" -> https://secure/x
+  "http://other:81" -> http://other:81/
+  "//other/p?q" -> http://other/p?q
+  "g h" -> error: spaces and control characters are not allowed in a URL
+host header: a:8080
+header block ends at 155 of 163
+status 301
+location [14] /new/place?x=1
+chunked: true
+content-length 1234
+empty header: 0
+missing header: -1
+too small: -2
+body is not searched: -1
+not complete: -1
+bare newlines: 22
+statuses: 404 200 -1 -1 -1
+content-length: 0 -1 -1 -1 -1 -1
+chunked: true true false false false
+whole: "MozillaDeveloper Network" done true, used 40 of 40
+byte by byte: "MozillaDeveloper Network" done true, used 40 of 40
+3 at a time: "MozillaDeveloper Network" done true, used 40 of 40
+extensions, trailers, upper case: "0123456789!" done true, used 63 of 67
+bare newlines: "abc" done true, used 9 of 9
+not finished: "hello" done false, used 10 of 10
+not hex: error after "": malformed chunked encoding
+no size: error after "": malformed chunked encoding
+data too long: error after "abc": malformed chunked encoding
+huge size: error after "": malformed chunked encoding
+bad end line: error after "": malformed chunked encoding
+done
+exit code: 0

@@ -1,7 +1,7 @@
 // httpget: fetch one path over HTTP/1.0 and print the response.
 //     magnesium run examples/httpget.mg 127.0.0.1:8080 /index.html
 //     magnesium run examples/httpget.mg -b 127.0.0.1:8080 /      (body only)
-// The server is given as an IPv4 address and port; there is no DNS lookup.
+// The server is given as an IPv4 address and port; for host names and URLs, see mgcurl.mg.
 // Exit status: 0 for a 2xx answer, 1 for any other answer, 2 if no answer.
 import "std/net";
 import "std/os";
