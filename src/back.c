@@ -4869,8 +4869,22 @@ void backend_run(bool want_asm) {
         for (int i = 0; i < f->nrefs; i++) ROOT(f->refs[i]);
     }
 
+    // Does reachable code read the runtime's `rt_entry_sp`? Then the stub stores the initial
+    // stack pointer there (std/core finds the environment through it); otherwise it does not.
+    bool want_sp = false;
+    for (int i = 0; i < M->nfuncs && M->entry_sp_sym >= 0 && !want_sp; i++) {
+        Func *f = M->funcs[i];
+        if (!f->reachable) continue;
+        for (int k = 0; k < f->norder && !want_sp; k++) {
+            Block *b = &f->blocks[f->order[k]];
+            for (int j = 0; j < b->n; j++)
+                if (b->ins[j].m.sym == M->entry_sp_sym || b->ins[j].m2.sym == M->entry_sp_sym) want_sp = true;
+        }
+    }
+
     // entry stub: the kernel jumps here with argc at [rsp] and argv right after it
     x_text("_start:");
+    if (want_sp) x_store(sym_mem(M->entry_sp_sym), RSP, 8);
     x_load(RDI, rsp_mem(0), 8, false);
     x_lea(RSI, rsp_mem(8));
     x_alu_ri(ALU_AND, RSP, -16);

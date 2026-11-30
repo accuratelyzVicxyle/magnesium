@@ -1,0 +1,6 @@
+allocated: 70 MiB in use, 19 chunks, at least as much mapped: true
+freed: live 0, chunks 7, chunks unmapped true, pages decommitted true, memory behind free pages at most 13 MiB
+heap_trim: handed back true; chunks 0, slabs 0, memory behind the heap 0 bytes, quarantine 0, front caches 0
+peak at least 70 MiB: true; munmaps true
+heap_check: 0
+exit code: 0

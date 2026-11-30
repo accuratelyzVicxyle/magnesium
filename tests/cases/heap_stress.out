@@ -1,0 +1,7 @@
+random mix: problems 0, heap_check 0, live blocks agree true
+stack: problems 0, heap_check 0, live blocks agree true
+queue: problems 0, heap_check 0, live blocks agree true
+realloc chains: problems 0, heap_check 0, live blocks agree true
+fragmentation: problems 0, heap_check 0, live blocks agree true
+operations 470392; after heap_trim: live 0, chunks 0, huge 0, memory behind the heap 0
+exit code: 0

@@ -1,6 +1,6 @@
 # std/core
 
-`lib/std/core.mg` is the Magnesium runtime. It is included in every program automatically (leave it out with `--no-std`) and provides output, input, memory allocation, a few string functions, process exit, the system-call wrappers everything else is built on, and the handlers the compiler calls when a bounds check or an `assert` fails. It is about 500 lines of Magnesium; reading it is the quickest way to see how a program talks to the kernel.
+`lib/std/core.mg` is the Magnesium runtime. It is included in every program automatically (leave it out with `--no-std`) and provides output, input, memory allocation, a few string functions, process exit, the system-call wrappers everything else is built on, and the handlers the compiler calls when a bounds check or an `assert` fails. It is about 3000 lines of Magnesium, most of them the heap allocator; reading it is the quickest way to see how a program talks to the kernel.
 
 The [built-in functions](../language.md#11-built-in-functions-and-constants) `print`, `println`, `assert`, `syscall`, `sqrt`, `mem_copy`, `mem_fill` and `sizeof` are part of the compiler, not of this module, but `print` and `println` call the `print_*` functions below, and failed checks call the [`rt_*` handlers](#failed-run-time-checks).
 
@@ -97,12 +97,31 @@ fn main() {
 | --- | --- |
 | `alloc(size: i64) *void` | Allocates `size` bytes, aligned to 16. The contents are not cleared (fresh memory from the kernel is zero, reused memory is not). Never returns null: when the system has no memory left, it panics with `out of memory`. |
 | `alloc_zeroed(size: i64) *void` | The same, filled with zeros. |
-| `realloc(p: *void, size: i64) *void` | Resizes a block from `alloc`, keeping its contents; returns the (possibly new) address. `realloc(null, n)` is `alloc(n)`. If the block is already big enough it is returned unchanged; it never shrinks. |
+| `realloc(p: *void, size: i64) *void` | Resizes a block from `alloc`, keeping its contents; returns the (possibly new) address. `realloc(null, n)` is `alloc(n)`. If the block is already big enough it is returned unchanged (the same address): shrinking never moves a block. |
 | `free(p: *void)` | Returns a block to the allocator. `free(null)` does nothing. |
 
-The allocator is simple and fast. Every block is a power of two in size, at least 32 bytes, and starts with a 16-byte header holding its size class, so a request of `n` bytes uses the next power of two at or above `n + 16`. Freed blocks go onto a free list for their class and are reused by the next request of that class; memory is never returned to the system, except for blocks of 1 MB and more, which are mapped and unmapped individually. Smaller blocks are carved out of 1 MB chunks obtained with `mmap`.
+The allocator is **Ribbon**, described in full in [The heap](../heap.md). In short: blocks up to 16 KiB come from slabs in 176 size classes (16-byte steps up to 2 KiB, then 16 classes per power of two), blocks up to 1 MiB are runs of 4 KiB pages in 4 MiB chunks (96 more classes), and larger blocks get a mapping of their own with guard pages. There is no header in front of a block: its size is known from the page it is in. Every block is followed by at least 8 bytes of canary. Freed blocks wait in a quarantine, then go to a per-class front cache, a slab, or the page-run bins; twelve kinds of bin in all. Free pages go back to the kernel when they stay unused for a while, and `heap_trim()` hands back everything at once.
 
-Using a block after `free`, freeing it twice, or freeing an address that did not come from `alloc` corrupts the free lists and is [undefined behaviour](../language.md#undefined-behaviour-and-traps); nothing checks.
+Heap errors are checked and reported, and the program exits with status 1: freeing a block twice, freeing an address that is not the start of a live block (a local, a global, a pointer into the middle of a block), an overflow past the end of a block (found when it is freed, reallocated or checked), and writes into a freed block (found before it is reused). The message names the size class, never an address:
+
+```text
+panic: heap: double free: a block in the 48-byte class that was already freed
+```
+
+This is hardening of the allocator, not memory safety: pointers are still raw, and a use after free whose block has already been handed out again, an overflow that skips the canary, or any read of freed memory is not detected. [The heap](../heap.md#hardening) lists what each check catches and misses.
+
+The environment variable `MG_HEAP` (or `heap_set_mode` before the first allocation) chooses a mode: `fast` (the default), `strict` (every byte of canaries and poison checked, a large quarantine, new blocks filled with `0xa5`, a full heap check every so often), `paranoid` (a full heap check before every operation), and `continue` (report errors and keep going).
+
+| Introspection | |
+| --- | --- |
+| `heap_stats() HeapStats` | Bytes in use and mapped, peak, fragmentation, counts of operations and system calls, and a `HeapBin { count, bytes, hits }` for each of the twelve bins |
+| `heap_class_stats(c: i64) HeapClassStats` | One size class: slot size, slab size, slabs, live and available slots |
+| `heap_size_class(n: i64) i64`, `heap_class_size(c: i64) i64`, `heap_class_count() i64` | The size-class table |
+| `heap_block_size(p: *void) i64` | The requested size of a live block |
+| `heap_check() i64` | Verify every invariant of the heap and every canary; returns the number of problems (by default the first one ends the program) |
+| `heap_dump()` | Print every bin, the size classes in use and a map of the chunks |
+| `heap_trim() i64` | Hand all free memory back to the kernel; returns the bytes released |
+| `heap_set_mode(mode: i64) bool` | `HEAP_FAST`, `HEAP_STRICT`, `HEAP_PARANOID`, optionally `\| HEAP_CONTINUE`; only before the first allocation |
 
 ```rust
 fn main() {
@@ -206,10 +225,13 @@ flush print_bytes print_char print_str print_uint print_int print_hex
 print_bool print_fixed print_float eprint
 read_byte read_line
 alloc alloc_zeroed free realloc
+heap_stats heap_class_stats heap_size_class heap_class_size heap_class_count heap_block_size
+heap_check heap_dump heap_trim heap_set_mode HeapStats HeapBin HeapClassStats
+HEAP_FAST HEAP_STRICT HEAP_PARANOID HEAP_CONTINUE
 rt_index_fail rt_slice_fail rt_assert_fail rt_fail_a rt_fail_b rt_fail_c rt_fail_line
 rt_fail_exit rt_msg_str rt_msg_int rt_msg rt_msg_len RT_MSG_CAP
 OUT_CAP out_buf out_len IN_CAP in_buf in_pos in_len
-HEAP_CHUNK HEAP_HEADER heap_free heap_cur heap_end
+rb Ribbon rt_entry_sp, and every name starting with rb_, Rb or RB_
 ```
 
-The last four lines are internal (the check handlers, the buffers and the allocator state); do not use them directly. More generally, names starting with `rt_` are reserved for code the compiler calls. A local variable may still shadow any of these names inside its scope.
+The last four lines are internal (the check handlers, the buffers, and the allocator's state, functions, types and constants); do not use them directly. More generally, names starting with `rt_` are reserved for code the compiler calls. A local variable may still shadow any of these names inside its scope.

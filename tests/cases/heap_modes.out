@@ -1,0 +1,8 @@
+set strict mode: true
+too late to change it: true; mode 5; new blocks are junk-filled true
+quarantine after 1001 frees: 1001 blocks (fast mode keeps 64)
+heap error: heap corruption: the canary after a 90-byte block in the 112-byte class was overwritten (buffer overflow), found by free
+heap error: heap corruption: freed a block in the 320-byte class was written at byte 200 (use after free), found by heap_check
+heap_check found 1 problem
+errors 2, condemned 2
+exit code: 0

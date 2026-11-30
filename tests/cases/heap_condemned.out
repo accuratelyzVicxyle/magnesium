@@ -1,0 +1,7 @@
+continue mode set: true
+heap error: heap corruption: freed a block in the 112-byte class was written at byte 20 (use after free), found by alloc
+the damaged block was not returned: true
+heap error: heap corruption: the canary after a 50-byte block in the 64-byte class was overwritten (buffer overflow), found by free
+a condemned block was handed out again: false
+condemned 2 blocks (176 bytes), errors 2, live blocks 0, heap_check 0
+exit code: 0

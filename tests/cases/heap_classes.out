@@ -1,0 +1,15 @@
+size classes: 272
+sizes strictly increasing multiples of 16: true
+boundary problems: 0
+smallest 16, largest slab class 16384, largest page-run class 1048576
+alloc(0) is class 0; alloc(1048577) is huge: -1
+16376 bytes: slab true; 16377 bytes: page run true; 1048568 bytes: page run true; 1048569 bytes: huge true
+blocks              classes  step   worst rounding waste
+       16 ..     256    16      16   50.0%
+      272 ..    1024    48      16   5.5%
+     1040 ..    2048    64      16   1.4%
+     2176 ..   16384    48     512   5.8%
+    17408 ..   65536    32    2048   19.9%
+    69632 .. 1048576    64   32768   5.8%
+heap_check: 0
+exit code: 0

@@ -1,0 +1,12 @@
+at 5 bytes: slab
+at 16381 bytes: page run
+at 1048573 bytes: huge
+grew to 8388605 bytes in 21 steps, moved 15 times
+shrank back to 1 byte without moving: true; contents kept: true
+20 -> 24 bytes in the same slot: true
+page run 40000 -> 90000 bytes in place: true, contents kept true
+page run with a block after it moves: true, contents kept true
+page run shrunk to 10 bytes stays: true, block size 10
+realloc to 0 bytes keeps the block: true, block size 0
+problems: 0, heap_check 0
+exit code: 0

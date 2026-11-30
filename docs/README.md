@@ -14,6 +14,7 @@ Magnesium is a low-level programming language whose compiler turns source code d
 | Page | Contents |
 | --- | --- |
 | [Language reference](language.md) | Every rule of the language: lexical structure, types (including slices and type aliases), operators and their exact semantics, conversions, statements (`for` over ranges and collections, `defer`, `match`), bounds checks, constants, built-ins, program entry and exit, what traps and what is undefined, imports and the single global namespace, and the grammar in EBNF. |
+| [The heap](heap.md) | Ribbon, the allocator behind `alloc` and `free`: tiers, the 272 size classes, the twelve kinds of bin (versus glibc's five) and what each is for, out-of-line metadata, the hardening and exactly what it catches and misses, fast and strict modes, `heap_stats`/`heap_check`/`heap_dump`, and measured costs. |
 | [Standard library](#standard-library) | One page per module, below. |
 
 ### Standard library

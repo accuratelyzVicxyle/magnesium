@@ -1,0 +1,14 @@
+zeroed:        memset skipped for a fresh slot true, done for a recycled one true, skipped for a new huge mapping true; all zero true
+front cache:   136 of 200 allocations served from it; new slabs: 1; holds 32 blocks
+partial slabs: 16 slots per slab; the fullest slab was chosen first: true, then the next one: true; chosen 2 times
+full slabs:    true (full slabs are kept off the partial list, which holds 0)
+empty slabs:   20 rounds of filling and draining two slabs: slabs reused from the bin 26, new slabs after the first round 0, new mappings 0
+tiny bitmap:   200 blocks from bitmap slabs (1 slab); consecutive blocks rarely adjacent: true
+unsorted:      held true; the freed run came back for the same size: true; exact fits 1
+run bins:      neighbours merged and best fit used: true; best fits 2
+decommitted:   5 MiB freed: kept at first true, handed back after two epochs true (true), free pages with memory left at most 1 MiB true (reuse: heap_decommit.mg)
+retained huge: reused without a system call: true; reused 1
+               after freeing 6 more, the bin keeps 4 (its bound)
+quarantine:    a freed block is not handed out again at once: true; it is poisoned: true; holds true; released true
+heap_check: 0
+exit code: 0

@@ -3321,4 +3321,7 @@ void gen_module(Program *prog) {
     g_mod.main_fn = mainf ? mainf->id : -1;
     g_mod.main_returns_value = mainf && mainf->ty->ret->kind != TY_VOID;
     g_mod.exit_fn = exitf && exitf->ty->nparams == 1 && type_eq(exitf->ty->params[0], ty_i64) ? exitf->id : -1;
+    // optional: the runtime may ask the entry stub for the initial stack pointer (argc, argv, envp)
+    Var *sp = map_get(&globals, "rt_entry_sp");
+    g_mod.entry_sp_sym = sp && type_eq(sp->ty, ptr_to(ty_i64)) ? sp->m.sym : -1;
 }

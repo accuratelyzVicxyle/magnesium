@@ -1,0 +1,2 @@
+panic: heap: heap corruption: freed a block in the 320-byte class was written at byte 299 (use after free), found by heap_check
+exit code: 1

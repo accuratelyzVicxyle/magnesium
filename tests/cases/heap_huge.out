@@ -1,0 +1,7 @@
+7 huge blocks: 7 live, 7 guarded, problems 0
+shrunk in place: true; grown and moved: true; contents kept: true
+1030 more: 1030 live, guarded 1024 (at most 1024)
+after freeing them: 0 live, 4 kept in the retained bin
+after heap_trim: guarded 0, huge memory mapped 0 bytes, reserved address space 0
+problems: 0, heap_check 0
+exit code: 0

@@ -6,12 +6,26 @@ All notable changes to Magnesium are listed here. The format follows [Keep a Cha
 
 ### Standard library
 
+- A new heap allocator, Ribbon ([docs/heap.md](docs/heap.md)), behind the same `alloc`, `alloc_zeroed`, `realloc` and `free`. 272 size classes (16-byte steps to 2 KiB, then 16 per power of two to 1 MiB) instead of power-of-two blocks; slabs with no header in front of any block (the metadata, including a 2-bit state per 16-byte granule, lives in separate mappings); page runs in 4 MiB chunks with best-fit bins and coalescing; huge blocks in mappings of their own with guard pages. Twelve kinds of bin, each measured or tested: front caches, partial, full and empty slabs, a tiny-block bitmap, unsorted runs, run bins, decommitted runs, retained huge mappings, known-zero memory, a quarantine and a condemned bin. Free memory goes back to the kernel (decommitted after a decay epoch, chunks unmapped); the old allocator kept every block under 1 MB mapped for good.
+- Heap errors are detected and reported with the block's size class, exiting with status 1: double free, freeing an invalid or interior pointer, overflows past a block (an 8-byte canary with a keyed hash of the size), writes into freed blocks (poison checked before reuse), and overwritten free-list pointers (encoded with a per-process secret from `getrandom`/`getentropy`). Slot order is randomized. This is allocator hardening, not memory safety.
+- Modes: `MG_HEAP=fast|strict|paranoid|continue` or `heap_set_mode`. Strict checks every canary and poison byte, keeps a 4096-block quarantine and runs a full heap check every so often; paranoid checks the whole heap before every operation; continue reports and goes on, condemning damaged blocks.
+- Introspection: `heap_stats`, `heap_class_stats`, `heap_check`, `heap_dump`, `heap_trim`, `heap_block_size`, `heap_size_class`; `examples/heapviz.mg` draws the bins filling and draining.
+- `realloc` that shrinks a block now always returns the same address (as documented), and a page-run block grows in place into free pages after it.
 - `std/dns`: host-name lookup without libc: dotted quads, `/etc/hosts`, then DNS to the `/etc/resolv.conf` servers over UDP, with a TCP retry for truncated replies, `search`/`ndots`/`timeout`/`attempts`, CNAME chains, and a hardened reply parser. It never falls back to a public resolver.
 - `std/url`: URL parsing, RFC 3986 relative references, HTTP/1.1 header helpers and a streaming chunked decoder.
+
+### Compiler
+
+- The entry stub stores its initial stack pointer in the runtime's `rt_entry_sp` when reachable code uses that global (one instruction), so the heap can read `MG_HEAP`; programs that do not allocate are unchanged.
 
 ### Examples
 
 - `examples/mgcurl.mg`: a small curl for `http://` URLs (`-i`, `-I`, `-L` up to 10 redirects, `-o`, `-v`, `--dns`), with Content-Length, chunked and read-until-close bodies, and a clear refusal of HTTPS.
+
+### Tests and benchmarks
+
+- 19 new heap tests in `tests/cases/heap_*.mg`: a model-checked random workload, every size-class boundary, huge blocks and guard pages, memory returned to the kernel (checked with `mincore` on both systems), realloc across tiers, one test per kind of bin, a long stress run, the modes, and failing programs for every detected error (eight of them).
+- `bench/allocs.mg` and `bench/allocs.c`: an allocation benchmark against the C library's `malloc`.
 
 ### Project
 

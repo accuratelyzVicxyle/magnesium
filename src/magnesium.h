@@ -365,6 +365,7 @@ typedef struct {
     int ndrelocs;
     int main_fn, exit_fn; // function ids; exit_fn = -1 without the runtime
     bool main_returns_value;
+    int entry_sp_sym; // the runtime's `rt_entry_sp: *i64` global (data symbol), or -1
 } Module;
 
 extern Module g_mod;

@@ -1,0 +1,5 @@
+allocs 48569, frees 47655, reallocs 23776, problems 0
+live blocks agree: true, bytes in use agree: true
+after freeing everything: live 0, in use 0, heap_check 0
+after heap_trim: chunks 0, slabs 0, huge 0, retained 0
+exit code: 0

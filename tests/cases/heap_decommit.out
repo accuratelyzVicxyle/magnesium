@@ -1,0 +1,5 @@
+resident pages: 1920 of 1920 while in use; after freeing 108 blocks and heap_trim: 0 of the freed, 192 of 192 still in use
+decommits true, decommitted bin true, free pages without memory true
+reused from the decommitted bin true, all zero true, memset skipped true
+heap_check: 0
+exit code: 0

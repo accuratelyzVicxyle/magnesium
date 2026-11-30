@@ -51,6 +51,7 @@ The Magnesium compiler turns source code directly into x86-64 machine code and w
 | **Own backend** | Its own optimizer, register allocator, instruction encoder, and Mach-O and ELF writers. The compiler is about 11,500 lines of C with no dependencies. |
 | **Fast code** | Faster than `clang -O1` on 7 of 14 benchmarks and level with it on 4 more; 1.3 to 7 times faster than unoptimized C on all of them. |
 | **Safe by default, raw when you ask** | Arrays and slices are bounds-checked with clear panic messages; raw pointers and `--unchecked` are there when you want none of it. |
+| **A hardened heap** | Its own allocator, Ribbon: 272 size classes, twelve kinds of bin (glibc has five), no header in front of any block, canaries, a poisoned quarantine, encoded free lists and guard pages, so double frees, invalid frees, overflows and writes after free are reported instead of corrupting memory. |
 | **Small executables** | Hello world is under 9 KB with its symbol table; the smallest program is 248 bytes. |
 | **Cross-compiles** | macOS builds Linux executables and Linux builds macOS ones, with one flag. |
 | **Tool-friendly** | Executables carry named symbols, standard sections and unwind tables, and `-g` adds source lines, so objdump, radare2, gdb and lldb read them like any other program. |
@@ -123,6 +124,7 @@ docker run --rm -v "$PWD":/work magnesium run examples/hello.mg
 | [Tutorial](docs/tutorial.md) | From installing to real programs: structs and methods, pointers and memory, files, command-line arguments, system calls, debugging with `-g`, reading the assembly, cross-compiling. Every example is a complete program. |
 | [Language reference](docs/language.md) | Every rule: types, operators and their exact semantics, conversions, `defer` and `match`, compile-time constants, built-ins, what traps and what is undefined, imports, and the grammar. |
 | [Standard library](docs/README.md#standard-library) | One page per module. |
+| [The heap](docs/heap.md) | Ribbon, the allocator: size classes, the twelve kinds of bin, metadata, hardening and what it does not catch, modes, introspection, costs. |
 | [Internals](docs/internals.md) | How the compiler works: the IR, the optimization passes, register allocation, the calling convention, instruction encoding, the Mach-O and ELF files it writes, DWARF, and the `_start` stub. |
 | [FAQ](docs/faq.md) | Why no LLVM, speed compared with C, what is missing, platform support, debugging and inspecting executables. |
 | [Editor support](editors/README.md) | Syntax highlighting for VS Code and Vim. |
@@ -263,6 +265,27 @@ panic: index 9 out of range for length 6 at slices.mg:17
 
 Indexing an array or a slice is checked at run time; a constant index that is out of range is a compile error. In the common loop shapes (`for i in 0..N`, `for x in xs`) the compiler proves the index is in range and emits no check at all. Where it cannot, a check costs one compare and a never-taken branch, which can be 20–40% in the very tightest loops. Raw pointers (`p[i]`, `s.ptr[i]`) are never checked, and `--unchecked` removes every check.
 
+### Memory
+
+`alloc` and `free` are backed by Ribbon, an allocator written in Magnesium that checks what it is given:
+
+```rust
+fn main() {
+    let name: *u8 = alloc(6);
+    println("allocated ", heap_block_size(name), " bytes");
+    mem_copy(name, "Ribbon", 6);
+    name[6] = 0;                        // one byte too many: into the canary after the block
+    free(name);                         // the canary is checked here
+}
+```
+
+```text
+allocated 6 bytes
+panic: heap: heap corruption: the canary after a 6-byte block in the 16-byte class was overwritten (buffer overflow), found by free
+```
+
+It has twelve kinds of bin where glibc's malloc has five (tcache, fast, small, large, unsorted): per-class front caches, partial, full and empty slab lists, a bitmap for the tiniest blocks, unsorted runs, best-fit run bins with coalescing, decommitted runs, retained huge mappings, known-zero memory for `alloc_zeroed`, a quarantine and a condemned bin. All of its metadata lives away from user data. Double and invalid frees, overflows past a block and writes into freed blocks are detected and reported with the size class (exit status 1); `MG_HEAP=strict` checks every byte. This is allocator hardening, not memory safety: pointers stay raw. `heap_stats()`, `heap_check()` and `heap_dump()` show what it is doing; [docs/heap.md](docs/heap.md) explains all of it.
+
 ### Pointers and memory
 
 ```rust
@@ -395,6 +418,7 @@ Measured on an x86-64 Mac (Intel i7-5650U, macOS 12, Apple clang 14). CPU second
 
 | Benchmark | What it stresses | Magnesium | C `-O0` | C `-O1` | C `-O2` | Magnesium / C `-O1` | Magnesium / C `-O2` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `allocs` | `alloc`/`free`/`realloc` mix (Ribbon vs the C library's `malloc`) | 0.66 | 0.98 | 0.86 | 0.83 | 0.77× | 0.79× |
 | `bintree` | allocation, pointer chasing | 0.89 | 1.54 | 1.09 | 0.99 | 0.82× | 0.90× |
 | `calls` | many small functions | 0.85 | 6.25 | 2.92 | 0.71 | 0.29× | 1.20× |
 | `fib` | recursion | 2.07 | 3.02 | 2.14 | 1.45 | 0.97× | 1.43× |
@@ -410,7 +434,7 @@ Measured on an x86-64 Mac (Intel i7-5650U, macOS 12, Apple clang 14). CPU second
 | `strops` | byte and string processing | 1.07 | 2.41 | 0.90 | 0.72 | 1.19× | 1.49× |
 | `xorshift` | 64-bit shifts and xors | 2.89 | 10.08 | 2.89 | 2.74 | 1.00× | 1.05× |
 
-Against `clang -O1`, Magnesium is faster on seven of the fourteen, within 5% on four, and 17% to 38% slower on three (`sort`, `strops`, `queens`). It is 1.3 to 7 times faster than unoptimized C on every one. `clang -O2` stays ahead on twelve, by 5% to 49%: it vectorizes, and it splits live ranges where Magnesium keeps a value in one place for its whole life. These are single runs on one laptop; the ratios move by several percent between runs.
+Against `clang -O1`, Magnesium is faster on seven of the fourteen, within 5% on four, and 17% to 38% slower on three (`sort`, `strops`, `queens`). It is 1.3 to 7 times faster than unoptimized C on every one. `clang -O2` stays ahead on twelve, by 5% to 49%: it vectorizes, and it splits live ranges where Magnesium keeps a value in one place for its whole life. `allocs`, added with the Ribbon heap, was measured separately and later (same machine): it compares Ribbon in its default mode, with all its checks, against macOS's `malloc`; the counts above are for the other fourteen. These are single runs on one laptop; the ratios move by several percent between runs.
 
 ## How it works
 

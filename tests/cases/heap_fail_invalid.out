@@ -1,0 +1,3 @@
+one block allocated
+panic: heap: free of a pointer the heap did not allocate
+exit code: 1

@@ -1,0 +1,3 @@
+sum of the first ten: 9
+panic: heap: free of a pointer 32 bytes inside a block in the 112-byte class
+exit code: 1

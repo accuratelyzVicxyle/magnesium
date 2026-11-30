@@ -270,7 +270,7 @@ Global arrays and structs of 16 bytes or more are additionally aligned to 16 byt
 
 **Initialization.** A local variable declared without an initializer is zero-filled (`var n: i64;` is 0, `var buf: [64]u8;` is 64 zero bytes). `= undefined` leaves it uninitialized, which saves the time of zeroing a large buffer; reading it before writing gives whatever was in that memory. `let` must have an initializer. Global variables are always zero-filled or initialized from constants before the program starts.
 
-**Storage.** A scalar local whose address is never taken lives in a register, and so do the pointer and length of a local slice whose address is never taken; aggregates and scalars whose address is taken (`&x`, `&x.f`, `&x[i]` anywhere in the function) live in the function's stack frame. Globals live in the executable's data section (`.data`/`.bss`). Heap memory comes from `alloc` in `std/core`. The stack is the one the operating system gives the process (typically 8 MB); running past it crashes.
+**Storage.** A scalar local whose address is never taken lives in a register, and so do the pointer and length of a local slice whose address is never taken; aggregates and scalars whose address is taken (`&x`, `&x.f`, `&x[i]` anywhere in the function) live in the function's stack frame. Globals live in the executable's data section (`.data`/`.bss`). Heap memory comes from `alloc` in `std/core` (the allocator is described in [The heap](heap.md)). The stack is the one the operating system gives the process (typically 8 MB); running past it crashes.
 
 **Lifetime.** A local lives until its function returns. A pointer or slice to it that outlives the call dangles; using it is undefined behaviour. The compiler does not track lifetimes.
 
@@ -919,6 +919,8 @@ Magnesium checks types at compile time; at run time it checks the indexes of arr
 | calling a null function value | `SIGSEGV` (11) |
 | running out of stack (deep recursion that is not a tail call) | `SIGSEGV` (11) |
 | `panic(msg)`, a failed bounds check, a failed `assert` | not a signal: exits with status 1 |
+| a heap error the allocator detects (double free, invalid free, damaged canary or poison) | not a signal: exits with status 1 ([details](heap.md#hardening)) |
+| an overflow past a huge heap block (above 1 MiB) into its guard page | `SIGSEGV` (11) or `SIGBUS` (10, macOS) |
 
 Two caveats. The optimizer removes computations whose result is never used, so a division whose result is unused may disappear and then not trap. And `return f(x)` is compiled as a jump (a tail call) when nothing of the caller's frame is still needed, so a recursion through tail calls does not use stack and does not overflow; with `-g` tail calls are off.
 
@@ -927,7 +929,7 @@ The following are **undefined behaviour**. The compiler does not detect them and
 - indexing a raw pointer outside the object it points into (raw pointers are not checked), and any out-of-range index in a program built with `--unchecked`;
 - pointer arithmetic that leaves the object (beyond one past its end), and dereferencing such a pointer. The optimizer relies on this: it assumes an index or offset stays inside the object it starts from (so `a[i]` and `b[j]` of two different globals never refer to the same memory) and that address arithmetic does not wrap around, and may keep a value in a register across a store it believes cannot touch it;
 - using a slice after the memory it points into is freed, or a slice of a local array after its function has returned (slices do not own memory);
-- using memory after `free`, freeing twice, or freeing a pointer that did not come from `alloc`/`realloc`;
+- using memory after `free`, freeing twice, or freeing a pointer that did not come from `alloc`/`realloc`. The allocator detects many of these at run time (freeing twice or an invalid pointer always, while the block has not been handed out again; writes after free into the poisoned part of a block before it is reused; overflows past the end of a block when it is freed), see [The heap](heap.md#hardening), but not all: reads of freed memory, and anything done through a pointer to a block that has been reused, go unnoticed;
 - using a pointer to a local variable after its function has returned;
 - reading a variable declared `= undefined` before writing it: the value is arbitrary, and the optimizer may assume any value it likes (two reads need not agree);
 - a shift count, computed at run time, that is negative or not less than the operand's width;
@@ -967,7 +969,7 @@ All struct names, enum names, functions (including methods, which are named `Typ
 Consequences:
 
 - Libraries prefix their names: `sort_i64`, `Rng.new`, `read_file`. A new module must not reuse a name that another module, or `std/core`, already defines.
-- `std/core` is in every program, so its names are taken everywhere: the functions listed in [std/core](std/core.md#reserved-names) and also its internal globals and constants (`STDIN`, `STDOUT`, `STDERR`, `OUT_CAP`, `out_buf`, `out_len`, `IN_CAP`, `in_buf`, `in_pos`, `in_len`, `HEAP_CHUNK`, `HEAP_HEADER`, `heap_free`, `heap_cur`, `heap_end`, and the bounds-check handlers and their state, whose names start with `rt_` or `RT_`). Names starting with `rt_` are reserved for code the compiler calls.
+- `std/core` is in every program, so its names are taken everywhere: the functions listed in [std/core](std/core.md#reserved-names) and also its internal globals and constants (`STDIN`, `STDOUT`, `STDERR`, `OUT_CAP`, `out_buf`, `out_len`, `IN_CAP`, `in_buf`, `in_pos`, `in_len`, the heap's `rb`, `Ribbon` and every name starting with `rb_`, `Rb` or `RB_`, and the bounds-check handlers and their state, whose names start with `rt_` or `RT_`). Names starting with `rt_` are reserved for code the compiler calls.
 - Enum members are qualified by their enum (`Color.Red`), so two enums may have members with the same name. Struct fields are per struct. A type alias is a name in the namespace like any other type name.
 
 What can shadow a global name: a local variable or parameter (inside its scope it hides a function, global or constant of the same name, so `let print_int = 3;` hides the function), and a declared function hides a built-in function of the same name everywhere.

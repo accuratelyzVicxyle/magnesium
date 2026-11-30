@@ -1,0 +1,3 @@
+allocating again
+panic: heap: heap corruption: freed a block in the 112-byte class was written at byte 20 (use after free), found by alloc
+exit code: 1

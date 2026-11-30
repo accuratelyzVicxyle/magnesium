@@ -1,0 +1,3 @@
+forged a free-list pointer
+panic: heap: heap corruption: the free list of the 112-byte class points at something that is not a free slot (overwritten free-list pointer), found by alloc
+exit code: 1

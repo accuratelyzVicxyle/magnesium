@@ -1,0 +1,3 @@
+freed both once
+panic: heap: double free: a block in the 48-byte class that was already freed
+exit code: 1

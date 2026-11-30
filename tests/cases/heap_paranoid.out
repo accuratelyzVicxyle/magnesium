@@ -1,0 +1,7 @@
+damaged a live block
+heap error: heap corruption: the canary after a block in the 48-byte class was overwritten (buffer overflow), found by heap_check
+allocated again
+heap error: heap corruption: the canary after a block in the 48-byte class was overwritten (buffer overflow), found by heap_check
+heap error: heap corruption: the canary after a block in the 48-byte class was overwritten (buffer overflow), found by heap_check
+errors 3, mode 7
+exit code: 0
