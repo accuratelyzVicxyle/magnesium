@@ -59,6 +59,24 @@ The Magnesium compiler turns source code directly into x86-64 machine code and w
 
 ## Quick start
 
+### Download
+
+Prebuilt compilers are attached to every [release](https://github.com/accuratelyzVicxyle/magnesium/releases). Each archive holds the compiler, the standard library, the examples and the docs:
+
+```sh
+# Linux, x86-64: one static binary with no dependencies
+curl -L https://github.com/accuratelyzVicxyle/magnesium/releases/latest/download/magnesium-linux-x86_64.tar.gz | tar xz
+./magnesium-linux-x86_64/bin/magnesium run magnesium-linux-x86_64/examples/hello.mg
+
+# macOS, Intel or Apple Silicon
+curl -L https://github.com/accuratelyzVicxyle/magnesium/releases/latest/download/magnesium-macos-universal.tar.gz | tar xz
+./magnesium-macos-universal/bin/magnesium run magnesium-macos-universal/examples/hello.mg
+```
+
+The compiler itself runs natively on both kinds of Mac, but the programs it writes are x86-64. On Apple Silicon they would need Rosetta 2, which has not been tested.
+
+### Build from source
+
 Building the compiler needs a C compiler and `make`. Using it needs nothing.
 
 ```sh
@@ -108,7 +126,7 @@ docker run --rm -v "$PWD":/work magnesium run examples/hello.mg
 | [Internals](docs/internals.md) | How the compiler works: the IR, the optimization passes, register allocation, the calling convention, instruction encoding, the Mach-O and ELF files it writes, DWARF, and the `_start` stub. |
 | [FAQ](docs/faq.md) | Why no LLVM, speed compared with C, what is missing, platform support, debugging and inspecting executables. |
 | [Editor support](editors/README.md) | Syntax highlighting for VS Code and Vim. |
-| [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) | Building, the test scripts, code conventions; what changed in each version. |
+| [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) | Building, the test scripts, code conventions; what changed in each version; where the project is going. |
 
 Every complete program in the documentation is compiled and run by `tests/check_docs.sh`, which also checks that the output shown is what the program prints.
 
@@ -299,6 +317,11 @@ fn main() i64 {
 `std/math` is a port of the fdlibm/musl algorithms and keeps their copyright notice in the file.
 
 ### Examples
+
+<p align="center">
+  <img src="assets/raytracer.png" width="640" alt="Five shiny spheres on a checkered floor, with reflections and soft sky lighting, rendered by examples/raytracer.mg">
+  <br><sub>Rendered by <code>examples/raytracer.mg</code>: 260 lines of Magnesium on top of <code>std/math</code>, which implements <code>pow</code> and <code>tan</code> in Magnesium too: no libm anywhere.<br><code>magnesium run examples/raytracer.mg scene.ppm 800 500</code></sub>
+</p>
 
 `examples/` has 21 programs, among them: a ray tracer that writes a PPM image (`raytracer.mg`), an HTTP file server (`httpd.mg`) and client (`httpget.mg`), `sha256sum.mg`, a word-frequency counter (`wordfreq.mg`), `ls.mg` and `cat.mg`, a hex dumper (`hexdump.mg`), a `strings` clone, a Brainfuck interpreter, Conway's Life, a pi-digit spigot, a prime sieve, a bump allocator (`arena.mg`) and a 248-byte program with no runtime at all (`tiny.mg`).
 

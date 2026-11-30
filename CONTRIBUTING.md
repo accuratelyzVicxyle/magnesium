@@ -89,3 +89,7 @@ A good report has the smallest program that shows the problem, the command you r
 ## License
 
 The project has not chosen a license yet. Until it does, contributions cannot be accepted under any particular terms; please ask the owner before submitting substantial work.
+
+## Releases
+
+`scripts/package.sh PLATFORM` builds the compiler, runs the tests and writes `dist/magnesium-PLATFORM.tar.gz` with the compiler, the standard library, the examples and the docs. Pushing a tag such as `v0.2.0` runs `.github/workflows/release.yml`, which builds `linux-x86_64` (a static binary, built on Alpine) and `macos-universal` (Intel and Apple Silicon) and publishes them as a GitHub release.

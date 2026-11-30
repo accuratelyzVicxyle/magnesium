@@ -1,0 +1,63 @@
+# Build release archives and publish them as a GitHub release when a version tag is pushed:
+#
+#   git tag v0.2.0 && git push --tags
+#
+# Produces magnesium-linux-x86_64.tar.gz (a static binary that runs on any x86-64 Linux)
+# and magnesium-macos-universal.tar.gz (runs on Intel and Apple Silicon Macs; the programs
+# it writes are x86-64). The archive names carry no version, so the newest release is
+# always at .../releases/latest/download/<name>.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: alpine:3.20
+    steps:
+      - run: apk add --no-cache build-base tar
+      - uses: actions/checkout@v4
+      - name: Build, test and package (static binary)
+        run: CFLAGS=-static scripts/package.sh linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.tar.gz
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal binary and package
+        # GitHub's macOS runners are Apple Silicon, where the x86-64 programs the tests build
+        # may not run, so the tests are skipped here (the Linux job and ci.yml run them).
+        run: SKIP_TESTS=1 CFLAGS="-arch x86_64 -arch arm64" scripts/package.sh macos-universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.tar.gz
+
+  release:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" != tag ]; then
+            echo "Not a tag push: built the archives (see the run's artifacts) but publishing nothing."
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --repo "$GITHUB_REPOSITORY" \
+            --title "Magnesium ${GITHUB_REF_NAME#v}" --generate-notes

@@ -1,7 +1,8 @@
-/build/
-/magnesium
-/bench/bin/
 *.o
-__pycache__/
 *.pyc
 .DS_Store
+/bench/bin/
+/build/
+/magnesium
+__pycache__/
+dist/

@@ -1,6 +1,7 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -g
-CFLAGS  += -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-initializer-overrides -Wno-override-init \
+# `override`, so that `make CFLAGS=...` adds to these settings instead of replacing them
+override CFLAGS += -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-initializer-overrides -Wno-override-init \
            -Wno-override-init-side-effects -Wno-unknown-warning-option \
            -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 PREFIX  ?= /usr/local
