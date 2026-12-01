@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Magnesium Playground</title>
+<meta name="description" content="Type Magnesium code and see the x86-64 machine code and the Linux or macOS executable the compiler writes, in your browser.">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script>
+  // theme before first paint: saved choice, else the system's
+  try { const t = localStorage.getItem("mg-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+</script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="./" title="Magnesium playground">
+    <img src="logo.svg" alt="" width="26" height="26">
+    <span class="brand-name">Magnesium</span><span class="brand-sub">playground</span>
+  </a>
+  <label class="field">
+    <span class="sr">Example program</span>
+    <select id="example"><option value="">Examples…</option></select>
+  </label>
+  <div class="seg" role="radiogroup" aria-label="Target operating system" id="target">
+    <button type="button" role="radio" data-target="linux" aria-checked="true">Linux</button>
+    <button type="button" role="radio" data-target="macos" aria-checked="false">macOS</button>
+  </div>
+  <details class="opts" id="opts">
+    <summary>Options</summary>
+    <div class="opts-menu">
+      <label><input type="checkbox" data-opt="g"> <code>-g</code> debug info (no inlining)</label>
+      <label><input type="checkbox" data-opt="unchecked"> <code>--unchecked</code> no bounds checks</label>
+      <label><input type="checkbox" data-opt="strip"> <code>--strip</code> no symbols or sections</label>
+      <label><input type="checkbox" data-opt="nostd"> <code>--no-std</code> no runtime</label>
+    </div>
+  </details>
+  <span class="spacer"></span>
+  <button type="button" id="share" class="btn">Share</button>
+  <button type="button" id="download" class="btn primary" disabled>Download</button>
+  <button type="button" id="theme" class="btn icon" aria-label="Switch between dark and light theme" title="Theme">
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" fill="currentColor"/></svg>
+  </button>
+</header>
+
+<nav class="mtabs" aria-label="Panes">
+  <button type="button" data-pane="editor" aria-pressed="true">Code</button>
+  <button type="button" data-pane="asm" aria-pressed="false">Assembly</button>
+  <button type="button" data-pane="hex" aria-pressed="false">Executable</button>
+</nav>
+
+<main id="main" data-pane="editor" data-tab="asm">
+  <section class="pane editor-pane" aria-label="Source">
+    <div class="pane-head">
+      <span class="file">main.mg</span>
+      <span id="status" class="status" aria-live="polite">loading the compiler…</span>
+    </div>
+    <div class="editor" id="editor">
+      <div class="ed-scroll" id="ed-scroll">
+        <div class="ed-gutter" id="gutter" aria-hidden="true"></div>
+        <div class="ed-body">
+          <div class="ed-marks" id="marks" aria-hidden="true"></div>
+          <pre class="ed-hl" aria-hidden="true"><code id="hl"></code></pre>
+          <textarea id="src" class="ed-input" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" rows="1" cols="1" aria-label="Magnesium source code"></textarea>
+        </div>
+      </div>
+    </div>
+    <div id="diag" class="diag" role="status"></div>
+  </section>
+
+  <section class="pane out-pane" aria-label="Compiler output">
+    <div class="pane-head tabs" role="tablist">
+      <button type="button" role="tab" data-tab="asm" aria-selected="true">Assembly</button>
+      <button type="button" role="tab" data-tab="hex" aria-selected="false">Executable</button>
+      <span class="spacer"></span>
+      <label class="libtoggle" title="Also show the runtime and standard library functions the program uses">
+        <input type="checkbox" id="showlib"> library code
+      </label>
+    </div>
+    <div class="asm" id="asm" role="tabpanel" aria-label="Assembly listing"></div>
+    <div class="hex" id="hex" role="tabpanel" aria-label="Executable bytes">
+      <aside class="hex-map" id="hexmap"></aside>
+      <div class="hex-main">
+        <div class="hex-scroll" id="hexscroll" tabindex="0"><div class="hex-space" id="hexspace"><div class="hex-rows" id="hexrows"></div></div></div>
+        <div class="hex-info" id="hexinfo">Point at a byte to see what it is.</div>
+      </div>
+    </div>
+  </section>
+</main>
+<noscript><p class="noscript">The playground needs JavaScript and WebAssembly.</p></noscript>
+</body>
+</html>

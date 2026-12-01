@@ -1,0 +1,3 @@
+tests/errors/multi_eof.mg:5:21: error: unclosed `{`
+    5 |         while false {
+      |                     ^

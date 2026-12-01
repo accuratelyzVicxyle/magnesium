@@ -1,6 +1,7 @@
 // Magnesium compiler - diagnostics, memory, strings, hash map.
 #include "magnesium.h"
 
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,15 +44,90 @@ static void print_context(Loc loc) {
     fprintf(stderr, "^\n");
 }
 
+// ---------------------------------------------------------------- several errors per compile
+//
+// error_at prints the message and then continues at the innermost recovery point
+// (g_recover, set with setjmp by the parser and the type checker), or exits when
+// there is none. A message identical to an earlier one at the same position is
+// not printed again (it follows from the first), and with g_err_same_line set
+// (the parser) neither is a second error on the line of the previous one.
+
+jmp_buf *g_recover;
+int g_nerrors;
+int g_max_errors = 20;
+bool g_err_same_line;
+static Map seen_errors;
+static Loc last_err;
+static char *pending_help;
+const char *(*g_error_notes)(void);
+
+void error_help(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char buf[512];
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    pending_help = xstrndup(buf, strlen(buf));
+}
+
+void errors_finish(void) {
+    if (!g_nerrors) return;
+    if (g_nerrors > 1) fprintf(stderr, "magnesium: %d errors\n", g_nerrors);
+    exit(1);
+}
+
+static void continue_or_exit(void) {
+    if (g_max_errors > 0 && g_nerrors >= g_max_errors) {
+        if (g_nerrors > 1) fprintf(stderr, "magnesium: %d errors (stopped at the limit; see --max-errors)\n", g_nerrors);
+        exit(1);
+    }
+}
+
+// Print one diagnostic. Returns false if it was suppressed as a repeat.
+static bool report(Loc loc, const char *fmt, va_list ap) {
+    char msg[2048];
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    char *help = pending_help;
+    pending_help = NULL;
+    char *key = sfmt("%s:%d:%d:%s", loc.file ? loc.file : "", loc.line, loc.col, msg);
+    if (map_get(&seen_errors, key)) return false;
+    map_put(&seen_errors, key, (void *)1);
+    if (g_err_same_line && g_nerrors && last_err.file && loc.file && strcmp(last_err.file, loc.file) == 0 &&
+        last_err.line == loc.line)
+        return false;
+    last_err = loc;
+    fprintf(stderr, "%s:%d:%d: error: %s\n", loc.file, loc.line, loc.col, msg);
+    print_context(loc);
+    if (help) fprintf(stderr, "      = help: %s\n", help);
+    const char *notes = g_error_notes ? g_error_notes() : NULL;
+    if (notes) fputs(notes, stderr);
+    g_nerrors++;
+    return true;
+}
+
 void error_at(Loc loc, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "%s:%d:%d: error: ", loc.file, loc.line, loc.col);
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
+    report(loc, fmt, ap);
     va_end(ap);
-    print_context(loc);
-    exit(1);
+    continue_or_exit();
+    if (!g_recover) errors_finish();
+    longjmp(*g_recover, 1);
+}
+
+void error_report(Loc loc, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    report(loc, fmt, ap);
+    va_end(ap);
+    continue_or_exit();
+}
+
+void error_silent(void) {
+    pending_help = NULL;
+    if (!g_recover) errors_finish();
+    if (!g_recover) exit(1);
+    longjmp(*g_recover, 1);
 }
 
 void *xalloc(size_t n) {

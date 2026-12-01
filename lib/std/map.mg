@@ -1,7 +1,7 @@
 // std/map - hash maps with open addressing.
 //
-//   MapU64  u64 keys -> u64 values
-//   MapStr  C-string keys (copied into the map on insert) -> u64 values
+//   MapU64  u64 keys -> u64 values; Map[K, V] (at the end) takes any key type with `==`
+//   MapStr  C-string keys (copied into the map on insert) -> u64 values; StrMap[V]: []u8 keys
 //
 // Both use linear probing in a power-of-two table that doubles when it is 3/4 full.
 // Removal uses backward-shift deletion, so there are no tombstones and lookups stay
@@ -364,6 +364,371 @@ fn MapStr.clear(self: *MapStr) {
 
 // Release all memory, keys included; the map is empty and reusable afterwards.
 fn MapStr.free(self: *MapStr) {
+    self.clear();
+    free(self.keys);
+    free(self.hashes);
+    free(self.vals);
+    self.keys = null;
+    self.hashes = null;
+    self.vals = null;
+    self.cap = 0;
+}
+
+// ---------------------------------------------------------------- Map[K, V]
+//
+//     var ages: Map[i64, f64];
+//     defer ages.free();
+//     ages.put(7, 1.5);
+//     *ages.entry(9) += 2.0;                     // inserts 0.0 first
+//     let p = ages.ptr(7);                       // *f64, or null when absent
+//
+// Keys are compared with `==`, so K must be a type that has it: an integer, an enum,
+// bool, a pointer or a float (0.0 and -0.0 are then different keys, and NaN is never
+// found). Structs, arrays and slices are refused when the map is instantiated; use
+// StrMap for text.
+
+struct Map[K, V] { keys: *K, vals: *V, used: *u8, cap: i64, count: i64 }
+
+// The hash of a key of at most 8 bytes (every type with `==` is one), from its bits.
+priv fn map_key_hash[K](key: K) u64 {
+    var k = key;
+    let p = &k as *u8;
+    var bits: u64 = 0;
+    if sizeof(K) == 8 { bits = *(p as *u64); }
+    if sizeof(K) == 4 { bits = *(p as *u32) as u64; }
+    if sizeof(K) == 2 { bits = *(p as *u16) as u64; }
+    if sizeof(K) == 1 { bits = *p as u64; }
+    return map_mix64(bits);
+}
+
+// An empty map (the same as a zero `Map[K, V]`).
+fn Map[K, V].new() Map[K, V] { return Map[K, V] { }; }
+
+// Number of keys.
+fn Map[K, V].len(self: *Map[K, V]) i64 { return self.count; }
+
+// Slot holding `key`, or -1.
+fn Map[K, V].find(self: *Map[K, V], key: K) i64 {
+    if self.cap == 0 { return -1; }
+    let mask = self.cap - 1;
+    var i = (map_key_hash(key) as i64) & mask;
+    while self.used[i] != 0 {
+        if self.keys[i] == key { return i; } // K needs `==` (for text keys use StrMap)
+        i = (i + 1) & mask;
+    }
+    return -1;
+}
+
+// Move every entry into a new table of `cap` slots (internal).
+fn Map[K, V].resize(self: *Map[K, V], cap: i64) {
+    let ok = self.keys;
+    let ov = self.vals;
+    let ou = self.used;
+    let ocap = self.cap;
+    self.keys = alloc(cap * sizeof(K));
+    self.vals = alloc(cap * sizeof(V));
+    self.used = alloc_zeroed(cap);
+    self.cap = cap;
+    let mask = cap - 1;
+    for j in 0..ocap {
+        if ou[j] != 0 {
+            var i = (map_key_hash(ok[j]) as i64) & mask;
+            while self.used[i] != 0 { i = (i + 1) & mask; }
+            self.used[i] = 1;
+            self.keys[i] = ok[j];
+            self.vals[i] = ov[j];
+        }
+    }
+    free(ok);
+    free(ov);
+    free(ou);
+}
+
+// Pointer to the value for `key`, inserting the key with a zero value if absent.
+// Valid until the next insertion: `*m.entry(k) += 1;` counts occurrences.
+fn Map[K, V].entry(self: *Map[K, V], key: K) *V {
+    if (self.count + 1) * 4 > self.cap * 3 {
+        var c = self.cap * 2;
+        if c < MAP_MIN_CAP { c = MAP_MIN_CAP; }
+        self.resize(c);
+    }
+    let mask = self.cap - 1;
+    var i = (map_key_hash(key) as i64) & mask;
+    while self.used[i] != 0 {
+        if self.keys[i] == key { return &self.vals[i]; } // K needs `==` (for text keys use StrMap)
+        i = (i + 1) & mask;
+    }
+    self.used[i] = 1;
+    self.keys[i] = key;
+    mem_fill(&self.vals[i] as *u8, 0, sizeof(V));
+    self.count += 1;
+    return &self.vals[i];
+}
+
+// Set the value for `key`. True if the key is new, false if an old value was replaced.
+fn Map[K, V].put(self: *Map[K, V], key: K, val: V) bool {
+    let before = self.count;
+    *self.entry(key) = val;
+    return self.count != before;
+}
+
+// Pointer to the value for `key`, or null if absent (valid until the next insertion).
+fn Map[K, V].ptr(self: *Map[K, V], key: K) *V {
+    let i = self.find(key);
+    if i < 0 { return null; }
+    return &self.vals[i];
+}
+
+// The value for `key`, or a zero value if absent; `*found` (if not null) says whether it was there.
+fn Map[K, V].get(self: *Map[K, V], key: K, found: *bool) V {
+    let i = self.find(key);
+    if found != null { *found = i >= 0; }
+    if i < 0 {
+        var zero: V;
+        return zero;
+    }
+    return self.vals[i];
+}
+
+// The value for `key`, or `default` if absent.
+fn Map[K, V].get_or(self: *Map[K, V], key: K, default: V) V {
+    let i = self.find(key);
+    if i < 0 { return default; }
+    return self.vals[i];
+}
+
+// True if `key` is in the map.
+fn Map[K, V].has(self: *Map[K, V], key: K) bool { return self.find(key) >= 0; }
+
+// Remove `key`. True if it was there.
+fn Map[K, V].remove(self: *Map[K, V], key: K) bool {
+    var gap = self.find(key);
+    if gap < 0 { return false; }
+    let mask = self.cap - 1;
+    var j = gap;
+    loop {
+        j = (j + 1) & mask;
+        if self.used[j] == 0 { break; }
+        let home = (map_key_hash(self.keys[j]) as i64) & mask;
+        if map_in_range(gap, home, j) { continue; }
+        self.keys[gap] = self.keys[j];
+        self.vals[gap] = self.vals[j];
+        gap = j;
+    }
+    self.used[gap] = 0;
+    self.count -= 1;
+    return true;
+}
+
+// Advance the iterator `*it` (start it at 0) to the next entry and store it in
+// `*key` and `*val` (either may be null). False when there are no more.
+fn Map[K, V].next(self: *Map[K, V], it: *i64, key: *K, val: *V) bool {
+    var i = *it;
+    while i < self.cap {
+        if self.used[i] != 0 {
+            if key != null { *key = self.keys[i]; }
+            if val != null { *val = self.vals[i]; }
+            *it = i + 1;
+            return true;
+        }
+        i += 1;
+    }
+    *it = i;
+    return false;
+}
+
+// Remove every key, keeping the memory.
+fn Map[K, V].clear(self: *Map[K, V]) {
+    if self.cap > 0 { mem_fill(self.used, 0, self.cap); }
+    self.count = 0;
+}
+
+// Release the memory; the map is empty and reusable afterwards.
+fn Map[K, V].free(self: *Map[K, V]) {
+    free(self.keys);
+    free(self.vals);
+    free(self.used);
+    self.keys = null;
+    self.vals = null;
+    self.used = null;
+    self.cap = 0;
+    self.count = 0;
+}
+
+// ---------------------------------------------------------------- StrMap[V]
+//
+//     var counts: StrMap[i64];
+//     defer counts.free();
+//     *counts.entry("apple") += 1;               // the key is copied into the map
+//     let n = counts.get_or("pear", 0);
+//
+// Keys are `[]u8` (a string literal converts; for a C string `s` write `s[0..strlen(s)]`).
+// The map keeps its own copy of each key, with a NUL after it (so `key.ptr` is also a C string).
+
+struct StrMap[V] { keys: *[]u8, hashes: *u64, vals: *V, cap: i64, count: i64 }
+
+// An empty map (the same as a zero `StrMap[V]`).
+fn StrMap[V].new() StrMap[V] { return StrMap[V] { }; }
+
+// Number of keys.
+fn StrMap[V].len(self: *StrMap[V]) i64 { return self.count; }
+
+// Slot holding `key` (whose hash is `h`), or -1.
+fn StrMap[V].find(self: *StrMap[V], key: []u8, h: u64) i64 {
+    if self.cap == 0 { return -1; }
+    let mask = self.cap - 1;
+    var i = (h as i64) & mask;
+    while self.keys[i].ptr != null {
+        if self.hashes[i] == h && self.keys[i].len == key.len && mem_eq(self.keys[i].ptr, key.ptr, key.len) {
+            return i;
+        }
+        i = (i + 1) & mask;
+    }
+    return -1;
+}
+
+// Move every entry into a new table of `cap` slots (internal).
+fn StrMap[V].resize(self: *StrMap[V], cap: i64) {
+    let ok = self.keys;
+    let oh = self.hashes;
+    let ov = self.vals;
+    let ocap = self.cap;
+    self.keys = alloc_zeroed(cap * sizeof([]u8));
+    self.hashes = alloc(cap * sizeof(u64));
+    self.vals = alloc(cap * sizeof(V));
+    self.cap = cap;
+    let mask = cap - 1;
+    for j in 0..ocap {
+        if ok[j].ptr != null {
+            var i = (oh[j] as i64) & mask;
+            while self.keys[i].ptr != null { i = (i + 1) & mask; }
+            self.keys[i] = ok[j];
+            self.hashes[i] = oh[j];
+            self.vals[i] = ov[j];
+        }
+    }
+    free(ok);
+    free(oh);
+    free(ov);
+}
+
+// Pointer to the value for `key`, inserting a copy of the key with a zero value if absent.
+// Valid until the next insertion: `*m.entry(word) += 1;` counts occurrences.
+fn StrMap[V].entry(self: *StrMap[V], key: []u8) *V {
+    if (self.count + 1) * 4 > self.cap * 3 {
+        var c = self.cap * 2;
+        if c < MAP_MIN_CAP { c = MAP_MIN_CAP; }
+        self.resize(c);
+    }
+    let h = map_hash_bytes(key.ptr, key.len);
+    let mask = self.cap - 1;
+    var i = (h as i64) & mask;
+    while self.keys[i].ptr != null {
+        if self.hashes[i] == h && self.keys[i].len == key.len && mem_eq(self.keys[i].ptr, key.ptr, key.len) {
+            return &self.vals[i];
+        }
+        i = (i + 1) & mask;
+    }
+    let copy: *u8 = alloc(key.len + 1);
+    mem_copy(copy, key.ptr, key.len);
+    copy[key.len] = 0;
+    self.keys[i] = copy[0..key.len];
+    self.hashes[i] = h;
+    mem_fill(&self.vals[i] as *u8, 0, sizeof(V));
+    self.count += 1;
+    return &self.vals[i];
+}
+
+// Set the value for `key` (copied if new). True if the key is new.
+fn StrMap[V].put(self: *StrMap[V], key: []u8, val: V) bool {
+    let before = self.count;
+    *self.entry(key) = val;
+    return self.count != before;
+}
+
+// Pointer to the value for `key`, or null if absent (valid until the next insertion).
+fn StrMap[V].ptr(self: *StrMap[V], key: []u8) *V {
+    let i = self.find(key, map_hash_bytes(key.ptr, key.len));
+    if i < 0 { return null; }
+    return &self.vals[i];
+}
+
+// The value for `key`, or a zero value if absent; `*found` (if not null) says whether it was there.
+fn StrMap[V].get(self: *StrMap[V], key: []u8, found: *bool) V {
+    let i = self.find(key, map_hash_bytes(key.ptr, key.len));
+    if found != null { *found = i >= 0; }
+    if i < 0 {
+        var zero: V;
+        return zero;
+    }
+    return self.vals[i];
+}
+
+// The value for `key`, or `default` if absent.
+fn StrMap[V].get_or(self: *StrMap[V], key: []u8, default: V) V {
+    let i = self.find(key, map_hash_bytes(key.ptr, key.len));
+    if i < 0 { return default; }
+    return self.vals[i];
+}
+
+// True if `key` is in the map.
+fn StrMap[V].has(self: *StrMap[V], key: []u8) bool { return self.find(key, map_hash_bytes(key.ptr, key.len)) >= 0; }
+
+// Remove `key` and free the map's copy of it. True if it was there.
+fn StrMap[V].remove(self: *StrMap[V], key: []u8) bool {
+    var gap = self.find(key, map_hash_bytes(key.ptr, key.len));
+    if gap < 0 { return false; }
+    free(self.keys[gap].ptr);
+    let mask = self.cap - 1;
+    var j = gap;
+    loop {
+        j = (j + 1) & mask;
+        if self.keys[j].ptr == null { break; }
+        let home = (self.hashes[j] as i64) & mask;
+        if map_in_range(gap, home, j) { continue; }
+        self.keys[gap] = self.keys[j];
+        self.hashes[gap] = self.hashes[j];
+        self.vals[gap] = self.vals[j];
+        gap = j;
+    }
+    let empty: *u8 = null;
+    self.keys[gap] = empty[0..0];
+    self.count -= 1;
+    return true;
+}
+
+// Advance the iterator `*it` (start it at 0) to the next entry and store it in `*key`
+// (the map's own copy: do not free or change it) and `*val` (either may be null). False
+// when there are no more.
+fn StrMap[V].next(self: *StrMap[V], it: *i64, key: *[]u8, val: *V) bool {
+    var i = *it;
+    while i < self.cap {
+        if self.keys[i].ptr != null {
+            if key != null { *key = self.keys[i]; }
+            if val != null { *val = self.vals[i]; }
+            *it = i + 1;
+            return true;
+        }
+        i += 1;
+    }
+    *it = i;
+    return false;
+}
+
+// Remove every key (freeing the copies), keeping the table.
+fn StrMap[V].clear(self: *StrMap[V]) {
+    let empty: *u8 = null;
+    for i in 0..self.cap {
+        if self.keys[i].ptr != null {
+            free(self.keys[i].ptr);
+            self.keys[i] = empty[0..0];
+        }
+    }
+    self.count = 0;
+}
+
+// Release all memory, keys included; the map is empty and reusable afterwards.
+fn StrMap[V].free(self: *StrMap[V]) {
     self.clear();
     free(self.keys);
     free(self.hashes);

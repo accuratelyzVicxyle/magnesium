@@ -1,10 +1,10 @@
 # The heap: Ribbon
 
-`alloc`, `alloc_zeroed`, `realloc` and `free` in [std/core](std/core.md) are implemented by **Ribbon**, an allocator written in Magnesium on top of `mmap`. This page describes its design: the tiers, the size classes, the twelve kinds of bin and what each one is for, where the metadata lives, the hardening and exactly what it does and does not catch, the two modes, the introspection functions, how it compares with glibc's malloc, mimalloc and hardened_malloc, and what it costs. The code is the `heap` part of `lib/std/core.mg`; every function there has a comment saying what it does and why.
+`alloc`, `alloc_zeroed`, `realloc` and `free` in [std/core](std/core.md) are implemented by **Ribbon**, an allocator written in Magnesium on top of `mmap`. This page describes its design: the tiers, the size classes, the twelve kinds of bin and what each one is for, where the metadata lives, the hardening and exactly what it does and does not catch, the modes, how it works with kernel pages bigger than its own 4 KiB pages, the introspection functions, how it compares with glibc's malloc, mimalloc and hardened_malloc, and what it costs. The code is the `heap` part of `lib/std/core.mg`; every function there has a comment saying what it does and why.
 
 One thing first, plainly: **Ribbon hardens the allocator; it does not make Magnesium memory-safe.** Pointers stay raw: nothing tracks lifetimes, nothing stops a program from reading a block after freeing it, writing past the end of a stack array, or keeping a pointer into memory that has been reused. What Ribbon does is make its own data structures hard to corrupt, and detect the most common heap errors (double free, invalid free, overflows past a block, writes after free) deterministically or with high probability, with a clear message instead of silent corruption. The details are in [Hardening](#hardening).
 
-**Contents:** [Overview](#overview) · [Size classes](#size-classes) · [The bins](#the-bins) · [The life of a block](#the-life-of-a-block) · [Metadata](#metadata) · [Hardening](#hardening) · [Modes](#modes) · [Introspection](#introspection) · [Comparison](#comparison-with-other-allocators) · [Costs](#costs) · [Tuning and limits](#tuning-and-limits)
+**Contents:** [Overview](#overview) · [Size classes](#size-classes) · [The bins](#the-bins) · [The life of a block](#the-life-of-a-block) · [Metadata](#metadata) · [Hardening](#hardening) · [Modes](#modes) · [Page sizes](#page-sizes) · [Introspection](#introspection) · [Comparison](#comparison-with-other-allocators) · [Costs](#costs) · [Tuning and limits](#tuning-and-limits)
 
 ## Overview
 
@@ -13,7 +13,7 @@ A request for `n` bytes needs `n + 8`: every block is followed by at least 8 byt
 | Tier | Blocks (`n + 8`) | Where they live |
 | --- | --- | --- |
 | Slabs | up to 16 KiB | 176 size classes. A slab is a run of pages cut into equal slots; the slot size is known from the page, so nothing is stored in front of a block ("big bag of pages", BiBOP). |
-| Page runs | 16 KiB to 1 MiB | Memory comes from the kernel in 4 MiB chunks, aligned to 4 MiB, divided into 4 KiB pages. A block is a run of pages of its own, rounded by 96 further size classes. |
+| Page runs | 16 KiB to 1 MiB | Memory comes from the kernel in 4 MiB chunks, aligned to 4 MiB, divided into 4 KiB pages (the heap's own pages, whatever the kernel's are: see [Page sizes](#page-sizes)). A block is a run of pages of its own, rounded by 96 further size classes. |
 | Huge | above 1 MiB | One mapping per block, with an inaccessible guard page on each side. |
 
 In front of the tiers sit caches and bins (twelve kinds in all, [below](#the-bins)) that make reuse fast, keep memory compact, hand memory back to the kernel with hysteresis, and catch errors.
@@ -29,7 +29,7 @@ There are 272 size classes. `rb_class_of` computes the class of a block of `need
 | 0 to 127 | 16, 32, 48, ... 2048 | 16 bytes | 15 bytes (under 6.3% from 256 bytes up) | slabs |
 | 128 to 175 | 2176 ... 16384: 16 classes per power of two | 1/16 of the power of two | 5.9% (1/17) | slabs |
 | 176 to 271 | 17408 ... 1048576: 16 classes per power of two | 1 KiB to 32 KiB | under 20% up to 64 KiB (the block is whole pages), 5.9% above | page runs |
-| (huge) | above 1 MiB | one page | under 4 KiB, 0.4% at most | huge mappings |
+| (huge) | above 1 MiB | one kernel page | under 4 KiB, 0.4% at most (with 16 KiB or 64 KiB kernel pages: under 16 or 64 KiB, 1.6% or 6.3% at most) | huge mappings |
 
 Why these numbers:
 
@@ -116,6 +116,8 @@ Nothing the allocator relies on is stored next to user data, except what is chec
 | huge records (`RbHuge`) | pools of 64 KiB mappings | 104 bytes per huge block |
 | address map: one entry per 4 MiB of address space (null, a chunk, or a huge block) | two levels, second-level tables mapped on demand | 128 KiB per 64 GiB of address space used |
 
+(The sizes are for 4 KiB kernel pages; with bigger ones, each mapping is rounded up to whole kernel pages: see [Page sizes](#page-sizes).)
+
 The state bitmap gives every block start one of four states: NONE (not a block start), FREE (on a free list or free in a tiny slab), LIVE, HELD (in the quarantine, a front cache, or condemned). Only block starts ever have a state other than NONE, so "LIVE" proves both that a pointer is allocated and that it points at the start of its block. `free` finds everything from the address alone: address map, then the chunk's page table, then the run, then the state, without reading the memory the pointer points at (so `free(&local)` is reported, not a crash).
 
 Inside blocks there are only three things: the **canary** after the data, the **encoded next pointer** in the first 8 bytes of a free slot on a free list, and **poison** in freed blocks.
@@ -173,7 +175,7 @@ A freed block is filled with poison (its first 64 bytes in fast mode, all of it 
 
 ### Guard pages
 
-A huge block ends right before an inaccessible page (at most 23 bytes of rounding between them) and its pages start after another. `tests/cases/heap_huge.mg` checks both with `write(2)`, which returns `-EFAULT` for an inaccessible address instead of crashing.
+A huge block ends right before an inaccessible page (at most 23 bytes of rounding between them) and its pages start after another. Both guards and the pages between them are whole kernel pages, so with 16 KiB kernel pages a guard is 16 KiB, and the block's first byte may be up to 16 KiB after the end of the leading guard ([Page sizes](#page-sizes)). `tests/cases/heap_huge.mg` checks both guards with `write(2)`, which returns `-EFAULT` for an inaccessible address instead of crashing.
 
 **Catches:** a linear overflow past a huge block, at the moment it happens (the program is killed by the kernel: `SIGSEGV` or `SIGBUS`, not a heap message); in strict mode, any access to a huge block in the retained bin (it is made inaccessible).
 
@@ -195,13 +197,56 @@ The mode is chosen when the heap starts, at the first allocation:
 1. by `heap_set_mode(HEAP_STRICT)` (or `HEAP_FAST`, `HEAP_PARANOID`, optionally `| HEAP_CONTINUE`), called before the first allocation; it returns false if the heap has already started. A call wins over the environment.
 2. otherwise by the environment variable `MG_HEAP`: a comma-separated list of `fast`, `strict`, `paranoid`, `continue`, for example `MG_HEAP=strict,continue ./prog`. An unknown word gives a warning.
 
-The environment is read through `rt_entry_sp`: when the program uses that variable, the compiler's entry stub stores its initial stack pointer there (argc, argv, a null, then the environment). A program that does not allocate does not use it, and its entry stub is unchanged.
+The environment is read through `rt_entry_sp`: when the program uses that variable, the compiler's entry stub stores its initial stack pointer there (argc, argv, a null, then the environment, and on Linux the auxiliary vector after it, where the heap finds the kernel's page size). A program that does not allocate does not use it, and its entry stub is unchanged.
+
+## Page sizes
+
+The heap's own page is 4 KiB on every system: slabs, page runs and the size classes are made of 4 KiB pages, so a program gets the same blocks everywhere. The kernel's page is not always 4 KiB. It is on x86-64; on 64-bit ARM, macOS runs arm64 programs with 16 KiB pages, Linux uses 16 KiB pages on the Raspberry Pi 5 and on Apple silicon (Asahi Linux), and some ARM servers run Linux with 64 KiB pages.
+
+Whatever the heap asks of the kernel about memory it already has must cover whole kernel pages. Linux and macOS refuse an `munmap`, `mprotect`, `madvise` or fixed `mmap` whose start is not at a page boundary, and round its length up to whole pages, so a request for part of a page acts on all of it: `madvise(MADV_DONTNEED)` on the first 4 KiB of a 16 KiB page would also zero the 12 KiB after them, which may belong to a block in use. So:
+
+- **The page size** is found when the heap starts: on Linux in the auxiliary vector the kernel puts after the environment (`AT_PAGESZ`); macOS has none, and its page size is fixed per architecture (16 KiB for arm64 programs, 4 KiB for x86-64 ones). `heap_stats().page` says what the heap uses.
+- **Every request is checked** before it is made: each `munmap`, `mprotect`, `madvise` and `mmap` the heap makes must be whole kernel pages, in address and length. One that is not would be a bug in the heap: it is not made, `heap_stats().misaligned` counts it, and strict and paranoid modes report it as a heap error.
+- **Handing pages back.** A free run of pages is handed back only where it covers whole kernel pages. Its first and last 4 KiB pages may share a kernel page with a block in use next to it (free neighbours are always merged into one run): those stay as they are until that block is freed too. Only the pages handed back become known to be zero for `alloc_zeroed`. A free run is in the run bins when memory can be handed back from it (a whole kernel page of it holds some), otherwise in the decommitted bin; `heap_stats().clean` counts only the pages that really hold none.
+- **Huge blocks** are whole kernel pages, with a whole kernel page as the guard on each side; with 16 KiB pages a huge block is rounded up to 16 KiB instead of 4 KiB.
+- **Metadata** mappings are whole kernel pages: a chunk descriptor takes 80 KiB with 16 KiB pages and 128 KiB with 64 KiB pages, instead of 76 KiB.
+
+With 4 KiB kernel pages, every request and every statistic is what it was before the heap knew about page sizes.
+
+**Trying bigger pages on a machine with 4 KiB pages.** `heap_set_page(16384)` before the first allocation, or the environment variable `MG_HEAP_PAGE` (`16384` or `16k`, `65536` or `64k`), makes the heap work with bigger pages than the kernel's. It then aligns every request to them, gets new mappings aligned to them, as such a kernel would give them, and reports a request that is not whole pages as a heap error in every mode, so that a test shows it:
+
+```text
+panic: heap: decommit of a range that is not whole pages of the kernel's (16384 bytes) was refused (a bug in the heap)
+```
+
+The size must be a power of two, at least the kernel's page size and at most 4 MiB; otherwise `heap_set_page` returns false and `MG_HEAP_PAGE` is ignored with a warning. A call wins over the environment, as for the mode. `heap_stats().kernel_page` is the kernel's real page size.
+
+```rust
+fn main() {
+    heap_set_page(16384);               // as if the kernel's pages were 16 KiB
+    let p: *u8 = alloc(3000000);
+    let s = heap_stats();
+    println("page ", s.page, ", the huge block takes ", s.allocated, " bytes, refused requests ", s.misaligned);
+    free(p);
+    heap_trim();
+    println("after heap_trim: refused requests ", heap_stats().misaligned);
+}
+```
+
+```text
+page 16384, the huge block takes 3014656 bytes, refused requests 0
+after heap_trim: refused requests 0
+```
+
+`tests/cases/heap_pages_16k.mg` and `heap_pages_64k.mg` (and their strict-mode twins) check what such a kernel would do with the memory, with `mincore` and the blocks' contents: page runs freed between blocks in use at every alignment, `heap_trim`, `alloc_zeroed` reusing a run of which only part was handed back, a page run grown in place and shrunk, guarded and unguarded huge blocks, the retained bin, `realloc` across the tiers. `sh tests/check_heap_pages.sh` runs every heap test with `MG_HEAP_PAGE` set to 16 KiB and to 64 KiB (`LINUX=1`: also on Linux in Docker; `ARCH=aarch64`: on AArch64 Linux under QEMU): each prints exactly what it prints with 4 KiB pages.
+
+**What this does not show.** The simulation checks everything the heap asks of the kernel, but the kernel answering is still one with 4 KiB pages. Nothing has been run on a kernel with 16 KiB or 64 KiB pages: not on Apple silicon (the AArch64 macOS executables are [untested on hardware](aarch64.md)), not on a Raspberry Pi 5 or an ARM server.
 
 ## Introspection
 
 | Function | |
 | --- | --- |
-| `heap_stats() HeapStats` | Totals (`in_use`, `allocated`, `live`, `mapped`, `metadata`, `reserved`, `peak_mapped`, `clean`, `fragmentation` in percent), counts of operations and system calls (`allocs`, `frees`, `reallocs`, `mmaps`, `munmaps`, `decommits`), the tiers (`chunks`, `slabs`, `slabs_created`, `large`, `huge`, `guarded`), `errors`, `zero_skipped`, `mode`, `kernel_secret`, and one `HeapBin { count, bytes, hits }` for each of the twelve bins. |
+| `heap_stats() HeapStats` | Totals (`in_use`, `allocated`, `live`, `mapped`, `metadata`, `reserved`, `peak_mapped`, `clean`, `fragmentation` in percent), counts of operations and system calls (`allocs`, `frees`, `reallocs`, `mmaps`, `munmaps`, `decommits`), the tiers (`chunks`, `slabs`, `slabs_created`, `large`, `huge`, `guarded`), `errors`, `zero_skipped`, `mode`, `kernel_secret`, the kernel's page size (`page`, `kernel_page`) and the requests to the kernel refused because they were not whole pages (`misaligned`, always 0: [Page sizes](#page-sizes)), and one `HeapBin { count, bytes, hits }` for each of the twelve bins. |
 | `heap_class_stats(c) HeapClassStats` | One size class: slot size, pages and slots per slab, slabs, live blocks, available slots, front-cache entries, partial, full and empty slabs, known-zero slots. |
 | `heap_size_class(n)`, `heap_class_size(c)`, `heap_class_count()` | The size-class table. |
 | `heap_block_size(p) i64` | The requested size of a live block (checked like `free`). |
@@ -301,10 +346,10 @@ Strict mode costs 1.6 to 5 times fast mode for small blocks and much more for bi
 | zeroed | `alloc_zeroed` | **2.6 times slower** (3.3 s instead of 1.3 s), and 127 MiB resident instead of 38 MiB: clearing memory that is already zero makes the kernel back every page |
 | decommit | memory after a peak | 46.4 MiB resident instead of 37.9 MiB on the `alloc_zeroed` workload; 10% faster without it (no page faults on reuse) |
 
-**Code size.** The heap's code is included only in programs that allocate. Hello world is the same as before (8755 bytes on macOS, 5712 on Linux, against 8756 and 5712; its machine code is identical; its zero-filled data is 16 744 bytes instead of 17 120, because the allocator's state is no longer a global). A program that allocates carries about 25 KiB more machine code: `bench/allocs.mg` has 29 661 bytes of code instead of 3 591 (47 450 bytes on disk instead of 17 130; Linux 40 728 instead of 6 336), since the checks, `heap_check` (which strict mode may call) and the error messages are always there.
+**Code size.** The heap's code is included only in programs that allocate. Hello world is the same as before (8755 bytes on macOS, 5712 on Linux, against 8756 and 5712; its machine code is identical; its zero-filled data is 16 744 bytes instead of 17 120, because the allocator's state is no longer a global). A program that allocates carries about 27 KiB more machine code: `bench/allocs.mg` has 31 610 bytes of code instead of 3 591 (51 633 bytes on disk instead of 17 130; Linux 45 368 instead of 6 336), since the checks, `heap_check` (which strict mode may call) and the error messages are always there. (Of those, 1949 bytes are for kernel pages bigger than 4 KiB: finding the page size, checking every request to the kernel, and simulating bigger pages for tests.)
 
 ## Tuning and limits
 
 The constants at the top of the heap code (`RB_*`) set every bound named on this page: quarantine sizes, front-cache sizes, how many empty slabs and retained mappings are kept, the decay epoch (262144 calls of `free`), how many dirty free pages are always kept (1 MiB) and the cap above which they are decommitted at once (16 MiB plus a quarter of the heap), and the number of guarded huge mappings (1024). The `RB_USE_*` switches turn off the bins that exist for speed or memory.
 
-Limits: blocks up to 2^46 bytes; a request above that, or one the kernel cannot map, panics with `out of memory`, as `alloc` always has. Requested sizes of slab and page-run blocks are stored in 32 bits (they are under 1 MiB). Memory that the program stops using is handed back only while the program keeps calling `free` (there is no background thread); `heap_trim()` hands it back at once.
+Limits: blocks up to 2^46 bytes; a request above that, or one the kernel cannot map, panics with `out of memory`, as `alloc` always has. Kernel pages from 4 KiB to 4 MiB (any power of two; an `AT_PAGESZ` outside that range is ignored, and 4 KiB used). Requested sizes of slab and page-run blocks are stored in 32 bits (they are under 1 MiB). Memory that the program stops using is handed back only while the program keeps calling `free` (there is no background thread); `heap_trim()` hands it back at once.

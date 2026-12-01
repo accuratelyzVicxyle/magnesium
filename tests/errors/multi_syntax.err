@@ -1,0 +1,31 @@
+tests/errors/multi_syntax.mg:4:13: error: expected `)`, found `b`
+    4 | fn f(a: i64 b: i64) i64 {
+      |             ^
+tests/errors/multi_syntax.mg:10:5: error: expected `;`, found `let`
+   10 |     let y = 2;
+      |     ^
+tests/errors/multi_syntax.mg:11:13: error: expected an expression, found `{`
+   11 |     if x == { }
+      |             ^
+tests/errors/multi_syntax.mg:12:18: error: expected an expression, found `;`
+   12 |     let z = (1 + ;
+      |                  ^
+tests/errors/multi_syntax.mg:13:24: error: expected `;`, found `}`
+   13 |     while true { break }
+      |                        ^
+tests/errors/multi_syntax.mg:14:11: error: expected `)`, found `;`
+   14 |     h(1, 2;
+      |           ^
+tests/errors/multi_syntax.mg:16:22: error: expected `]`, found `;`
+   16 |         let w = [1, 2;
+      |                      ^
+tests/errors/multi_syntax.mg:18:13: error: expected an expression, found `;`
+   18 |         y = ;
+      |             ^
+tests/errors/multi_syntax.mg:22:19: error: expected `}`, found `y`
+   22 | struct S { x: i64 y: i64 }
+      |                   ^
+tests/errors/multi_syntax.mg:24:11: error: expected an expression, found `;`
+   24 | const C = ;
+      |           ^
+magnesium: 10 errors

@@ -14,14 +14,17 @@
 // on ELF, __text/__cstring/__const/__data/__bss on Mach-O), so disassemblers
 // and debuggers (objdump, radare2, gdb, lldb, ...) can label what they show.
 // `--strip` leaves it out.
-#include "magnesium.h"
+//
+// What depends on the architecture comes from the target (target.h): the machine
+// numbers in the headers, the initial thread state, the page size, and how a code
+// relocation is patched.
+#include "target.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
-#define PAGE 4096
 
 int64_t g_text_addr;
 bool g_strip;
@@ -54,13 +57,15 @@ typedef struct {
     const char *name;
     int64_t addr, size;
     int kind;
+    bool local; // private to its module (Func.local, Sym.local): STB_LOCAL on ELF, no N_EXT on Mach-O
 } OutSym;
 
 static OutSym *osyms;
 static int nosyms;
+static int *sym_order, nlocal; // the order of the symbol table: the local symbols first, then the global ones
 
-static void add_osym(const char *name, int64_t addr, int64_t size, int kind) {
-    OutSym s = {name, addr, size, kind};
+static void add_osym(const char *name, int64_t addr, int64_t size, int kind, bool local) {
+    OutSym s = {name, addr, size, kind, local};
     PUSH(osyms, nosyms, s);
 }
 
@@ -110,8 +115,14 @@ static void elf_section(uint32_t name, uint32_t type, uint64_t flags, int64_t ad
 }
 
 void write_executable(const char *path) {
+    if (g_target_os == OS_MACOS && T->macho_dyld) { // (arm64 macOS: a dynamically loaded, signed executable)
+        write_macho_dyld(path);
+        return;
+    }
     bool mac = g_target_os == OS_MACOS, symbols = !g_strip;
     int64_t base = mac ? 0x100000000LL : 0x400000LL;
+    const int64_t page = T->page_size[g_target_os];
+    const int64_t thread_cmd = 16 + 4 * (int64_t)T->macho_thread_count; // LC_UNIXTHREAD
     Module *M = &g_mod;
 
     for (int i = 0; i < M->nsyms; i++)
@@ -155,7 +166,7 @@ void write_executable(const char *path) {
     // debug sections: with -g the line tables; unless stripped, always the unwind tables
     int ndw = !symbols ? 0 : debug ? 4 : 1;
     int64_t hdr = mac ? 32 + 72 + (72 + 80 * nt) + (has_data ? 72 + 80 * nd : 0) + (ndw ? 72 + 80 * ndw : 0) +
-                            (symbols ? 72 + 24 + 16 : 0) + 184
+                            (symbols ? 72 + 24 + 16 : 0) + thread_cmd
                       : 64 + 56 * (2 + (has_data ? 1 : 0));
 
     // ---- layout of the read-only segment
@@ -177,7 +188,7 @@ void write_executable(const char *path) {
             ro_end += s->size;
         }
     }
-    int64_t data_off = align_up(ro_end, PAGE);
+    int64_t data_off = align_up(ro_end, page);
     for (int i = 0; i < M->nsyms; i++)
         if (M->syms[i].sect != SEC_RODATA) M->syms[i].addr += base + data_off;
     int64_t text_addr = base + text_off;
@@ -188,18 +199,26 @@ void write_executable(const char *path) {
     int64_t stub_len = g_code_len;
     for (int i = 0; i < M->nfuncs; i++)
         if (M->funcs[i]->reachable && M->funcs[i]->code_off < stub_len) stub_len = M->funcs[i]->code_off;
-    add_osym(mac ? "start" : "_start", text_addr, stub_len, K_FUNC);
+    add_osym(mac ? "start" : "_start", text_addr, stub_len, K_FUNC, false);
     for (int i = 0; i < M->nfuncs; i++) {
         Func *f = M->funcs[i];
-        if (f->reachable) add_osym(f->name, text_addr + f->code_off, f->code_len, K_FUNC);
+        if (f->reachable) add_osym(f->name, text_addr + f->code_off, f->code_len, K_FUNC, f->local);
     }
     for (int i = 0; i < M->nsyms; i++) {
         Sym *s = &M->syms[i];
-        if (s->name && s->sect != SEC_RODATA) add_osym(s->name, s->addr, s->size, s->sect == SEC_BSS ? K_BSS : K_DATA);
+        if (s->name && s->sect != SEC_RODATA)
+            add_osym(s->name, s->addr, s->size, s->sect == SEC_BSS ? K_BSS : K_DATA, s->local);
     }
+    // ELF requires the local symbols before the global ones (sh_info of .symtab is the first global);
+    // Mach-O tools expect the same order. Two locals may have the same name (in different modules).
+    sym_order = xalloc(sizeof(int) * (size_t)(nosyms + 1));
+    nlocal = 0;
+    for (int pass = 0, n = 0; pass < 2; pass++)
+        for (int i = 0; i < nosyms; i++)
+            if (osyms[i].local == (pass == 0)) sym_order[n++] = i, nlocal += pass == 0;
 
     // ---- the tail: debug sections (with -g), then symbol and string tables
-    int64_t loaded_end = mac ? data_off + align_up(data_size, PAGE) : has_data ? data_off + data_size : ro_end;
+    int64_t loaded_end = mac ? data_off + align_up(data_size, page) : has_data ? data_off + data_size : ro_end;
     int64_t file_size = loaded_end;
     Buf dw[4] = {{0}, {0}, {0}, {0}}; // [.debug_abbrev, .debug_info, .debug_line,] .debug_frame
     int64_t dw_off[4] = {0, 0, 0, 0}, dw_total = 0;
@@ -210,7 +229,7 @@ void write_executable(const char *path) {
         if (debug) dwarf_build(text_addr, &dw[0], &dw[1], &dw[2]);
         dwarf_frame_build(text_addr, &dw[ndw - 1]);
         for (int i = 0; i < ndw; i++) dw_off[i] = loaded_end + dw_total, dw_total += dw[i].n;
-        file_size = mac ? loaded_end + align_up(dw_total, PAGE) : loaded_end + dw_total;
+        file_size = mac ? loaded_end + align_up(dw_total, page) : loaded_end + dw_total;
     }
     int64_t tail_start = file_size; // where the symbol tables begin
     StrTab strtab = {0}, shstr = {0};
@@ -248,14 +267,17 @@ void write_executable(const char *path) {
             } while (delta);
         }
         fstarts_len = align_up(fstarts_len + 1, 8); // zero terminator and padding
-        for (int i = 0; i < nosyms; i++) name_at[i] = strtab_add(&strtab, i ? "_" : "", osyms[i].name);
+        for (int k = 0; k < nosyms; k++) { // (the entry stub, osyms[0], has no leading underscore)
+            int i = sym_order[k];
+            name_at[i] = strtab_add(&strtab, i ? "_" : "", osyms[i].name);
+        }
         symtab_off = tail_start + fstarts_len;
         strtab_off = symtab_off + 16 * (int64_t)nosyms;
         file_size = strtab_off + strtab.n;
     } else if (symbols) {
         const char *slash = strrchr(g_source_name, '/');
         file_name = strtab_add(&strtab, "", slash ? slash + 1 : g_source_name);
-        for (int i = 0; i < nosyms; i++) name_at[i] = strtab_add(&strtab, "", osyms[i].name);
+        for (int k = 0; k < nosyms; k++) name_at[sym_order[k]] = strtab_add(&strtab, "", osyms[sym_order[k]].name);
         symtab_off = align_up(tail_start, 8);
         strtab_off = symtab_off + 24 * (int64_t)(nosyms + 2);
         shstr_off = strtab_off + strtab.n;
@@ -268,7 +290,7 @@ void write_executable(const char *path) {
         for (int i = 0; i < ndw; i++) SECTION(dw_elf_names[dw_first + i], 1, 0, 0, dw_off[i], dw[i].n, i == ndw - 1 ? 8 : 1, 0);
         int symtab_ix = SECTION(".symtab", 2, 0, 0, symtab_off, 24 * (int64_t)(nosyms + 2), 8, 24);
         sh[symtab_ix].link = (uint32_t)(symtab_ix + 1); // its string table
-        sh[symtab_ix].info = 2;                         // index of the first global symbol
+        sh[symtab_ix].info = (uint32_t)(2 + nlocal);    // index of the first global symbol
         SECTION(".strtab", 3, 0, 0, strtab_off, strtab.n, 1, 0);
         int shstr_ix = SECTION(".shstrtab", 3, 0, 0, shstr_off, 0, 1, 0);
         sh[shstr_ix].size = shstr.n;
@@ -286,12 +308,10 @@ void write_executable(const char *path) {
     }
     for (int i = 0; i < ndw; i++)
         if (dw[i].n) memcpy(out + dw_off[i], dw[i].p, (size_t)dw[i].n);
-    for (int i = 0; i < g_ncrelocs; i++) { // RIP-relative references from code
+    for (int i = 0; i < g_ncrelocs; i++) { // references from code (pc-relative on x86-64)
         CodeReloc *r = &g_crelocs[i];
         int64_t target = r->sym >= 0 ? M->syms[r->sym].addr : text_addr + M->funcs[r->fn]->code_off;
-        int64_t v = target + r->addend - (text_addr + r->off + 4);
-        if (v < INT32_MIN || v > INT32_MAX) fatal("program too large: reference out of range");
-        put(text_off + r->off, (uint64_t)v, 4);
+        T->apply_reloc(out + text_off + r->off, r, text_addr + r->off, target);
     }
     for (int i = 0; i < M->ndrelocs; i++) { // absolute pointers in data
         DataReloc *r = &M->drelocs[i];
@@ -302,12 +322,12 @@ void write_executable(const char *path) {
     // ---- headers and tables
     wpos = 0;
     if (mac) {
-        int64_t data_addr = base + data_off, data_vmsize = align_up(mem_data_size, PAGE);
+        int64_t data_addr = base + data_off, data_vmsize = align_up(mem_data_size, page);
         int ncmds = 3 + (has_data ? 1 : 0) + (ndw ? 1 : 0) + (symbols ? 3 : 0);
         // section numbers, as symbols refer to them: __text is 1, then the others in file order
         int sect_data = nt + 1, sect_bss = nt + (has_dsect ? 2 : 1);
         w32(0xfeedfacf);         // MH_MAGIC_64
-        w32(0x01000007), w32(3); // x86-64, all subtypes
+        w32(T->macho_cputype), w32(T->macho_cpusubtype); // x86-64: 0x01000007, all subtypes
         w32(2);                  // MH_EXECUTE
         w32((uint32_t)ncmds), w32((uint32_t)(hdr - 32));
         w32(1), w32(0); // MH_NOUNDEFS
@@ -318,40 +338,42 @@ void write_executable(const char *path) {
         if (has_const) macho_section("__const", "__TEXT", base + const_off, ro_end - const_off, const_off, 4, 0);
         if (has_data) {
             macho_segment("__DATA", (uint64_t)data_addr, (uint64_t)data_vmsize, (uint64_t)data_off,
-                          (uint64_t)align_up(data_size, PAGE), 3, nd);
+                          (uint64_t)align_up(data_size, page), 3, nd);
             if (has_dsect) macho_section("__data", "__DATA", data_addr, data_size, data_off, 4, 0);
             if (has_bss)
                 macho_section("__bss", "__DATA", data_addr + bss_start, mem_data_size - bss_start, 0, 4, 0x1); // zero fill
         }
         int64_t next_addr = has_data ? data_addr + data_vmsize : data_addr;
         if (ndw) { // like Go, keep the debug sections in the executable itself, in a __DWARF segment
-            macho_segment("__DWARF", (uint64_t)next_addr, (uint64_t)align_up(dw_total, PAGE), (uint64_t)loaded_end,
+            macho_segment("__DWARF", (uint64_t)next_addr, (uint64_t)align_up(dw_total, page), (uint64_t)loaded_end,
                           (uint64_t)dw_total, 1, ndw);
             for (int i = 0; i < ndw; i++)
                 macho_section(dw_mac_names[dw_first + i], "__DWARF", next_addr + (dw_off[i] - loaded_end), dw[i].n, dw_off[i], 0,
                               0x02000000);
-            next_addr += align_up(dw_total, PAGE);
+            next_addr += align_up(dw_total, page);
         }
         if (symbols) {
             int64_t le_addr = next_addr, le_size = file_size - tail_start;
-            macho_segment("__LINKEDIT", (uint64_t)le_addr, (uint64_t)align_up(le_size, PAGE), (uint64_t)tail_start,
+            macho_segment("__LINKEDIT", (uint64_t)le_addr, (uint64_t)align_up(le_size, page), (uint64_t)tail_start,
                           (uint64_t)le_size, 1, 0);
             w32(0x2), w32(24); // LC_SYMTAB
             w32((uint32_t)symtab_off), w32((uint32_t)nosyms), w32((uint32_t)strtab_off), w32((uint32_t)strtab.n);
             w32(0x26), w32(16); // LC_FUNCTION_STARTS
             w32((uint32_t)tail_start), w32((uint32_t)fstarts_len);
         }
-        w32(0x5), w32(184); // LC_UNIXTHREAD
-        w32(4), w32(42);    // x86_THREAD_STATE64
-        for (int i = 0; i < 21; i++) w64(i == 16 ? (uint64_t)text_addr : 0); // only rip is set
+        w32(0x5), w32((uint32_t)thread_cmd); // LC_UNIXTHREAD
+        w32(T->macho_thread_flavor), w32(T->macho_thread_count); // x86-64: x86_THREAD_STATE64, 42 words
+        for (int i = 0; i < (int)T->macho_thread_count / 2; i++)
+            w64(i == T->macho_pc_index ? (uint64_t)text_addr : 0); // only the pc (rip) is set
         if (wpos != hdr) fatal("internal error: header size mismatch (%lld vs %lld)", (long long)wpos, (long long)hdr);
         if (symbols) {
             memcpy(out + tail_start, fstarts, (size_t)fstarts_len);
             wpos = symtab_off;
-            for (int i = 0; i < nosyms; i++) { // nlist_64
+            for (int k = 0; k < nosyms; k++) { // nlist_64
+                int i = sym_order[k];
                 OutSym *s = &osyms[i];
                 w32(name_at[i]);
-                w8(0x0f); // N_SECT | N_EXT: defined, external
+                w8(s->local ? 0x0e : 0x0f); // N_SECT (| N_EXT: external)
                 w8((uint8_t)(s->kind == K_FUNC ? 1 : s->kind == K_DATA ? sect_data : sect_bss));
                 w16(0);
                 w64((uint64_t)s->addr);
@@ -363,28 +385,29 @@ void write_executable(const char *path) {
         w32(0x464c457f);            // "\x7fELF"
         w8(2), w8(1), w8(1), w8(0); // 64-bit, little endian, version 1, System V ABI
         wpos = 16;
-        w16(2), w16(62), w32(1); // ET_EXEC, x86-64
+        w16(2), w16(T->elf_machine), w32(1); // ET_EXEC, machine (62: x86-64)
         w64((uint64_t)text_addr), w64(64), w64((uint64_t)shdr_off);
         w32(0), w16(64), w16(56), w16((uint16_t)phnum), w16(64), w16((uint16_t)elf_nsect),
             w16((uint16_t)(elf_nsect ? elf_nsect - 1 : 0));
         w32(1), w32(5); // PT_LOAD r-x
-        w64(0), w64((uint64_t)base), w64((uint64_t)base), w64((uint64_t)ro_end), w64((uint64_t)ro_end), w64(PAGE);
+        w64(0), w64((uint64_t)base), w64((uint64_t)base), w64((uint64_t)ro_end), w64((uint64_t)ro_end), w64(page);
         if (has_data) {
             w32(1), w32(6); // PT_LOAD rw-
             w64((uint64_t)data_off), w64((uint64_t)(base + data_off)), w64((uint64_t)(base + data_off));
-            w64((uint64_t)data_size), w64((uint64_t)mem_data_size), w64(PAGE);
+            w64((uint64_t)data_size), w64((uint64_t)mem_data_size), w64(page);
         }
         w32(0x6474e551), w32(6); // PT_GNU_STACK: non-executable stack
         w64(0), w64(0), w64(0), w64(0), w64(0), w64(16);
         if (wpos != hdr) fatal("internal error: header size mismatch (%lld vs %lld)", (long long)wpos, (long long)hdr);
         if (symbols) {
-            wpos = symtab_off; // Elf64_Sym entries: the null symbol, the source file, then everything else (global)
+            wpos = symtab_off; // Elf64_Sym entries: the null symbol, the source file, the local symbols, the global ones
             w32(0), w8(0), w8(0), w16(0), w64(0), w64(0);
             w32(file_name), w8(4), w8(0), w16(0xfff1), w64(0), w64(0); // STT_FILE, SHN_ABS
-            for (int i = 0; i < nosyms; i++) {
+            for (int k = 0; k < nosyms; k++) {
+                int i = sym_order[k];
                 OutSym *s = &osyms[i];
                 w32(name_at[i]);
-                w8((uint8_t)(1 << 4 | (s->kind == K_FUNC ? 2 : 1))); // STB_GLOBAL; STT_FUNC or STT_OBJECT
+                w8((uint8_t)((s->local ? 0 : 1) << 4 | (s->kind == K_FUNC ? 2 : 1))); // STB_LOCAL/GLOBAL; STT_FUNC/OBJECT
                 w8(0);
                 w16((uint16_t)(s->kind == K_FUNC ? sx_text : s->kind == K_DATA ? sx_data : sx_bss));
                 w64((uint64_t)s->addr), w64((uint64_t)s->size);

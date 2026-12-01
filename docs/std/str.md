@@ -110,6 +110,8 @@ Each formatter writes a NUL-terminated string into `buf` and returns its length 
 | `b.take() *u8` | hand the heap string to the caller, who frees it; the builder is left empty |
 | `b.free()` | release the memory; the builder is empty and reusable |
 
+The built-in `format(&b, "...", args)` appends formatted text to a `StrBuf` and returns the number of bytes appended (see [Formatted output](../language.md#formatted-output)); it goes through `str_fmt_to_strbuf(out: *FmtOut, p: *u8, n: i64)`, the `FmtOut` sink this module provides. `format(&b, "{:08x}", v)` does what `b.append_hex(v, 8)` does, with width, alignment and the other specs on top.
+
 ## Example
 
 ```rust

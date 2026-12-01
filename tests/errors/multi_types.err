@@ -1,0 +1,31 @@
+tests/errors/multi_types.mg:8:13: error: undefined name `cout`
+    8 |     println(cout);
+      |             ^
+      = help: did you mean `count`?
+tests/errors/multi_types.mg:13:18: error: type mismatch in initializer: expected `i64`, found `bool`
+   13 |     let a: i64 = true;
+      |                  ^
+tests/errors/multi_types.mg:16:13: error: unknown type `Pont`
+   16 |     var q = Pont { x: 1 };
+      |             ^
+      = help: did you mean `Point`?
+tests/errors/multi_types.mg:19:14: error: struct `Point` has no field `lenght`
+   19 |     println(p.lenght);
+      |              ^
+tests/errors/multi_types.mg:20:5: error: undefined function `prinln`
+   20 |     prinln("hi");
+      |     ^
+      = help: did you mean `println`?
+tests/errors/multi_types.mg:21:9: error: cannot assign: target is immutable (a `let` binding, parameter, constant or temporary)
+   21 |     p.x = 5;
+      |         ^
+tests/errors/multi_types.mg:22:12: error: mismatched types for `==`: `i64` and `*u8` (use `as` to convert)
+   22 |     if p.x == "five" { println("?"); }
+      |            ^
+tests/errors/multi_types.mg:24:16: error: unknown type `Strng`
+   24 |         let s: Strng = "x";
+      |                ^
+tests/errors/multi_types.mg:30:12: error: type mismatch in return value: expected `bool`, found `i64`
+   30 |     return 1;
+      |            ^
+magnesium: 9 errors

@@ -1,8 +1,8 @@
 {
   "name": "magnesium",
   "displayName": "Magnesium",
-  "description": "Syntax highlighting, comment toggling and bracket matching for the Magnesium language (.mg files)",
-  "version": "0.2.0",
+  "description": "Magnesium (.mg) support: syntax highlighting, and diagnostics, completion, signature help, go to definition, hover, references, rename, symbols and formatting from the mglsp language server",
+  "version": "0.3.0",
   "publisher": "magnesium-lang",
   "license": "MIT",
   "repository": {
@@ -10,10 +10,12 @@
     "url": "https://github.com/accuratelyzVicxyle/magnesium.git"
   },
   "engines": {
-    "vscode": "^1.60.0"
+    "vscode": "^1.82.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Linters",
+    "Formatters"
   ],
   "contributes": {
     "languages": [
@@ -35,6 +37,62 @@
         "scopeName": "source.magnesium",
         "path": "./syntaxes/magnesium.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "magnesium.restartServer",
+        "title": "Magnesium: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Magnesium",
+      "properties": {
+        "magnesium.server.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the mglsp language server for .mg files."
+        },
+        "magnesium.server.path": {
+          "type": "string",
+          "default": "mglsp",
+          "description": "The mglsp executable: a path, or a name looked up on PATH. Build it with `./magnesium build apps/mglsp/mglsp.mg -o mglsp`."
+        },
+        "magnesium.server.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra command-line arguments for mglsp (for example [\"--lib\", \"/path/to/lib\"])."
+        },
+        "magnesium.compiler.path": {
+          "type": "string",
+          "default": "",
+          "description": "The magnesium compiler used for diagnostics. Empty: next to mglsp, then MGLSP_COMPILER, then PATH."
+        },
+        "magnesium.libDir": {
+          "type": "string",
+          "default": "",
+          "description": "The library directory (the one containing std/). Empty: MAGNESIUM_LIB, or lib/ next to the compiler."
+        },
+        "magnesium.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Log the messages between VS Code and mglsp (Output panel, Magnesium Language Server)."
+        }
+      }
+    }
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:magnesium"
+  ],
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
   }
 }

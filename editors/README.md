@@ -2,12 +2,12 @@
 
 | Editor | Directory | What you get |
 | --- | --- | --- |
-| Visual Studio Code (and VSCodium, Cursor, and other editors that load VS Code extensions) | [`vscode/`](vscode/README.md) | Syntax highlighting, `//` and `/* */` comment toggling, bracket matching and auto-closing, indentation after `{` |
+| Visual Studio Code (and VSCodium, Cursor, and other editors that load VS Code extensions) | [`vscode/`](vscode/README.md) | Syntax highlighting, `//` and `/* */` comment toggling, bracket matching and auto-closing, indentation after `{`; with `npm install`, the [mglsp](../docs/mglsp.md) language server (errors as you type, completion, go to definition, hover, references, rename, formatting) |
 | Vim and Neovim | `vim/` | Syntax highlighting, `.mg` file detection, `commentstring` for commenting plugins, C-style indentation |
 
-Both highlight the keywords (including `type` when it starts a type alias), the primitive types and the `[]` of slice types, the built-in functions (`print`, `assert`, `syscall`, ...), the range operators `..` and `..=`, the `len` and `ptr` of slices and arrays, the constants `true`, `false`, `null`, `undefined`, `OS_MACOS`, `OS_LINUX`, numbers in every base, strings with their escape sequences (and invalid escapes as errors), character literals, comments, function names in declarations (including `Type.method`), and struct and enum names. VS Code also colours calls, `ALL_CAPS` constants and capitalized type names.
+Both highlight the keywords (including `type` when it starts a type alias and `priv` before a declaration), the primitive types and the `[]` of slice types, the built-in functions (`print`, `assert`, `syscall`, ...), the range operators `..` and `..=`, the `len` and `ptr` of slices and arrays, the constants `true`, `false`, `null`, `undefined`, `OS_MACOS`, `OS_LINUX`, numbers in every base, strings with their escape sequences (and invalid escapes as errors), character literals, comments, function names in declarations (including `Type.method` and the generic forms `name[T]` and `Type[T].method`), and struct and enum names. VS Code also colours calls (also explicit generic calls such as `max[i64](...)`), `ALL_CAPS` constants and capitalized type names.
 
-There is no language server, so there is no completion, go-to-definition or error checking in the editor; run `./magnesium build` for errors (they come as `file:line:col: error: ...`, which most editors can jump to).
+For errors as you type, completion, go to definition, hover, references, rename and formatting, use the language server [mglsp](../docs/mglsp.md) (`./magnesium build apps/mglsp/mglsp.mg -o mglsp`): the VS Code extension starts it, and [docs/mglsp.md](../docs/mglsp.md#editors) shows the setup for Neovim (`vim.lsp.config` or `vim.lsp.start`), Vim (vim-lsp or yegappan/lsp), Helix and Emacs. Without it, run `./magnesium build` for errors (they come as `file:line:col: error: ...`, which most editors can jump to).
 
 ## Vim and Neovim
 
@@ -36,4 +36,4 @@ The files follow the standard runtime layout (`ftdetect/`, `ftplugin/`, `syntax/
 
 Vim's built-in rules treat `*.mg` files as Modula-3; `ftdetect/magnesium.vim` overrides that. Check with `:set filetype?`, which should say `filetype=magnesium`.
 
-The Vim files were tested with Vim 9.0 in headless mode, for version 0.2.0 of the language: the filetype is detected, `commentstring` is set, and 31 probes (keywords, types, numbers, strings, escapes, characters, comments, declarations, type aliases, slice types, `assert`, `.len`, `..=`, and `type` used as an ordinary variable name) get the expected highlight groups. They have not been tried in Neovim.
+The Vim files were tested with Vim 9.0 in headless mode, for version 0.2.0 of the language: the filetype is detected, `commentstring` is set, and 31 probes (keywords, types, numbers, strings, escapes, characters, comments, declarations, type aliases, slice types, `assert`, `.len`, `..=`, and `type` used as an ordinary variable name) get the expected highlight groups. For 0.3.0, 18 probes of the new syntax pass as well (generic declarations, `Type[A, B].method`, generic aliases, `priv` before a declaration but not as a variable name, `try`, `errdefer`). They have not been tried in Neovim.

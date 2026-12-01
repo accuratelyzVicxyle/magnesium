@@ -130,3 +130,26 @@ it; `--fresh-exec` turns that off.
   expressions is never tested.
 - Compile errors are only checked for the inputs `--invalid` produces; the error messages
   themselves are not compared.
+
+## vecfuzz: the vectorizer against itself
+
+`tools/fuzz/vecfuzz.py` tests one pass, the loop vectorizer (`src/vectorize.c`), by building
+each generated program twice, normally and with `--no-vectorize`, and requiring the same output
+and exit status. The programs are made of the loops the pass is meant to handle and their near
+misses: element-wise maps over every integer and float type (random expression trees with
+`+ - * & | ^ ~`, shifts and negation), fills, copies, min/max written with `if`, clamps with
+parameter bounds (also `i64` bounds against narrow elements, which only fit sometimes),
+reductions (`+= -= ^= |= &=`, min/max, float sums), for-each, `while` and `a..=b` loops; through
+raw pointers into two shared buffers at random offsets (half of the calls make two arguments
+overlap at a distance from -17 to 16 elements) and through slices of random lengths, where the
+last call sometimes runs past the end and must panic at the same index. Lengths include 0, 1
+and the values around the lane counts. Floats are kept finite and NaN-free, so results can be
+compared bit for bit.
+
+```sh
+python3 tools/fuzz/vecfuzz.py --count 300 --seed 1             # macOS (or Linux) natively
+python3 tools/fuzz/vecfuzz.py --count 50 --docker --arch aarch64 # Linux/AArch64 under qemu
+```
+
+It prints how many loops were vectorized (from `MAGNESIUM_VEC_LOG`), so a change that makes the
+pass refuse everything does not pass silently. `--keep DIR` saves failing programs.

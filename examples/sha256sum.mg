@@ -10,8 +10,7 @@ const CHUNK = 65536;
 fn sha256_fd(fd: i64, buf: *u8, digest: *u8) bool {
     var h = Sha256.new();
     loop {
-        let n = sys_read(fd, buf, CHUNK);
-        if n < 0 { return false; }
+        let n = try sys_read(fd, buf, CHUNK) else false;
         if n == 0 { break; }
         h.update(buf, n);
     }
@@ -35,10 +34,7 @@ fn main(argc: i64, argv: **u8) i64 {
         if !str_eq(name, "-") {
             fd = sys_open(name, 0, 0);
             if fd < 0 {
-                flush();
-                eprint("sha256sum: ");
-                eprint(name);
-                eprint(": cannot open\n");
+                eprintfln("sha256sum: {}: cannot open", name);
                 status = 1;
                 continue;
             }
@@ -46,14 +42,12 @@ fn main(argc: i64, argv: **u8) i64 {
         let ok = sha256_fd(fd, buf, &digest);
         if fd != STDIN { sys_close(fd); }
         if !ok {
-            eprint("sha256sum: ");
-            eprint(name);
-            eprint(": read error\n");
+            eprintfln("sha256sum: {}: read error", name);
             status = 1;
             continue;
         }
         hex_encode(&digest, 32, hexp);
-        println(hexp, "  ", name);
+        printfln("{}  {}", hexp, name);
     }
     return status;
 }

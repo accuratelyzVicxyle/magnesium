@@ -1050,3 +1050,6 @@ fn StrBuf.free(self: *StrBuf) {
     self.count = 0;
     self.cap = 0;
 }
+
+// format(&sb, ...) appends through this (see std/fmt).
+fn str_fmt_to_strbuf(out: *FmtOut, p: *u8, n: i64) { (out.ctx as *StrBuf).append_bytes(p, n); }

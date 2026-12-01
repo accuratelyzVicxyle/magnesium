@@ -1,0 +1,51 @@
+order    fail@-1 ->    2  s0 s1 d2 s2 d3 d1 
+order    fail@0  ->  -10  s0 e1 d1 
+order    fail@1  ->  -11  s0 s1 d2 e2 e1 d1 
+order    fail@2  ->  -12  s0 s1 d2 s2 d3 e4 e1 d1 
+order    fail@3  ->    2  s0 s1 d2 s2 d3 d1 
+order    fail@4  ->    2  s0 s1 d2 s2 d3 d1 
+order    fail@5  ->    2  s0 s1 d2 s2 d3 d1 
+loop     fail@-1 ->    3  s0 d0 d1 s1 d2 s2 d3 d4 s3 s4 fn-end 
+loop     fail@0  ->  -10  s0 d0 e0 fn-end 
+loop     fail@1  ->  -11  s0 d0 d1 s1 d2 e2 fn-end 
+loop     fail@2  ->  -12  s0 d0 d1 s1 d2 s2 d3 e3 fn-end 
+loop     fail@3  ->    0  s0 d0 d1 s1 d2 s2 d3 d4 s3 we fn-end 
+loop     fail@4  ->    0  s0 d0 d1 s1 d2 s2 d3 d4 s3 s4 we fn-end 
+loop     fail@5  ->    3  s0 d0 d1 s1 d2 s2 d3 d4 s3 s4 fn-end 
+nested   fail@-1 ->   23  s0 ifd0 s1 s2 ifd2 block 
+nested   fail@0  ->  -10  s0 ifd0 if0 block outer 
+nested   fail@1  ->  -99  s0 ifd0 s1 block outer 
+nested   fail@2  ->  -12  s0 ifd0 s1 s2 ifd2 if2 block outer 
+nested   fail@3  ->   23  s0 ifd0 s1 s2 ifd2 block 
+nested   fail@4  ->   23  s0 ifd0 s1 s2 ifd2 block 
+nested   fail@5  ->   23  s0 ifd0 s1 s2 ifd2 block 
+fixed    fail@-1 ->  102  s0 s1 s2 
+fixed    fail@0  ->  -10  s0 v100 
+fixed    fail@1  ->  -11  s0 s1 v100 
+fixed    fail@2  ->  -12  s0 s1 s2 v100 
+fixed    fail@3  ->  102  s0 s1 s2 
+fixed    fail@4  ->  102  s0 s1 s2 
+fixed    fail@5  ->  102  s0 s1 s2 
+bool     fail@-1 ->    1  s0 s1 
+bool     fail@0  ->    0  s0 bool-err 
+bool     fail@1  ->    0  s0 s1 bool-err 
+bool     fail@2  ->    1  s0 s1 
+bool     fail@3  ->    1  s0 s1 
+bool     fail@4  ->    1  s0 s1 
+bool     fail@5  ->    1  s0 s1 
+ptr      fail@-1 ->    1  s0 s1 ptr-d 
+ptr      fail@0  ->    0  s0 ptr-d 
+ptr      fail@1  ->    0  s0 s1 ptr-d 
+ptr      fail@2  ->    1  s0 s1 ptr-d 
+ptr      fail@3  ->    1  s0 s1 ptr-d 
+ptr      fail@4  ->    1  s0 s1 ptr-d 
+ptr      fail@5  ->    1  s0 s1 ptr-d 
+struct   fail@-1 ->    1  s0 s1 ok 
+struct   fail@0  ->   -1  s0 res-err first 
+struct   fail@1  ->   -2  s0 s1 res-err second 
+struct   fail@2  ->    1  s0 s1 ok 
+struct   fail@3  ->    1  s0 s1 ok 
+struct   fail@4  ->    1  s0 s1 ok 
+struct   fail@5  ->    1  s0 s1 ok 
+mismatches: 0
+exit code: 0

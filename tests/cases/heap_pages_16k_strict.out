@@ -1,0 +1,12 @@
+heap_set_page refuses 12288, 2048, 8 MiB and 0: true; took 16384 and the mode: true; page 16384, mode 1; too late to change them now: true
+page runs: 40 blocks of 7 pages side by side: true; freed 32 of them, heap_trim handed back 200 of their 224 pages and kept 24 that share a kernel page with a block in use
+           in memory exactly as expected (mincore): true; blocks in use intact: true; clean bytes counted right: true
+alloc_zeroed of 28 pages: a decommitted run reused true, all zero true, clearing skipped for exactly its 24 handed-back pages true
+a page run grown in place and shrunk again: same address, contents kept, neighbours handed back: true
+huge blocks: 5 live, 5 guarded; their data and guards are whole kernel pages: true
+realloc in place and moving: true; retained and reused without mmap: true, inaccessible while retained: true (strict mode only: true)
+1030 huge blocks: 1030 live, 1024 of them guarded; all end at a kernel page: true
+after freeing them and heap_trim: guarded 0, huge memory mapped 0 bytes, reserved address space 0
+realloc from 1 byte through slabs, page runs and huge blocks to 5580128 bytes and back: 13 steps, contents kept and never moved when shrinking: true
+requests to the kernel that were not whole pages: 0; problems 0, heap_check 0
+exit code: 0

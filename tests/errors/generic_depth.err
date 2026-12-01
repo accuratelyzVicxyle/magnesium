@@ -1,0 +1,12 @@
+tests/errors/generic_depth.mg:2:24: error: generic instantiation is nested more than 64 levels deep (`grow[****************************************************************i64]`); does a generic instantiate itself with ever larger types?
+    2 | fn grow[T](x: T) { grow(&x); }
+      |                        ^
+      = note: in `grow[***************************************************************i64]`, instantiated at tests/errors/generic_depth.mg:2:24
+      = note: in `grow[**************************************************************i64]`, instantiated at tests/errors/generic_depth.mg:2:24
+      = note: in `grow[*************************************************************i64]`, instantiated at tests/errors/generic_depth.mg:2:24
+      = note: in `grow[************************************************************i64]`, instantiated at tests/errors/generic_depth.mg:2:24
+      = note: in `grow[***********************************************************i64]`, instantiated at tests/errors/generic_depth.mg:2:24
+      = note: ... 56 more ...
+      = note: in `grow[**i64]`, instantiated at tests/errors/generic_depth.mg:2:24
+      = note: in `grow[*i64]`, instantiated at tests/errors/generic_depth.mg:2:24
+      = note: in `grow[i64]`, instantiated at tests/errors/generic_depth.mg:3:17

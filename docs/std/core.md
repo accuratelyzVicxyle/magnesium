@@ -2,6 +2,8 @@
 
 `lib/std/core.mg` is the Magnesium runtime. It is included in every program automatically (leave it out with `--no-std`) and provides output, input, memory allocation, a few string functions, process exit, the system-call wrappers everything else is built on, and the handlers the compiler calls when a bounds check or an `assert` fails. It is about 3000 lines of Magnesium, most of them the heap allocator; reading it is the quickest way to see how a program talks to the kernel.
 
+At its end it imports `std/fmt` (`lib/std/fmt.mg`), the run time of the [formatting built-ins](../language.md#formatted-output) `printf`, `printfln`, `eprintf`, `eprintfln` and `format`: the `FmtOut` destination type and the `rt_fmt_*` functions the compiler calls. Functions that a program does not use are left out of its executable, so this costs nothing otherwise.
+
 The [built-in functions](../language.md#11-built-in-functions-and-constants) `print`, `println`, `assert`, `syscall`, `sqrt`, `mem_copy`, `mem_fill` and `sizeof` are part of the compiler, not of this module, but `print` and `println` call the `print_*` functions below, and failed checks call the [`rt_*` handlers](#failed-run-time-checks).
 
 **Contents:** [Output](#output) · [Input](#input) · [Memory](#memory) · [Strings and bytes](#strings-and-bytes) · [Ending the program](#ending-the-program) · [Failed run-time checks](#failed-run-time-checks) · [System calls](#system-calls) · [Reserved names](#reserved-names)
@@ -110,7 +112,7 @@ panic: heap: double free: a block in the 48-byte class that was already freed
 
 This is hardening of the allocator, not memory safety: pointers are still raw, and a use after free whose block has already been handed out again, an overflow that skips the canary, or any read of freed memory is not detected. [The heap](../heap.md#hardening) lists what each check catches and misses.
 
-The environment variable `MG_HEAP` (or `heap_set_mode` before the first allocation) chooses a mode: `fast` (the default), `strict` (every byte of canaries and poison checked, a large quarantine, new blocks filled with `0xa5`, a full heap check every so often), `paranoid` (a full heap check before every operation), and `continue` (report errors and keep going).
+The environment variable `MG_HEAP` (or `heap_set_mode` before the first allocation) chooses a mode: `fast` (the default), `strict` (every byte of canaries and poison checked, a large quarantine, new blocks filled with `0xa5`, a full heap check every so often), `paranoid` (a full heap check before every operation), and `continue` (report errors and keep going). The heap finds the kernel's page size itself (4 KiB, or 16 KiB for arm64 programs on macOS, or what Linux says); `MG_HEAP_PAGE=16k` or `64k` (or `heap_set_page`) makes it work with bigger pages than the kernel's, to test what such a kernel requires ([Page sizes](../heap.md#page-sizes)).
 
 | Introspection | |
 | --- | --- |
@@ -122,6 +124,7 @@ The environment variable `MG_HEAP` (or `heap_set_mode` before the first allocati
 | `heap_dump()` | Print every bin, the size classes in use and a map of the chunks |
 | `heap_trim() i64` | Hand all free memory back to the kernel; returns the bytes released |
 | `heap_set_mode(mode: i64) bool` | `HEAP_FAST`, `HEAP_STRICT`, `HEAP_PARANOID`, optionally `\| HEAP_CONTINUE`; only before the first allocation |
+| `heap_set_page(size: i64) bool` | Work with kernel pages of `size` bytes (16384, 65536: bigger than the kernel's are simulated, for tests); only before the first allocation |
 
 ```rust
 fn main() {
@@ -226,12 +229,13 @@ print_bool print_fixed print_float eprint
 read_byte read_line
 alloc alloc_zeroed free realloc
 heap_stats heap_class_stats heap_size_class heap_class_size heap_class_count heap_block_size
-heap_check heap_dump heap_trim heap_set_mode HeapStats HeapBin HeapClassStats
+heap_check heap_dump heap_trim heap_set_mode heap_set_page HeapStats HeapBin HeapClassStats
 HEAP_FAST HEAP_STRICT HEAP_PARANOID HEAP_CONTINUE
 rt_index_fail rt_slice_fail rt_assert_fail rt_fail_a rt_fail_b rt_fail_c rt_fail_line
 rt_fail_exit rt_msg_str rt_msg_int rt_msg rt_msg_len RT_MSG_CAP
 OUT_CAP out_buf out_len IN_CAP in_buf in_pos in_len
 rb Ribbon rt_entry_sp, and every name starting with rb_, Rb or RB_
+FmtOut, and (std/fmt) every name starting with rt_fmt_ or RT_FMT_
 ```
 
-The last four lines are internal (the check handlers, the buffers, and the allocator's state, functions, types and constants); do not use them directly. More generally, names starting with `rt_` are reserved for code the compiler calls. A local variable may still shadow any of these names inside its scope.
+`FmtOut` is the destination type of `format` (see [Formatted output](../language.md#formatted-output)). The four lines before it are internal (the check handlers, the buffers, and the allocator's state, functions, types and constants); do not use them directly. More generally, names starting with `rt_` are reserved for code the compiler calls. A local variable may still shadow any of these names inside its scope.

@@ -6,15 +6,18 @@
 // not be, and when the heap hands them out again they read as zero, so
 // alloc_zeroed does not clear them.
 
-// how many of the n pages at p are resident
+// how many of the n 4 KiB pages at p are resident (mincore has one entry per
+// page of the kernel's, which may be 16 or 64 KiB: the blocks below are whole ones)
 fn resident(p: *u8, npages: i64) i64 {
     var vec: [64]u8;
+    let k = heap_stats().kernel_page / 4096;
     var r: i64;
     if OS_MACOS { r = syscall(0x200004e, p, npages * 4096, &vec[0]); }
+    else if ARCH_AARCH64 { r = syscall(232, p, npages * 4096, &vec[0]); }
     else { r = syscall(27, p, npages * 4096, &vec[0]); }
     if r != 0 { return -1; }
     var n = 0;
-    for i in 0..npages { if vec[i] & 1 != 0 { n += 1; } }
+    for i in 0..npages / k { if vec[i] & 1 != 0 { n += k; } }
     return n;
 }
 

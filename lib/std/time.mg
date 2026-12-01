@@ -27,6 +27,8 @@ struct DateTime {
     yday: i64,     // 0..365, day of the year
 }
 
+// clock_gettime on Linux: x86-64, or the generic table on aarch64.
+const TIME_SYS_CLOCK_GETTIME = 228 * (ARCH_X86_64 as i64) + 113 * (ARCH_AARCH64 as i64);
 const TIME_NS_PER_SEC = 1000000000;
 const TIME_SECS_PER_DAY = 86400;
 
@@ -43,7 +45,7 @@ fn time_now() TimeSpec {
         return ts;
     }
     var raw: [2]i64;
-    syscall(228, 0, &raw);
+    syscall(TIME_SYS_CLOCK_GETTIME, 0, &raw);
     ts.sec = raw[0];
     ts.nsec = raw[1];
     return ts;
@@ -78,7 +80,7 @@ fn time_monotonic_ns() i64 {
         return (whole * time_tb_numer + part * time_tb_numer / time_tb_denom) as i64;
     }
     var raw: [2]i64;
-    syscall(228, 1, &raw);
+    syscall(TIME_SYS_CLOCK_GETTIME, 1, &raw);
     return raw[0] * TIME_NS_PER_SEC + raw[1];
 }
 

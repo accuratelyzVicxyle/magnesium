@@ -279,10 +279,23 @@ fn fmt_type_param(f: *Fmt, n: *Ast) *Doc {
     return d;
 }
 
+// A type argument: a type, or an expression that spells one (`f[i64]`, `Vec[*T]`).
+fn fmt_targ(f: *Fmt, n: *Ast) *Doc {
+    if ast_is_type(n) { return fmt_type(f, n); }
+    return fmt_expr(f, n);
+}
+
 fn fmt_type(f: *Fmt, n: *Ast) *Doc {
     let d = doc_list();
     match n.kind {
-        AK.TypeName => { doc_add(d, fmt_tok(f, TK.IDENT)); }
+        AK.TypeName => {
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            if n.flags & AF_QUALIFIED != 0 {
+                doc_add(d, fmt_tok(f, TK.DOT));
+                doc_add(d, fmt_tok(f, TK.IDENT));
+            }
+            if n.nkids > 0 { doc_add(d, fmt_list(f, n, TK.LBRACK, TK.RBRACK, false, fmt_targ)); }
+        }
         AK.TypePtr => {
             doc_add(d, fmt_tok(f, TK.STAR));
             doc_add(d, fmt_type(f, n.a));
@@ -363,7 +376,7 @@ fn fmt_expr(f: *Fmt, n: *Ast) *Doc {
 
 fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
     let d = doc_list();
-    let wrap = f.parens && (n.kind == AK.Unary || n.kind == AK.Cast || n.kind == AK.Binary);
+    let wrap = f.parens && (n.kind == AK.Unary || n.kind == AK.Cast || n.kind == AK.Binary || n.kind == AK.Try);
     if wrap { doc_add_lit(d, "("); }
     match n.kind {
         AK.Int, AK.Float, AK.Str, AK.Char, AK.Bool, AK.Null, AK.Undefined, AK.Ident => {
@@ -382,7 +395,7 @@ fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
         }
         AK.ArrayLit => { doc_add(d, fmt_list(f, n, TK.LBRACK, TK.RBRACK, false, fmt_expr)); }
         AK.StructLit => {
-            doc_add(d, fmt_tok(f, TK.IDENT));
+            if n.a != null { doc_add(d, fmt_expr(f, n.a)); } else { doc_add(d, fmt_tok(f, TK.IDENT)); }
             doc_add_lit(d, " ");
             doc_add(d, fmt_list(f, n, TK.LBRACE, TK.RBRACE, true, fmt_field_init));
         }
@@ -392,8 +405,13 @@ fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
         }
         AK.Index => {
             doc_add(d, fmt_expr(f, n.a));
+            if n.flags & AF_TARGS != 0 {
+                doc_add(d, fmt_list(f, n, TK.LBRACK, TK.RBRACK, false, fmt_targ));
+                if wrap { doc_add_lit(d, ")"); }
+                return d;
+            }
             doc_add(d, fmt_tok(f, TK.LBRACK));
-            if n.b != null { doc_add(d, fmt_expr(f, n.b)); }
+            if n.b != null { doc_add(d, fmt_targ(f, n.b)); }
             if n.flags & AF_RANGE != 0 {
                 doc_add(d, fmt_tok(f, f.toks[n.name].kind));
                 if n.c != null { doc_add(d, fmt_expr(f, n.c)); }
@@ -414,6 +432,17 @@ fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
                 doc_add_lit(d, " ");
             }
             doc_add(d, fmt_expr(f, n.a));
+        }
+        AK.Try => {
+            doc_add(d, fmt_tok(f, TK.TRY));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_expr(f, n.a));
+            if n.b != null {
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_tok(f, TK.ELSE));
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_expr(f, n.b));
+            }
         }
         AK.Cast => {
             doc_add(d, fmt_expr(f, n.a));
@@ -766,7 +795,7 @@ fn fmt_stmt_body(f: *Fmt, n: *Ast) *Doc {
             doc_add(d, fmt_tok(f, TK.SEMI));
         }
         AK.Defer => {
-            doc_add(d, fmt_tok(f, TK.DEFER));
+            doc_add(d, fmt_tok(f, f.toks[n.name].kind));
             doc_add_lit(d, " ");
             doc_add(d, fmt_stmt(f, n.a));
         }
@@ -799,22 +828,46 @@ fn fmt_enum_member(f: *Fmt, n: *Ast) *Doc {
     return d;
 }
 
+// `[T, U]` of a generic declaration, if it has one.
+fn fmt_tparams(f: *Fmt, d: *Doc, tp: *Ast) {
+    if tp != null { doc_add(d, fmt_list(f, tp, TK.LBRACK, TK.RBRACK, false, fmt_expr)); }
+}
+
 fn fmt_decl(f: *Fmt, n: *Ast) *Doc {
+    if n.flags & AF_PRIV != 0 {
+        let pd = doc_list();
+        doc_add(pd, fmt_tok(f, TK.IDENT));
+        doc_add_lit(pd, " ");
+        doc_add(pd, fmt_decl_inner(f, n));
+        return pd;
+    }
+    return fmt_decl_inner(f, n);
+}
+
+fn fmt_decl_inner(f: *Fmt, n: *Ast) *Doc {
     let d = doc_list();
     match n.kind {
         AK.Import => {
             doc_add(d, fmt_tok(f, TK.IMPORT));
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.STR));
+            if n.flags & AF_ALIAS != 0 {
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_tok(f, TK.AS));
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_tok(f, TK.IDENT));
+            }
             doc_add(d, fmt_tok(f, TK.SEMI));
         }
         AK.Fn => {
             doc_add(d, fmt_tok(f, TK.FN));
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.IDENT));
+            fmt_tparams(f, d, n.tp);
             if n.flags & AF_METHOD != 0 {
                 doc_add(d, fmt_tok(f, TK.DOT));
                 doc_add(d, fmt_tok(f, TK.IDENT));
+                fmt_tparams(f, d, n.tp2);
             }
             doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_param));
             if n.a != null {
@@ -829,6 +882,7 @@ fn fmt_decl(f: *Fmt, n: *Ast) *Doc {
             doc_add(d, fmt_tok(f, TK.STRUCT));
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.IDENT));
+            fmt_tparams(f, d, n.tp);
             doc_add_lit(d, " ");
             doc_add(d, fmt_list(f, n, TK.LBRACE, TK.RBRACE, true, fmt_param));
         }
@@ -845,6 +899,7 @@ fn fmt_decl(f: *Fmt, n: *Ast) *Doc {
             doc_add(d, fmt_tok(f, TK.IDENT));
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.IDENT));
+            fmt_tparams(f, d, n.tp);
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.ASSIGN));
             doc_add_lit(d, " ");

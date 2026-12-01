@@ -8,14 +8,80 @@ Hash maps (`lib/std/map.mg`):
 
 | Type | Keys | Values |
 | --- | --- | --- |
+| `Map[K, V]` | any type with `==`: integers, enums, `bool`, pointers (floats too, see below) | any type `V` |
+| `StrMap[V]` | text (`[]u8`), copied into the map when first inserted | any type `V` |
 | `MapU64` | any `u64` (0 and all-ones included) | `u64` |
 | `MapStr` | C strings, copied into the map when first inserted | `u64` |
 
-A `u64` value can also hold an `i64` (`as`), a pointer (`p as u64`, back with `v as *T`) or an index into a `Vec`, so these two cover most needs.
+`Map` and `StrMap` are [generic](../language.md#generics): `Map[i64, f64]`, `StrMap[Vec[i64]]`. `MapU64` and `MapStr` come from before generics; a `u64` value can also hold an `i64` (`as`), a pointer (`p as u64`, back with `v as *T`) or an index into a `Vec`.
 
 How they work: open addressing with linear probing in a power-of-two table, which doubles when it would become more than 3/4 full (it starts at 16 slots and never shrinks; `free` gives the memory back). Integer keys are scrambled with MurmurHash3's 64-bit finalizer, so sequential keys or keys whose low bits are all zero spread out well. String keys are hashed with FNV-1a and the same finalizer; each slot keeps the full hash, so growing never rehashes the strings and most mismatches are rejected without a string comparison. Removal uses **backward-shift deletion**: the entries after the removed one are moved back to close the gap, so there are no tombstones and lookups stay fast however many keys come and go.
 
-A zero value (`var m: MapU64;` or `MapU64.new()`) is an empty map that allocates on first insert.
+A zero value (`var m: MapU64;` or `MapU64.new()`, `var m: Map[i64, i64];`) is an empty map that allocates on first insert.
+
+## Map[K, V] and StrMap[V]
+
+The same operations as `MapU64` and `MapStr`, with typed keys and values. Values that are absent read as the zero value of `V`.
+
+| Function | Meaning |
+| --- | --- |
+| `Map[K, V].new()`, `StrMap[V].new()` | an empty map |
+| `m.len() i64` | number of keys |
+| `m.put(key, val: V) bool` | set the value; true if the key is new (a `StrMap` copies a new key) |
+| `m.get(key, found: *bool) V` | the value, or a zero `V` if absent; `*found` says which (null to skip) |
+| `m.get_or(key, default: V) V` | the value, or `default` if absent |
+| `m.ptr(key) *V` | pointer to the value, or null if absent; valid until the next insertion |
+| `m.has(key) bool` | the key is present |
+| `m.entry(key) *V` | pointer to the value, inserting the key with a zero value if absent; `*m.entry(k) += 1;` counts |
+| `m.remove(key) bool` | remove the key (a `StrMap` frees its copy); true if it was there |
+| `m.next(it: *i64, key: *K, val: *V) bool` | iteration, as below (a `StrMap` gives `key: *[]u8`, the map's own copy) |
+| `m.clear()`, `m.free()` | remove all keys keeping the table; release everything |
+
+`key` is a `K` for `Map` and a `[]u8` for `StrMap` (a string literal converts; for a C string `s`, pass `s[0..strlen(s)]`). The copy a `StrMap` keeps has a NUL after it, so `key.ptr` is also a C string.
+
+`Map` compares keys with `==`, so `K` must be a type that has it. A struct, array or slice key is refused when the map is used, with an error inside std/map that the instantiation notes trace back to your code (for text use `StrMap`):
+
+```text
+lib/std/map.mg:...: error: operator `==` cannot be applied to `[]u8` and `[]u8`
+  ... |         if self.keys[i] == key { return &self.vals[i]; } // K needs `==` (for text keys use StrMap)
+      = note: in `Map[[]u8, i64].entry`, instantiated at lib/std/map.mg:...
+      = note: in `Map[[]u8, i64].put`, instantiated at prog.mg:5:6
+```
+
+Keys are hashed from their bits with the same finalizer as `MapU64`. Float keys work, but `0.0` and `-0.0` are then two keys and a NaN key is never found.
+
+```rust
+import "std/map";
+
+enum Color { Red, Green, Blue }
+
+fn main() {
+    var seen: Map[Color, bool];
+    defer seen.free();
+    seen.put(Color.Blue, true);
+    println(seen.get_or(Color.Blue, false), " ", seen.get_or(Color.Red, false), " ", seen.len());
+
+    var index: StrMap[[]u8];
+    defer index.free();
+    index.put("mg", "Magnesium");
+    index.put("fe", "Iron");
+    *index.entry("mg") = "magnesium";
+    let p = index.ptr("fe");
+    println(index.get_or("mg", "?"), " ", *p, " ", index.ptr("zz") == null);
+
+    var it = 0;
+    var k: []u8;
+    var n = 0;
+    while index.next(&it, &k, null) { n += k.len; }
+    println(n, " ", index.remove("fe"), " ", index.len());
+}
+```
+
+```text
+true false 1
+magnesium Iron true
+4 true 1
+```
 
 ## MapU64
 

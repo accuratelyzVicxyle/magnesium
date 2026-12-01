@@ -1,0 +1,61 @@
+tests/errors/multi_limit.mg:4:13: error: undefined name `v0`
+    4 |     println(v0);
+      |             ^
+tests/errors/multi_limit.mg:5:13: error: undefined name `v1`
+    5 |     println(v1);
+      |             ^
+tests/errors/multi_limit.mg:6:13: error: undefined name `v2`
+    6 |     println(v2);
+      |             ^
+tests/errors/multi_limit.mg:7:13: error: undefined name `v3`
+    7 |     println(v3);
+      |             ^
+tests/errors/multi_limit.mg:8:13: error: undefined name `v4`
+    8 |     println(v4);
+      |             ^
+tests/errors/multi_limit.mg:9:13: error: undefined name `v5`
+    9 |     println(v5);
+      |             ^
+tests/errors/multi_limit.mg:10:13: error: undefined name `v6`
+   10 |     println(v6);
+      |             ^
+tests/errors/multi_limit.mg:11:13: error: undefined name `v7`
+   11 |     println(v7);
+      |             ^
+tests/errors/multi_limit.mg:12:13: error: undefined name `v8`
+   12 |     println(v8);
+      |             ^
+tests/errors/multi_limit.mg:13:13: error: undefined name `v9`
+   13 |     println(v9);
+      |             ^
+tests/errors/multi_limit.mg:14:13: error: undefined name `v10`
+   14 |     println(v10);
+      |             ^
+tests/errors/multi_limit.mg:15:13: error: undefined name `v11`
+   15 |     println(v11);
+      |             ^
+tests/errors/multi_limit.mg:16:13: error: undefined name `v12`
+   16 |     println(v12);
+      |             ^
+tests/errors/multi_limit.mg:17:13: error: undefined name `v13`
+   17 |     println(v13);
+      |             ^
+tests/errors/multi_limit.mg:18:13: error: undefined name `v14`
+   18 |     println(v14);
+      |             ^
+tests/errors/multi_limit.mg:19:13: error: undefined name `v15`
+   19 |     println(v15);
+      |             ^
+tests/errors/multi_limit.mg:20:13: error: undefined name `v16`
+   20 |     println(v16);
+      |             ^
+tests/errors/multi_limit.mg:21:13: error: undefined name `v17`
+   21 |     println(v17);
+      |             ^
+tests/errors/multi_limit.mg:22:13: error: undefined name `v18`
+   22 |     println(v18);
+      |             ^
+tests/errors/multi_limit.mg:23:13: error: undefined name `v19`
+   23 |     println(v19);
+      |             ^
+magnesium: 20 errors (stopped at the limit; see --max-errors)

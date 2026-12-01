@@ -10,6 +10,7 @@ Sorting arrays in memory (`lib/std/sort.mg`).
 | --- | --- |
 | `sort_i64(xs: *i64, n: i64)` | Sorts `n` integers in ascending order, in place. Quicksort with a median-of-three pivot, finishing ranges of 16 or fewer elements with insertion sort; it recurses into the smaller half and loops on the larger, so the stack depth stays logarithmic. Not stable (irrelevant for plain integers). |
 | `sort_by(base: *void, n: i64, size: i64, less: fn(*void, *void) bool)` | Sorts `n` elements of `size` bytes each, starting at `base`, in place, by the order `less(a, b)` ("does `a` belong before `b`?"), which receives pointers to two elements. **Insertion sort**: stable, but quadratic, so it suits up to a few thousand elements. `size` must be at most 256 bytes, or it panics. |
+| `sort_slice[T](xs: []T, less: fn(T, T) bool)` | Sorts the slice `xs` in place by the order `less(a, b)`, which receives the two elements themselves. [Generic](../language.md#generics): `T` is any type (`sort_slice(names, shorter)` with `names: [][]u8`). **Merge sort**: stable and O(n log n); it allocates a temporary copy of the slice. This is what `Vec[T].sort` uses. |
 
 The module also defines `sort_insertion(xs, lo, hi)` and `sort_range(xs, lo, hi)`, the helpers of `sort_i64` (both bounds inclusive). They are public like every name, so those names are taken in a program that imports `std/sort`.
 

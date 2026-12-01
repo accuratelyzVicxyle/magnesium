@@ -73,17 +73,14 @@ fn show(full: *u8, name: *u8, kind: i64) {
 // List one directory. Returns 0 or a negative errno.
 fn list_dir(path: *u8) i64 {
     var d: OsDir;
-    let r = os_dir_open(&d, path);
-    if r < 0 { return r; }
+    try os_dir_open(&d, path);
     defer os_dir_close(&d);
     var cap = 64;
     var n = 0;
     var entries: *Entry = alloc(cap * sizeof(Entry));
     var e: OsDirEntry;
     loop {
-        let got = os_dir_next(&d, &e);
-        if got < 0 { return got; }
-        if got == 0 { break; }
+        if try os_dir_next(&d, &e) == 0 { break; }
         if e.name[0] == '.' && !show_hidden { continue; }
         if n == cap {
             cap *= 2;
@@ -136,12 +133,7 @@ fn main(argc: i64, argv: **u8) i64 {
         var st: OsStat;
         let r = os_stat(p, &st);
         if r < 0 {
-            flush();
-            eprint("ls: ");
-            eprint(p);
-            eprint(": ");
-            eprint(os_errno_text(r));
-            eprint("\n");
+            eprintfln("ls: {}: {}", p, os_errno_text(r));
             status = 1;
             continue;
         }
@@ -152,12 +144,7 @@ fn main(argc: i64, argv: **u8) i64 {
         if count > 1 { println(p, ":"); }
         let lr = list_dir(p);
         if lr < 0 {
-            flush();
-            eprint("ls: ");
-            eprint(p);
-            eprint(": ");
-            eprint(os_errno_text(lr));
-            eprint("\n");
+            eprintfln("ls: {}: {}", p, os_errno_text(lr));
             status = 1;
         }
         if count > 1 && i + 1 < count { println(""); }

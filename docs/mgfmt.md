@@ -159,11 +159,11 @@ struct DateTime {
 | File | Lines | Job |
 | --- | ---: | --- |
 | `support.mg` | 204 | Arena allocator, byte buffer, compiler-style diagnostics |
-| `lexer.mg` | 499 | Source text to tokens; comments are tokens too, and each token knows the line breaks before it |
-| `ast.mg` | 134 | The syntax tree: one node type, documented per node kind |
-| `parser.mg` | 673 | Recursive descent, function for function the same as `src/parse.c` |
+| `lexer.mg` | 503 | Source text to tokens; comments are tokens too, and each token knows the line breaks before it |
+| `ast.mg` | 150 | The syntax tree: one node type, documented per node kind |
+| `parser.mg` | 860 | Recursive descent, function for function the same as `src/parse.c` |
 | `doc.mg` | 676 | Layout documents and the printer that fits them into the line width |
-| `format.mg` | 956 | Tree and tokens to a layout document; the self-check |
+| `format.mg` | 1011 | Tree and tokens to a layout document; the self-check |
 | `mgfmt.mg` | 169 | Command line |
 
 The lexer and parser accept exactly the language of the C compiler and report the same errors at the
@@ -223,7 +223,7 @@ For errors:
 
 - each file in `tests/errors` that the compiler rejects for its syntax is rejected by mgfmt with the
   same diagnostic; the others, which fail in later stages, are accepted;
-- 115 malformed snippets, at least one for every error the C lexer and parser can report, produce
+- 146 malformed snippets, at least one for every error the C lexer and parser can report, produce
   byte-identical diagnostics from the compiler and from mgfmt;
 - for 29 ways of nesting code (blocks, `else if` chains, parentheses, operator chains, calls, types,
   ...) the script searches for the depth at which the compiler starts to refuse. mgfmt must format

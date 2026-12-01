@@ -1,6 +1,6 @@
 # How the compiler works
 
-This document is for people who want to read or change the compiler. It follows a program through `src/` from source text to executable file and names the functions that do each step, so you can open the file next to it. Everything here describes the code as it is in version 0.2.0; when they disagree, the code wins (and this page has a bug).
+This document is for people who want to read or change the compiler. It follows a program through `src/` from source text to executable file and names the functions that do each step, so you can open the file next to it. Everything here describes the code as it is in version 0.3.0; when they disagree, the code wins (and this page has a bug).
 
 **Contents**
 
@@ -13,6 +13,7 @@ This document is for people who want to read or change the compiler. It follows 
 - [Optimizations](#optimizations)
 - [Register allocation](#register-allocation)
 - [Frames, tail calls and code layout](#frames-tail-calls-and-code-layout)
+- [Targets](#targets-targeth)
 - [Instruction selection](#instruction-selection)
 - [The calling convention](#the-calling-convention)
 - [Instruction encoding](#instruction-encoding-x64c)
@@ -34,27 +35,37 @@ source.mg ──lex()──> tokens ──parse_file()──> AST (Program of De
           ──backend_run()──> never-returns analysis, inlining (callees first, each one
                             cleaned up before its callers copy it), then per function:
                             clean-up, memory forwarding, loop optimizations,
-                            if-conversion, x86 forms, graph-colouring register
-                            allocation, layout, instruction selection straight into
-                            machine code (x64.c) and unwind notes
+                            if-conversion, target forms, graph-colouring register
+                            allocation, layout, then the target (T): instruction
+                            selection straight into machine code (x86_64.c with the
+                            encoder x64.c) and unwind notes
           ──write_executable()──> layout, relocation, Mach-O or ELF file with symbols,
                             unwind tables and (with -g) line tables
 ```
 
 | File | Lines | Job |
 | --- | ---: | --- |
-| `magnesium.h` | ~450 | Every shared data structure: tokens, AST, IR, module, debug rows, unwind notes |
-| `util.c` | ~170 | Diagnostics (`error_at` prints the source line with a caret), allocation, `StrBuf`, a string hash map |
-| `lex.c` | ~260 | Source text to tokens |
-| `parse.c` | ~650 | Recursive-descent parser, `import` resolution, the nesting limit |
-| `gen.c` | ~3320 | Type checking, constant evaluation, slices, bounds checks and their elimination, lowering to IR |
-| `back.c` | ~4890 | Whole-program analysis, inlining, the optimizer, register allocation, instruction selection, the entry stub |
-| `x64.c`, `x64.h` | ~890 | x86-64 instruction encoder and the assembly listing |
+| `magnesium.h` | ~530 | Every shared data structure: tokens, AST, IR, module, debug rows, unwind notes |
+| `util.c` | ~250 | Diagnostics (`error_at` prints the source line with a caret and goes on to the next recovery point), allocation, `StrBuf`, a string hash map |
+| `lex.c` | ~290 | Source text to tokens |
+| `parse.c` | ~980 | Recursive-descent parser, `import` resolution, the nesting limit |
+| `gen.c` | ~5,010 | Type checking, constant evaluation, slices, bounds checks and their elimination, lowering to IR |
+| `back.c` | ~300 | Back-end driver: reachability, the per-function pipeline, frames and shrink-wrapping, the loop that hands instructions to the target |
+| `opt.c` | ~3170 | IR helpers, CFG analyses, every optimization, inlining (target-independent) |
+| `vectorize.c` | ~1440 | The loop vectorizer: innermost loops over arrays to 128-bit SIMD code, with the run-time checks that choose it (target-independent; [The vectorizer](#the-vectorizer-vectorizec)) |
+| `regalloc.c` | ~560 | Liveness and the graph-colouring register allocator (target-independent) |
+| `code.c` | ~110 | The machine-code buffer, relocations, listing, line rows and unwind notes shared by all encoders |
+| `target.h`, `backend.h` | ~180 | The target interface (`struct Target`); declarations shared inside the core |
+| `x86_64.c` | ~1250 | The x86-64 target: registers, calling convention, allocation constraints, instruction selection (also SSE2 vectors), frames, entry stub |
+| `x64.c`, `x64.h` | ~910 | x86-64 instruction encoder and the assembly listing |
+| `aarch64.c` | ~1360 | The AArch64 target: registers, calling convention, instruction selection (also NEON vectors), frames, the entry stub and the `SIGFPE` routine ([AArch64](aarch64.md)) |
+| `a64.c`, `a64.h` | ~1390 | AArch64 instruction encoder and the assembly listing |
+| `macho_dyld.c` | ~480 | Mach-O executables for Apple silicon: dyld-loaded, position-independent, ad-hoc signed (SHA-256 included) |
 | `dwarf.c` | ~220 | DWARF 4 line tables and function entries for `-g`, unwind tables for every executable |
-| `exe.c` | ~410 | Mach-O and ELF writer, symbol tables |
-| `main.c` | ~200 | Command line, library lookup, `run` |
+| `exe.c` | ~430 | Mach-O and ELF writer, symbol tables |
+| `main.c` | ~220 | Command line, library lookup, `run` |
 
-About 11,500 lines in all. The compiler is a single pass per stage with global state: each stage reads the previous stage's output from globals (`g_mod`, `g_code`, ...) and nothing is freed (`xalloc` never frees; the process is short-lived). It needs only the C11 standard library and POSIX.
+About 19,000 lines in all. The compiler is a single pass per stage with global state: each stage reads the previous stage's output from globals (`g_mod`, `g_code`, ...) and nothing is freed (`xalloc` never frees; the process is short-lived). It needs only the C11 standard library and POSIX.
 
 ## The driver (`main.c`)
 
@@ -62,11 +73,11 @@ About 11,500 lines in all. The compiler is a single pass per stage with global s
 
 1. `find_lib_dir()` locates the standard library: `$MAGNESIUM_LIB`, or the first of `lib/`, `../lib/magnesium/`, `../lib/` next to the real path of the compiler executable that has a `std/` subdirectory.
 2. `parse_file()` reads `std/core.mg` (unless `--no-std`), then the input file; imports are followed recursively.
-3. `gen_module()` type-checks and builds the IR.
+3. `gen_module()` type-checks and builds the IR. (`check` stops here, with no `main` required; `--stdin` gives `parse_file()` the text of the input file through `g_stdin_name`/`g_stdin_text`.)
 4. `backend_run()` produces machine code (and, for `asm`, the listing in `g_asm`).
 5. `write_executable()` writes the file. For `run`, the executable goes to a fresh directory under `$TMPDIR`, is started with `fork`/`execv` with the remaining arguments, and is deleted afterwards; the compiler exits with the program's status, or 128 + signal number if it was killed.
 
-`--unchecked` sets `g_unchecked`, which makes `gen.c` emit no run-time bounds checks. Besides the documented options there are two for testing: `--no-inline` (keep every call; `-g` implies it) and `--strict-asm` (an `asm` listing that NASM can reassemble; see [Testing](#testing)). The environment variable `MAGNESIUM_DUMP_TEXT=file` makes `write_executable` also dump the raw code bytes; the back end reads a few more ([Debugging the back end](#debugging-the-back-end)).
+`--unchecked` sets `g_unchecked`, which makes `gen.c` emit no run-time bounds checks. `--arch x86_64|aarch64` sets `g_target_arch`, which picks the back end's target (see [Targets](#targets-targeth)); `aarch64` selects the AArch64 back end ([AArch64](aarch64.md)), and `run` refuses a program built for another architecture. Besides the documented options there are two for testing: `--no-inline` (keep every call; `-g` implies it) and `--strict-asm` (an `asm` listing that NASM can reassemble; see [Testing](#testing)). The environment variable `MAGNESIUM_DUMP_TEXT=file` makes `write_executable` also dump the raw code bytes; the back end reads a few more ([Debugging the back end](#debugging-the-back-end)).
 
 ## Lexer and parser (`lex.c`, `parse.c`)
 
@@ -80,17 +91,32 @@ Details:
 - **Nesting limit.** The later stages walk the tree recursively, so `enter()` counts the parser's own recursion and `fin()` records each expression's height; beyond `MAX_NESTING` (1500) levels the parser stops with "code is nested too deeply" or "expression is too deep or too long" instead of letting a later stage overflow the C stack.
 - **Struct literals and blocks.** `Name {` could start a struct literal or a block. The parser treats it as a struct literal only when it is followed by `}` or by `ident :`, and never while the flag `no_struct_lit` is set, which `parse_header_expr()` sets for the conditions of `if`, `while`, `match` and `for`. Parentheses, brackets and call arguments clear the flag again. A struct literal written in a header anyway gets a specific error that suggests the parentheses.
 - **Imports** are handled during parsing: `parse_file()` resolves the path (`resolve_import()`), skips files already seen (keyed by `realpath`), and parses the imported file into the same `Program`, so all declarations end up in one flat list.
+- **`try`** is parsed in `parse_unary()` into an `E_TRY` (`a` the operand, `b` the optional `else` value); `errdefer` is an `S_DEFER` with `on_error` set.
+
+## Several errors per run
+
+`error_at()` (`util.c`) prints a diagnostic and then, instead of exiting, `longjmp`s to the innermost **recovery point**, `*g_recover`, a `setjmp` made by the parser or the checker; without one it exits as before. `error_report()` prints and returns (the lexer goes on by itself: an unterminated string ends at its line, a bad character is dropped), and `error_silent()` jumps without printing, for errors that only follow from an earlier one. `error_help()` attaches a `= help:` line to the next error. A message repeated at the same position is printed once, at most `g_max_errors` (20, `--max-errors`) are printed, and `errors_finish()` exits with the count.
+
+- **Parser.** `parse_block()` makes a recovery point per statement and `parse_file()` one per declaration. After an error, `skip_statement()` skips to the statement's `;` (or past its balanced `{ ... }`, counting the braces the failed statement had already opened, `open_braces()`), stopping early at the enclosing `}` or at a statement keyword that starts a line; `skip_declaration()` skips to the next declaration keyword at the start of a line outside braces. `g_err_same_line` drops a second syntax error on the same line, and `eof_guard()` a second error at the end of the file. A file whose lexer reported errors is not parsed, and `gen_module()` does not start when there were syntax errors.
+- **Checker.** `gen_stmt()` is a recovery point (macro `GUARDED`), so is each declaration in each phase of `gen_module()` and each function. After an error `reset_after_error()` clears flags an abandoned walk left set (constants and aliases being evaluated; a struct whose layout was in progress becomes `broken`). Follow-up errors are avoided by poisoning: a `let` that failed is declared anyway with `Var.poisoned`, and a global declaration that failed puts its name in `poisoned`; `find_var()`, `resolve()`, `ensure_fields()` and `type_size()` abandon anything that uses such a name or a broken struct silently. `unknown_name()` reports an undefined name once per function. A function with an error (`fn_failed`) skips its end-of-function checks; its IR is never used, since the back end only runs when there were no errors.
+- **Suggestions.** `unknown_name()` and `unknown_member()` look for the nearest candidate (locals first, then functions, built-ins, globals and constants; or types; or fields, methods and enum members) with `edit_distance()`, an optimal-string-alignment distance that ignores case, accepting at most a third of the name's length (at most 3).
 
 ## Type checking and IR generation (`gen.c`)
 
 `gen_module()` works in phases over the flat declaration list, which is why declarations can appear in any order:
 
-1. register struct, enum, alias and constant names (`check_free_name()` enforces the single namespace), then resolve the aliases (`resolve_alias()`, which rejects cycles);
+1. register struct, enum, alias and constant names, and generic templates (`check_free_name()` enforces the shared namespace), then resolve the aliases (`resolve_alias()`, which rejects cycles);
 2. assign enum member values;
 3. lay out structs (`type_size()`, which also detects a struct containing itself, a layout that depends on its own size, and objects of 2 GiB or more);
 4. build function signatures (`declare_fn()`, which also checks `main`'s signature and that a method's receiver is a struct);
 5. lay out global variables and evaluate their initializers into bytes (`const_init()`, with the same typed constant folding as code), recording pointers stored in data as `DataReloc`s;
 6. compile every function body (`gen_fn()`).
+
+Two newer constructs are lowered entirely here. **Formatted output** (`gen_format()`): the literal format string is split by `parse_format()` into text pieces and placeholders (with the column of each, `str_loc()`, for errors), checked against the arguments (`check_spec()`), and turned into calls: `print_bytes` and println's `print_*` for `printf` without specs, otherwise `rt_fmt_bytes` and `rt_fmt_int/uint/float/str/bool(out, value, spec)` from `lib/std/fmt.mg` on a `FmtOut` built in a stack slot, the spec packed into one immediate (`pack_spec()`). **`try`** (`gen_try()`): one compare-and-branch; the failure block evaluates the `else` value or passes the operand on, then `gen_return()` runs the defers and errdefers (`run_defers_ex(..., failing)`) and returns, exactly like `return`. The bounds checks known to have passed before the `try` are kept for the code after it.
+
+**Modules.** The parser makes a `Unit` per file (`parse_unit()`): its path (the `file` of every `Loc` in it), whether a plain `import` made it open, and its `import "x" as m;` aliases. Every declaration records its unit and `priv`. Step 0 of `gen_module()` gives each declaration a *key*: its plain name if it is public in an open file (so a program without modules uses exactly the old keys), else `name@N` with N the unit's id; methods are keyed by their struct's key, `Point@3.len`. `lookup(map, name, loc)` tries the scoped key of the file `loc` is in, then the plain one; `qual_decl()` answers `m.name` from the target unit's `exports`. Private and closed-module functions and globals get `Func.local`/`Sym.local`, so their symbols are local ones.
+
+**Generics** are resolved here, by monomorphization: the back end only ever sees ordinary functions and structs. A generic declaration is a template (`generics` for structs and aliases, keyed `Name[]`; `gfns`; `gmethods`, keyed `<struct key>.<method>`). `instantiate_struct()` and `instantiate_fn()` make one instance per template and list of type arguments (`targs_key()`), cached in the template's `insts`. An instance carries a `TEnv` (parameter names to types), which `resolve()` consults first while its fields, signature or body are being checked; a struct instance's fields are resolved lazily like any struct's. Instance bodies are appended to the function list, so they are compiled after everything else and no existing function id changes. Calls infer the type arguments in `infer_call()`, matching parameter type expressions against argument types (`unify()`), with literal arguments evaluated last. Each instance has an `Inst` record (its name and where it was requested, chained to the instance whose code requested it); `inst_notes()` turns the chain into the `= note:` lines after an error (through `g_error_notes` in util.c), and a chain deeper than 64 is an error.
 
 Type checking and code generation are the same walk. `gen_expr(e, hint)` returns a `Val`: a type plus where the value is. A value is an immediate (`VK_IMM`, `VK_FIMM`), a virtual register (`VK_REG`), or, for structs and arrays, a memory operand (`VK_MEM`). The `hint` is the type the context expects; it is how [literals adapt](language.md#literal-typing) (`int_literal()`, `is_literalish()`). `gen_place()` returns a `Place` for anything that can be assigned or have its address taken.
 
@@ -107,7 +133,7 @@ Conventions that shape the IR:
 
 Each instruction records the source line of the statement it came from (`cur_loc`), for `-g`.
 
-String literals become read-only data symbols (`str_sym()`, which shares identical strings); float constants are pooled the same way in the backend (`fconst()`).
+String literals become read-only data symbols (`str_sym()`, which shares identical strings); float constants are pooled the same way in the backend (`fconst_sym()`).
 
 ## Slices and bounds checks
 
@@ -150,8 +176,9 @@ Opcodes (`enum Op`):
 | calls | `OP_CALL` (direct), `OP_CALLI` (through a vreg), `OP_FNADDR`, `OP_SYSCALL` |
 | control | `OP_ENTRY` (defines the incoming parameters), `OP_JMP`, `OP_BR`, `OP_FBR` (compare and branch), `OP_RET` |
 | created by the back end only | `OP_SELECT` (`dst = (a cc b) ? args[0] : args[1]`, a conditional move), `OP_SWITCH` (a jump table: `goto args[a - imm]` when in range, else `t1`; `args` are block ids), `OP_RMW` (`[m] = [m] op (a \| imm)`, with the operation in `cc`) |
+| vectors, created by the vectorizer only | `OP_VLOAD OP_VSTORE` (16 bytes, any alignment), `OP_VSPLAT` (a scalar in every lane), `OP_VADD OP_VSUB OP_VMUL`, `OP_VAND OP_VOR OP_VXOR`, `OP_VSHL OP_VSHR OP_VSAR` (by an immediate), `OP_VMIN OP_VMAX` (`sign`: signed lanes), `OP_VFADD OP_VFSUB OP_VFMUL OP_VFDIV OP_VFSQRT`, `OP_VREDUCE` (all lanes combined with the operation in `cc`, extended to 64 bits); `size` is the lane size; see [The vectorizer](#the-vectorizer-vectorizec) |
 
-Vregs have a class (`CLS_GP` or `CLS_XMM`) and carry the register allocator's fields (`start`/`end` interval, `reg`, `spill_slot`, hints, forbidden registers, spill weight). Stack `Slot`s have a size and alignment; their offsets from `rsp` are assigned when the frame is laid out.
+Vregs have a class (`CLS_GP` or `CLS_FP`, also called `CLS_XMM`; a 128-bit vector is a `CLS_FP` vreg with `vec` set) and carry the register allocator's fields (`start`/`end` interval, `reg`, `spill_slot`, hints, forbidden registers, spill weight). Stack `Slot`s have a size and alignment; their offsets from `rsp` are assigned when the frame is laid out.
 
 `MAGNESIUM_DUMP_IR=<function>` prints a function's IR after each stage of the back end (see [Debugging the back end](#debugging-the-back-end)); `magnesium asm` shows the final result.
 
@@ -159,7 +186,7 @@ The back end also adds two condition codes, `CC_TZ` and `CC_TNZ` (`(a & b) == 0`
 
 ## Optimizations
 
-`backend_run()` in `back.c` works on the whole program first, then on each function (`optimize()`, `gen_func()`).
+`backend_run()` in `back.c` works on the whole program first, then on each function (`optimize()` in `opt.c`, then `gen_func()`). Nothing in `opt.c` and `regalloc.c` knows the machine: they ask the target (`T`) which IR forms it accepts and which registers it has.
 
 **Whole program.**
 
@@ -174,15 +201,47 @@ The back end also adds two condition codes, `CC_TZ` and `CC_TNZ` (`(a & b) == 0`
 3. **Loops** (natural loops from the dominator tree, `build_loops()`, with their own preheaders): **rotation** (`rotate_loops()`: the test is copied in front of the loop, so the body is entered only when it runs, which is what makes hoisting loads and divisions legal), **loop-invariant code motion** (`licm()`: arithmetic, addresses of globals, constants that need a register, loads when nothing in the loop can write the location and the load cannot newly fault, divisions from the loop's first block), and **strength reduction** (`strength_reduce()`: `i*K` becomes a second counter, `base + (inv + i)*scale` is re-associated, and a counter used only as `fixed + i` becomes a running pointer).
 4. **If-conversion** (`if_convert()`): a branch around one to three cheap register operations becomes `OP_SELECT` (a `cmov`): min, max, abs, clamp, conditional counters. Selects of 1 and 0 become `setcc`. It is not applied in loops to values that feed addresses, where a well-predicted branch is better.
 5. **Block-local CSE** (`local_cse()`).
-6. **x86 forms**, which only the code generator understands: read-modify-write instructions (`form_rmw()`: `add [m], r` at any width), `test` for `x & m == 0` (`form_tests()`), loads folded into the instruction that uses them even when not adjacent, and narrow memory operands compared with constants directly (`fold_loads()`, `narrow_compare()`); **jump tables** (`form_switches()`: a chain of four or more `== constant` tests on one value in a compact range, which is what `match` lowers to, becomes one range check and `jmp [table + i*8]`, the table in read-only data as absolute addresses); **constant sinking** (`sink_constants()`: a constant used once after a call is computed there, not kept across it).
-7. **Cold code** (`mark_cold()`): a block from which every path ends in a call to a never-returning function, such as the tail of a bounds check, is marked cold.
-8. **Parameter splitting** (`split_params()`): parameters get separate vregs in the call-free blocks at the start of a function, so an early `return` needs no callee-saved register.
+6. **Vectorization** (`vectorize()` in `vectorize.c`, for targets with `T->vec_ok`; `--no-vectorize` or `MAGNESIUM_NO=vec` turn it off): innermost loops over arrays become 128-bit SIMD loops, described [below](#the-vectorizer-vectorizec).
+7. **Target forms**, which only the code generator understands, each produced only when the target asks for it in `Target.forms` (x86-64 asks for all of them): read-modify-write instructions (`form_rmw()`: `add [m], r` at any width), `test` for `x & m == 0` (`form_tests()`), loads folded into the instruction that uses them even when not adjacent, and narrow memory operands compared with constants directly (`fold_loads()`, `narrow_compare()`); **jump tables** (`form_switches()`: a chain of four or more `== constant` tests on one value in a compact range, which is what `match` lowers to, becomes one range check and `jmp [table + i*8]`, the table in read-only data as absolute addresses); **constant sinking** (`sink_constants()`: a constant used once after a call is computed there, not kept across it).
+8. **Cold code** (`mark_cold()`): a block from which every path ends in a call to a never-returning function, such as the tail of a bounds check, is marked cold.
+9. **Parameter splitting** (`split_params()`): parameters get separate vregs in the call-free blocks at the start of a function, so an early `return` needs no callee-saved register.
 
 **Alias analysis** (`may_alias()`, used by forwarding, dead stores and LICM) describes an address as root + offset + k × stride. Two accesses do not overlap when they are different globals or different locals, when one is a local whose address never leaves the function (`find_escapes()`) and the other goes through a pointer, or when they have the same root and offsets that cannot meet modulo the stride (`a[i].x` and `a[j].y`). This relies on two rules of the language, stated in the [reference](language.md#undefined-behaviour-and-traps): **an index or pointer offset stays inside the object it starts from, and address arithmetic does not wrap**; and reading a scalar declared `= undefined` before writing it gives an arbitrary value. Code that walks from one global into the next through an out-of-range index can therefore read a stale value. Memory forwarding has a work budget per function (`FM_BUDGET`) and stops when it is used up, which keeps very large functions fast.
 
 Done earlier, in `gen.c`, while the IR is built: constant folding, folding of branches on constant conditions (so `if OS_MACOS` costs nothing), strength reduction of multiplication, division and remainder by constants, compare-and-branch fusion and rotated loops, bounds-check elimination, inline expansion of small struct copies into plain loads and stores.
 
-What the optimizer does not do: no vectorization, no loop unrolling, no live-range splitting (other than for parameters), no `cmov` for float values, no binary search for sparse `match`, no interprocedural analysis beyond inlining and the never-returns analysis.
+What the optimizer does not do: no loop unrolling (except the vector loops, two vectors per iteration), no vectorization of floating-point reductions or of loops that mix element sizes, no live-range splitting (other than for parameters), no `cmov` for float values, no binary search for sparse `match`, no interprocedural analysis beyond inlining and the never-returns analysis.
+
+## The vectorizer (`vectorize.c`)
+
+The pass looks at every innermost loop and turns it into a loop that processes 16 bytes of every array per step, when it can prove that this changes nothing the program can observe. It runs after if-conversion and local CSE, before the target forms, on clean IR: loads and stores still separate, conditional moves already formed (so `if x > m { m = x; }` is a `select`).
+
+**What qualifies.** The loop's blocks must form one cycle through the header, joined by jumps or by bounds checks; exactly one exit (to a block that is not cold) is the loop's test, the others must be bounds checks, and the blocks after the test may hold nothing but checks. The pass then walks the body once, symbolically, giving each value one of these descriptions:
+
+- **affine**: `root + Σ c·v + off + k·step`, where `k` counts iterations, `v` are values fixed for the whole loop and the root is a global or a stack slot. Induction variables (`i = i + c`, their only change in the loop), indexes and addresses are affine. Invariants are expanded through their definition outside the loop when it is their only one and dominates every use (so the value cannot have changed in between), so two hoisted row addresses `m[0]` and `m[1]` are seen to share one base.
+- **a lane value**: loaded from memory whose address advances by the element size every iteration, or computed from lane values and invariants (which are splatted into every lane) by an operation with a lane-wise equivalent: `+ - * & | ^ ~`, negation, shifts by a constant, integer min/max (a `select` on a comparison of its own two operands), float `+ - * /`, negation, `sqrt`.
+- **a reduction**: an accumulator read once per iteration, by its own update `s = s op x`, with `op` one of `+ - & | ^` or integer min/max, possibly followed by the extension that wraps it to its type.
+
+Every access must have the same element size W (1, 2, 4 or 8 bytes): there are 16 / W lanes. Anything else (a call, a division, a conversion, an access with another stride, a value computed in the loop and read after it, a loop-carried value that is not a reduction) leaves the loop alone. `MAGNESIUM_VEC_LOG=1` prints, for every innermost loop, `vectorized` or the reason it was not.
+
+**Exactness.** Integer lanes keep only the low W bytes of the 64-bit values the scalar code computes. That is exact for `+ - * & | ^ <<` and for stores of W bytes. Operations that look at the high bits (right shifts, comparisons, reductions whose result is not truncated to W) need the scalar value to be the sign or zero extension of its lane; the pass tracks that for each value (loads and extensions establish it, additions lose it). An invariant used in a min/max whose extension is not known is checked at run time to fit the lanes. Float lanes compute exactly what the scalar instructions compute. **Floating-point reductions are never vectorized**: adding the lanes separately reorders the additions and changes the rounding, and doing them in order would gain nothing.
+
+**The transformed loop.** The original loop is kept unchanged as the scalar version; the vector code is put in front of it:
+
+```text
+preheader -> checks --(any fails)--------------------------------> scalar loop -> exit
+               |                                                       ^
+             vector loop: two vectors per step, then one if odd        |
+               |                                                       |
+             reductions combined, induction variables advanced --------+ (iterations left)
+               `--(all done)--> exit
+```
+
+The checks compute the trip count N from the exit test (`<`, `<=`, unsigned, or `!=`, the counter stepping up by a power of two; counters that are not simple `i + 1` loops must stay below 2^62) and require N to be at least the lane count (and below 2^56, so that byte counts cannot overflow). **Bounds checks**: a check `idx < len` with `idx` advancing by one passes on every iteration exactly when its first and last values are below `len` without wrapping; the vector loop then needs no checks. When any check could fail, the scalar loop runs from the start, so the panic reports the same index after the same stores. **Overlap**: two accesses through the same base are a known distance apart and are decided at compile time; accesses through different pointers get one run-time test per store and other base. Doing 16 bytes at a time is wrong only when a load reads bytes that a store of an earlier iteration of the same 16-byte step would have written first (distance between -16 and 0 for a load before the store, between -16 and 16 otherwise); so `a[i] = a[i + 1]` is vectorized, `a[i + 1] = a[i]` is not, and `c[i] = a[i] + b[i]` with `c == a` still is. The remaining iterations, fewer than one vector, run in the scalar loop, which is entered with the induction variables and accumulators advanced.
+
+**Targets.** The pass creates a vector instruction only when `T->vec_ok()` accepts it (op, lane size, signedness). x86-64 uses SSE2 only (no SSE4 or AVX, which not every x86-64 has): it has no 64-bit multiply, 64-bit min/max or 64-bit arithmetic right shift, and no byte shifts; a 32-bit multiply is two `pmuludq`, signed byte and dword min/max a compare and a blend. AArch64 uses NEON (`ldr q`, `add`/`mul`/`smin`/... on `.16b .8h .4s .2d`, `addv`, `umaxv`, `dup`). Vectors live in the float registers; a spilled vector gets a 16-byte slot; on AArch64 a vector never lives in `v8`-`v15`, whose upper halves are not saved across calls.
+
+**Tests.** `tests/cases/vec_*.mg` (each checked against the C program in `tests/ref/`) cover every element type and operation, every length from 0 to 40, unaligned starts, overlapping arguments at every distance from -20 to 20 elements, failing bounds checks, register pressure and reductions. `tools/fuzz/vecfuzz.py` generates random loops of these kinds and requires the same output with and without `--no-vectorize` (with `--docker --arch aarch64`, under qemu).
 
 ## Register allocation
 
@@ -191,30 +250,49 @@ What the optimizer does not do: no vectorization, no loop unrolling, no live-ran
 - **Interference** comes from exact liveness: two vregs of the same class interfere when one is defined while the other is live (a copy does not make its destination interfere with its source). Instructions that destroy registers (calls and system calls destroy every caller-saved register and every XMM register; division destroys `rax` and `rdx`; variable shifts `rcx`; large block copies `rsi rdi rcx` or `rax rdi rcx`) add those registers to the forbidden set of every value live across them. Since liveness is exact, a call in a cold block that never returns clobbers only what is live there.
 - **Coalescing.** Copies and two-address operands record affinities; conservative (Briggs) coalescing merges a pair when that cannot make the graph harder to colour, never ties a value that wants a particular register to one that can never have it, and never ties a value that could stay in a caller-saved register to one that has to survive a call.
 - **Simplify and select.** Nodes certain to get a colour are removed first; when none is left, the one with the lowest spill cost is removed optimistically. The cost is the number of definitions and uses, each weighted by 8 to the power of its loop depth (1/64 in a cold block), divided by the node's degree plus one, and lower for a value that can simply be recomputed. Colours are then chosen in reverse order, preferring the register a value has been hinted to (arguments, results, `rax` for dividends, `rcx` for shift counts, the register of an affinity partner), then caller-saved registers, and among those one that no neighbour still to be coloured is waiting for. Callee-saved registers (`rbx rbp r12 r13 r14 r15`) are used only by values that really live across a call.
-- **Spilling and rematerialization.** A value without a colour gets an 8-byte stack slot and is loaded into a scratch register at each use. Constants and fixed addresses without a colour are not spilled: they are recomputed at each use, and the allocation is repeated (`allow_remat`, at most twice).
-- **Scratch registers.** `r10`, `r11`, `xmm14` and `xmm15` are never allocated; instruction selection uses them for spilled operands and temporary values. `rsp` is the stack pointer; `rbp` is an ordinary register (there is no frame pointer).
+- **Spilling and rematerialization.** A value without a colour gets an 8-byte stack slot (16 bytes, aligned, for a vector) and is loaded into a scratch register at each use. Constants and fixed addresses without a colour are not spilled: they are recomputed at each use, and the allocation is repeated (`allow_remat`, at most twice).
+- **The target's part.** The allocator itself is machine-independent: the registers come from `T->allocatable`, `callee_saved` and `gp_order`, what each instruction destroys from `T->clobbers()`, argument and result registers from `T->classify_args()` and `ret_reg`, and the remaining wishes (fixed registers of division and shifts, two-address forms) from `T->ra_def()` and `T->ra_hints()`, which call back `ra_hint()`, `ra_affinity()`, `ra_interfere()` and `ra_forbid()`.
+- **Scratch registers.** On x86-64, `r10`, `r11`, `xmm14` and `xmm15` are never allocated; instruction selection uses them for spilled operands and temporary values. `rsp` is the stack pointer; `rbp` is an ordinary register (there is no frame pointer).
 
 Afterwards `remove_noop_moves()` deletes copies between two vregs that ended up in the same place.
 
 ## Frames, tail calls and code layout
 
-`gen_func()`, after allocation:
+`gen_func()` in `back.c`, after allocation (the frame itself is laid out by the target, `T->frame_layout()`; below for x86-64):
 
 - **Block layout** (`layout_blocks()`): cold blocks go behind all other blocks of the function; blocks lying between the blocks of a loop without belonging to it move behind the loop; the head of each innermost loop is aligned to 16 bytes with multi-byte `nop`s.
 - **Frame layout**: the callee-saved registers the function uses are pushed, then `rsp` is lowered by the frame size. The frame holds, from `rsp` up, the outgoing stack arguments of the largest call, then every stack slot at its alignment (capped at 16), padded so that `rsp` is 16-byte aligned at every call. Everything is addressed from `rsp`.
 - **Shrink-wrapping**: the prologue is emitted where control first enters a block that needs the frame (`block_needs_frame()`: a call, a stack slot, or a callee-saved register), not necessarily at the function's entry. An early `return` before that point leaves without ever touching the stack (`fib` returns for `n < 2` frameless), and a cold block entered from frameless code sets up the frame itself.
 - **Tail calls**: `return f(...)`, where the result is passed on untouched, all arguments are in registers and no local's address exists, tears down the frame and leaves with `jmp f`. Off with `-g`, since the caller's frame disappears from backtraces.
-- **Unwind notes**: every push, pop and change of `rsp` is recorded (`cfi()`), for the `.debug_frame` tables (see [Debug information](#debug-information-dwarfc)).
+- **Unwind notes**: every push, pop and change of `rsp` is recorded (`cfi_note()` in `code.c`, with DWARF register numbers), for the `.debug_frame` tables (see [Debug information](#debug-information-dwarfc)).
+
+## Targets (`target.h`)
+
+Everything that depends on the processor is behind one pointer, `const Target *T`, chosen by `target_select()` from `g_target_arch` (`--arch`). A target is a `struct Target` (see the comments in `target.h`) made of data and hooks:
+
+| | |
+| --- | --- |
+| registers and calling convention | register counts per class, the allocatable, callee-saved and scratch sets, the allocation order, result registers, `classify_args()` |
+| IR forms | `forms`: `TF_SELECT`, `TF_SELECT_FEQ`, `TF_TEST_CC`, `TF_LOAD_OPERAND`, `TF_RMW`, `TF_SWITCH`; the optimizer creates `OP_SELECT`, test conditions, folded loads, `OP_RMW` and `OP_SWITCH` only for targets that accept them |
+| register allocation | `clobbers()`, `ra_def()`, `ra_hints()` |
+| code generation | `frame_layout()`, `prologue()`, `cfi_switch()`, `gen_ins()`, `gen_tail_call()`, `entry_stub()`; the encoder's labels (`new_label()`, `bind_label()`, `align_code()`, ...) and loop alignment |
+| object files | `apply_reloc()` (how a code reference is patched), ELF `e_machine`, Mach-O CPU type and initial thread state, page size per OS, `macho_dyld` (macOS executables loaded by dyld, for arm64: `write_macho_dyld()`) |
+| unwind tables | DWARF numbers of the stack pointer and return-address column, the CFA at entry |
+
+The core gives targets a few services: the shared state of the function being compiled (`F`, `block_label`, `in_frame`, `stack_arg_bytes`, `has_calls`), the code buffer and listing (`code.c`), `cfi_note()`, `note_line()`, `add_table_ref()` for jump tables and `fconst_sym()` for float constants. Every pass in `opt.c` and `regalloc.c` runs for every target.
+
+`x86_64.c` is the x86-64 target and `aarch64.c` the AArch64 one, with its encoder in `a64.c` ([AArch64](aarch64.md) describes its conventions, how it differs and how it is tested). The interface is versioned with the AArch64 work; `tests/check_refactor_identity.sh REF_COMPILER` checks that a change to the core leaves every x86-64 executable byte for byte as a reference compiler writes it.
 
 ## Instruction selection
 
-`gen_ins()` translates one IR instruction at a time directly into machine code by calling the encoder. There is no separate machine IR. `OP_SELECT` becomes `cmp` and `cmov`, `OP_SWITCH` a range check and an indirect `jmp`, `OP_RMW` an ALU instruction with a memory destination. It knows the x86 two-operand forms: if the destination register is the same as the second operand, it swaps operands of commutative operations or computes in a scratch register; `add` of three distinct registers or of a register and an immediate becomes `lea`; multiplication by an immediate uses the three-operand `imul`; comparisons against 0 use `test`. Notable cases:
+On x86-64 (`x86_64.c`), `gen_ins()` translates one IR instruction at a time directly into machine code by calling the encoder. There is no separate machine IR. `OP_SELECT` becomes `cmp` and `cmov`, `OP_SWITCH` a range check and an indirect `jmp`, `OP_RMW` an ALU instruction with a memory destination. It knows the x86 two-operand forms: if the destination register is the same as the second operand, it swaps operands of commutative operations or computes in a scratch register; `add` of three distinct registers or of a register and an immediate becomes `lea`; multiplication by an immediate uses the three-operand `imul`; comparisons against 0 use `test`. Notable cases:
 
 - **Branches** (`OP_BR`, `OP_FBR`) use `branch_to()`, which inverts the condition when the true target is the next block, so the common path falls through.
 - **Float comparisons** use `ucomisd`/`ucomiss` with the operands ordered so only "above" conditions are needed, and check the parity flag for `==` and `!=` so NaN compares unequal.
 - **Division** moves the dividend to `rax`, sign-extends with `cqo`/`cdq` (or clears `rdx`) and uses `idiv`/`div` of the right width.
 - **Conversions** from `u64` to float and from float to `u64`, which x86 lacks, are expanded into short sequences (halving with rounding to odd, or subtracting 2^63).
 - **Calls** store stack arguments first, then move register arguments into place as a parallel move (`parallel_move()` resolves cycles through `r11`/`xmm15`), then call. `OP_ENTRY` does the reverse at the start of a function.
+- **Vectors** (`gen_vec()`): SSE2 packed instructions (`movups`, `paddd`, `pminub`, `mulpd`, ...) with the same two-operand handling; a spilled operand is read straight from its 16-byte-aligned slot. A 32-bit multiply uses `pmuludq` on the even and odd lanes and shuffles the halves together; signed byte and dword min/max use `pcmpgt` and a blend; a splat is `movq`/`movd` plus shuffles; a horizontal reduction folds the halves with `pshufd` and shifts.
 - **Block copies and clears** of up to 128 bytes are unrolled into 16-byte `movups` (or 8-byte) moves with an overlapping tail; larger ones use `rep movsb`/`rep stosb`.
 
 For `-g`, `note_line()` records a row (code offset, file, line) whenever the source line changes.
@@ -242,7 +320,7 @@ System calls follow the kernel convention: number in `rax`, arguments in `rdi rs
 
 ## Instruction encoding (`x64.c`)
 
-Each `x_*` function appends one instruction's bytes to `g_code` and, when the listing is wanted (`x_listing`), one line of NASM-syntax assembly to `g_asm`. Because the listing is produced by the same call that produces the bytes, it cannot disagree with them.
+Each `x_*` function appends one instruction's bytes to `g_code` (the buffer in `code.c`, shared with other encoders) and, when the listing is wanted (`g_listing`), one line of NASM-syntax assembly to `g_asm`. Because the listing is produced by the same call that produces the bytes, it cannot disagree with them.
 
 - **Operands.** `op_rr()` encodes register-register forms and `op_rm()` register-memory forms: optional prefix (`0x66`, `0xF2`, `0xF3`), REX (emitted only when needed: 64-bit operand size, a register above 7, or byte access to `sil`/`dil`/`spl`/`bpl`), opcode, ModRM, SIB when there is an index or the base is `rsp`/`r12`, and an 8- or 32-bit displacement (forced for `rbp`/`r13` bases). `norm()` swaps base and index the way NASM does, to save a byte.
 - **RIP-relative operands.** A memory operand whose base is a data symbol or function is encoded as `[rip + disp32]` with a zero displacement and a `CodeReloc` (offset, target, addend); the addend accounts for immediate bytes that follow the displacement.
@@ -296,23 +374,23 @@ There is no `PT_INTERP` and no `PT_DYNAMIC`: it is a static executable. Unless `
 
 ## Symbols
 
-Every compiled function and every global variable gets a symbol with its address; on ELF also its size and type (`STT_FUNC` or `STT_OBJECT`), all global, preceded by an `STT_FILE` symbol naming the source file. The entry stub is `_start` on ELF and `start` on Mach-O. On Mach-O every other name gets the platform's leading underscore (`_main`, `_Vec3.dot`). Methods keep their source name, `Type.method`, with the dot. String literals and float constants have no symbols. Inlined functions that no longer exist as functions have no symbol either; `-g` or `--no-inline` keeps them all.
+Every compiled function and every global variable gets a symbol with its address; on ELF also its size and type (`STT_FUNC` or `STT_OBJECT`), all global, preceded by an `STT_FILE` symbol naming the source file. The entry stub is `_start` on ELF and `start` on Mach-O. On Mach-O every other name gets the platform's leading underscore (`_main`, `_Vec3.dot`). Methods keep their source name, `Type.method`, with the dot. Instances of generics are named with their type arguments, without spaces: `max[i64]`, `Pair[i64,f64].swap`. String literals and float constants have no symbols. Inlined functions that no longer exist as functions have no symbol either; `-g` or `--no-inline` keeps them all.
 
 ## Debug information (`dwarf.c`)
 
-Unless `--strip`, every executable carries **unwind tables**: `dwarf_frame_build()` writes a `.debug_frame` section (`__DWARF,__debug_frame` on Mach-O) with one CIE (on entry, the CFA is `rsp + 8` and the return address is at CFA - 8) and one FDE per function, built from the notes `gen_func()` recorded at every push, pop and `rsp` adjustment, including the shrink-wrapped paths. The entry stub's FDE marks the return address as undefined, the end of the stack. gdb and lldb use the tables to walk through frameless and shrink-wrapped functions, with or without `-g`.
+Unless `--strip`, every executable carries **unwind tables**: `dwarf_frame_build()` writes a `.debug_frame` section (`__DWARF,__debug_frame` on Mach-O) with one CIE (on entry, the CFA is `rsp + 8` and the return address is at CFA - 8; the target supplies these: `dwarf_sp`, `dwarf_ra`, `entry_cfa_offset`, `ra_on_stack`) and one FDE per function, built from the notes the target recorded (`cfi_note()`) at every push, pop and `rsp` adjustment, including the shrink-wrapped paths. The entry stub's FDE marks the return address as undefined, the end of the stack. gdb and lldb use the tables to walk through frameless and shrink-wrapped functions, with or without `-g`.
 
 With `-g`, `dwarf_build()` adds DWARF version 4 line information:
 
 - `.debug_abbrev`: two abbreviations, compile unit and subprogram.
-- `.debug_info`: one compile unit (producer `Magnesium 0.2.0`, language `DW_LANG_C99` because that is the closest language debuggers know, the main source file name, the working directory, the code range) with one `DW_TAG_subprogram` per compiled function: name, declaring file and line, address range.
+- `.debug_info`: one compile unit (producer `Magnesium 0.3.0`, language `DW_LANG_C99` because that is the closest language debuggers know, the main source file name, the working directory, the code range) with one `DW_TAG_subprogram` per compiled function: name, declaring file and line, address range.
 - `.debug_line`: a line-number program built from the rows `note_line()` recorded during code generation, using only `set_address`, `set_file`, `advance_line`, `advance_pc`, `copy` and `end_sequence`. File names carry their own paths (no include directories).
 
 Not described: variables, parameters and types. So debuggers can set breakpoints by line and function, step through lines and show backtraces, but cannot print variables by name. `-g` also implies `--no-inline` and turns tail calls off, so that every function in the source is a function in the binary and every caller appears in a backtrace.
 
 ## How a program starts, and why there is no libc
 
-`backend_run()` emits a seven-instruction entry stub before all functions:
+`backend_run()` has the target emit the entry stub before all functions (`T->entry_stub()`; on x86-64 seven instructions):
 
 ```asm
 _start:
@@ -327,7 +405,7 @@ _start:
 
 Both kernels start a static executable with the same stack layout: `argc`, the `argv` pointers, a null pointer, the environment pointers, a null pointer, and then (on Linux) the auxiliary vector.
 
-One instruction is optional. If reachable code uses the runtime's global `rt_entry_sp: *i64`, the stub begins with `mov [rip + rt_entry_sp], rsp`, so that the runtime can find the environment (`rt_entry_sp + argc + 2`); the heap reads its mode from `MG_HEAP` that way. `gen_module()` records the global's symbol (`Module.entry_sp_sym`, or -1 when there is no such global of that type), and `backend_run()` looks for a load or store of that symbol in the reachable functions after inlining. A program that never allocates does not use it, so its stub, and its executable, are exactly as before.
+One instruction is optional. If reachable code uses the runtime's global `rt_entry_sp: *i64`, the stub begins with `mov [rip + rt_entry_sp], rsp`, so that the runtime can find the environment (`rt_entry_sp + argc + 2`); the heap reads its mode from `MG_HEAP` that way, and on Linux the kernel's page size from the auxiliary vector after the environment (`AT_PAGESZ`). `gen_module()` records the global's symbol (`Module.entry_sp_sym`, or -1 when there is no such global of that type), and `backend_run()` looks for a load or store of that symbol in the reachable functions after inlining. A program that never allocates does not use it, so its stub, and its executable, are exactly as before.
 
 Nothing else is needed to run `main`: no dynamic loader resolves symbols, no C runtime initializes `stdio` or `malloc`, no thread-local storage is set up, no constructors run.
 
@@ -337,7 +415,7 @@ The price is that Magnesium programs cannot call C libraries, and on macOS they 
 
 ## Debugging the back end
 
-`back.c` reads three environment variables. They are tools for working on the compiler, not part of the language, and are not listed by `--help`:
+The back end (`opt.c`) reads three environment variables. They are tools for working on the compiler, not part of the language, and are not listed by `--help`:
 
 | Variable | Effect |
 | --- | --- |
@@ -355,22 +433,25 @@ When a program behaves differently with and without optimization, bisecting with
 | `tests/check_encoder.sh` | For every test case, example and benchmark, for both targets: the `--strict-asm` listing, assembled by NASM, must give exactly the bytes the compiler produced (`MAGNESIUM_DUMP_TEXT`). This checks every instruction encoding against an independent assembler. Skipped if `nasm` is not installed. |
 | `tests/check_tools.sh` | Builds a test program in several ways and checks that nm, otool, objdump, radare2, dwarfdump and lldb find functions, globals, sections, strings, cross-references and source lines; `LINUX=1` adds readelf, GNU objdump and gdb in Docker. Tools that are not installed are skipped. |
 | `tests/check_bounds.sh` | `--unchecked` and `--no-std` behaviour of bounds checks and `assert`, which `run.sh` cannot express (`LINUX=1` for Linux too). |
-| `tests/check_docs.sh` | Compiles and runs every complete program in `docs/` and compares its output with the documentation; checks links between documents. |
+| `tests/check_docs.sh` | Compiles and runs every complete program in `docs/` and the README and compares its output with the documentation; checks links between documents. |
 | `tests/check_mgdis.sh` | The disassembler `apps/mgdis`, written in Magnesium, must decode every program's code exactly as the compiler's listing says (and agree with llvm-objdump). |
 | `tests/check_mgfmt.sh` | The formatter `apps/mgfmt` must accept every `.mg` file, be stable, keep tokens and comments, and the formatted programs must compile to byte-identical executables. |
 | `make check` | `make test`, then all of the scripts above. |
+| `tests/check_refactor_identity.sh REF` | For changes to the back end that must not change the generated code: every test case, example, benchmark and app, for both systems, with and without `-g` (`FLAGS_EXTRA=1` adds `--no-inline`, `--unchecked`, `--strip`, `--no-std` and the `asm` listings), must give exactly the bytes that the reference compiler `REF` gives. |
 | `make fuzz` (`tools/fuzz/mgfuzz.py`) | Generates random programs in Magnesium and in equivalent C and checks that every Magnesium build (default, `-g`, `--no-inline`) prints what the C program compiled by clang prints. |
-| `make bench` (`bench/run.py`) | Builds each of the 14 benchmarks in `bench/` from Magnesium and from equivalent C at `-O0`, `-O1` and `-O2`, checks the outputs agree, and reports the best of five CPU times. |
+| `tools/fuzz/vecfuzz.py` | Random loops of the kinds the vectorizer handles (and near misses), with random lengths, starts and overlapping arguments; each program must print the same with and without `--no-vectorize`. `--docker --arch aarch64` runs the pair under qemu. |
+| `make bench` (`bench/run.py`) | Builds each of the 20 benchmarks in `bench/` from Magnesium and from equivalent C at `-O0`, `-O1` and `-O2`, checks the outputs agree, and reports the best of five CPU times. `MGCOMPARE=--no-vectorize` adds a column for a second Magnesium build, timed in alternation with the first; `MGFLAGS` and `ONLY` pass options and pick benchmarks. |
 
-The code-generator tests (`backend.mg`, `calls.mg`, `constdiv.mg` and the four `opt_*.mg`, whose C versions are in `tests/ref/`) were checked value by value against equivalent C programs; they target register pressure, calling-convention corners, division by constants, memory forwarding and aliasing, loop transformations, if-conversion and jump tables, and frames and tail calls. The `bounds_fail_*.mg` cases each make one check fail, including several written to catch the check elimination applying where it must not. Running every case with and without `-g` doubles as a test of the inliner and of tail calls.
+The code-generator tests (`backend.mg`, `calls.mg`, `constdiv.mg`, the four `opt_*.mg` and the five `vec_*.mg`, whose C versions are in `tests/ref/`) were checked value by value against equivalent C programs; they target register pressure, calling-convention corners, division by constants, memory forwarding and aliasing, loop transformations, if-conversion and jump tables, and frames and tail calls. The `bounds_fail_*.mg` cases each make one check fail, including several written to catch the check elimination applying where it must not. Running every case with and without `-g` doubles as a test of the inliner and of tail calls.
 
 ## Where to start when changing things
 
 - **A new operator or statement**: the token in `lex.c` and `magnesium.h`, syntax in `parse.c`, meaning in `gen.c`; add a case in `tests/cases/` and the errors it can produce in `tests/errors/`; document it in `docs/language.md`.
-- **A new built-in function**: `gen_builtin()` in `gen.c`. If it needs a new IR opcode, add it to `enum Op`, to `is_pure()`, `ins_uses()`, `writes_memory()`, `can_hoist()` and `clobbers()` in `back.c` as appropriate, and to `gen_ins()`.
+- **A new built-in function**: `gen_builtin()` in `gen.c`. If it needs a new IR opcode, add it to `enum Op`, to `is_pure()`, `ins_uses()`, `writes_memory()` and `can_hoist()` in `opt.c` as appropriate, and to `clobbers()` and `gen_ins()` of every target (`x86_64.c`, `aarch64.c`); an opcode a target cannot handle needs a `TF_*` bit so the optimizer never creates it for that target.
 - **A new optimization**: add it to `optimize()` with an `opt_off("name")` switch, so it can be bisected with `MAGNESIUM_NO`, and a stress case with a C reference in `tests/ref/`; run `make fuzz` for a while.
 - **A new instruction**: an `x_*` function in `x64.c` that emits both the bytes and the listing line; `tests/check_encoder.sh` will tell you if they disagree, and `apps/mgdis` must learn to decode it (`tests/check_mgdis.sh`).
 - **A runtime or library function**: Magnesium code in `lib/std/`; remember the [single namespace](language.md#one-global-namespace).
-- **Another output format or architecture**: `exe.c` is self-contained; a new architecture would need a new `x64.c`/instruction selection, while `gen.c` and the IR passes are machine-independent apart from the register conventions in `back.c`.
+- **Another architecture**: a new `struct Target` (like `x86_64.c`) with its own encoder (like `x64.c`), registered in `target_select()` and `--arch`; see [Targets](#targets-targeth). `gen.c`, `opt.c`, `regalloc.c`, `exe.c` and `dwarf.c` take everything machine-specific from the target. Check with `tests/check_refactor_identity.sh` that x86-64 output did not change.
+- **Another output format**: `exe.c` is self-contained.
 
 See also [CONTRIBUTING.md](../CONTRIBUTING.md) for the build, the test workflow and code style.

@@ -1,0 +1,19 @@
+tests/errors/multi_decls.mg:15:16: error: division by zero in constant expression
+   15 | enum E { A = 1 / 0, B }
+      |                ^
+tests/errors/multi_decls.mg:13:15: error: unknown type `Unknown`
+   13 | type Alias = *Unknown;
+      |               ^
+tests/errors/multi_decls.mg:5:20: error: unknown type `Vec3`
+    5 | struct Body { pos: Vec3, mass: f64 }
+      |                    ^
+tests/errors/multi_decls.mg:9:14: error: unknown type `Missing`
+    9 | fn broken(x: Missing) i64 { return 0; }
+      |              ^
+tests/errors/multi_decls.mg:11:14: error: unknown type `Nope`
+   11 | var counter: Nope = 0;
+      |              ^
+tests/errors/multi_decls.mg:24:13: error: undefined name `undefined_here`
+   24 |     println(undefined_here);
+      |             ^
+magnesium: 6 errors

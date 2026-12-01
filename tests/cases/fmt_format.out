@@ -1,0 +1,16 @@
+8 "20+22=42"
+22 "     right|left" 15
+3 0
+9
+8 "abcde" "    abcde"
+35 35 "00:0  |01:1  |02:4  |03:9  |04:16 |"
+"3.142 true z"
+[a][1][b][  ][2][c] -> 7 bytes, 6 pieces, len 7
+[again] -> 5 bytes, 7 pieces, len 12
+before err 1 2.50     x
+after
+no newline, then newline
+abcdefghijklmnopqrstuvwxyzabcdefghijklmn...299
+abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm
+                                                                                                                                                                                                                                                                                                                   end|
+exit code: 0

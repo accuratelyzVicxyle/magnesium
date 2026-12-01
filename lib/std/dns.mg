@@ -179,7 +179,9 @@ fn dns_set_source_server(ip: u32, port: i64) {
 fn dns_random16() u16 {
     var b: [2]u8;
     var r: i64;
-    if OS_MACOS { r = syscall(0x20001f4, &b, 2); } else { r = syscall(318, &b, 2, 0); }
+    if OS_MACOS { r = syscall(0x20001f4, &b, 2); }
+    else if ARCH_AARCH64 { r = syscall(278, &b, 2, 0); }
+    else { r = syscall(318, &b, 2, 0); }
     if r < 0 {
         let fd = sys_open("/dev/urandom", 0, 0);
         r = -1;

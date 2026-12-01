@@ -1,0 +1,4 @@
+tests/errors/module_open_collision.mg:6:8: error: `Square` is already defined
+    6 | struct Square { n: i64 }
+      |        ^
+      = help: the other `Square` is declared at tests/errors/../cases/modules/shapes.mg:4; the names of a file imported without `as` are shared by the whole program

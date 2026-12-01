@@ -75,6 +75,42 @@ if has lldb && [ "$(uname -s)" = Darwin ]; then
     expect "lldb: breakpoint by file and line" "$out" 'at structs\.mg:74'
 fi
 
+# generic instances are named with their type arguments (`max[i64]`, `Pair[i64,*u8].swap`), and
+# private functions of modules are local symbols that may share a name
+./magnesium build --no-inline --target macos tests/cases/generics.mg -o "$tmp/gen-mac" || exit 1
+./magnesium build --no-inline --target linux tests/cases/generics.mg -o "$tmp/gen-linux" || exit 1
+./magnesium build -g --target macos tests/cases/generics.mg -o "$tmp/gen-mac-g" || exit 1
+./magnesium build -g --target linux tests/cases/generics.mg -o "$tmp/gen-linux-g" || exit 1
+./magnesium build --no-inline --target macos tests/cases/modules.mg -o "$tmp/mod-mac" || exit 1
+./magnesium build --no-inline --target linux tests/cases/modules.mg -o "$tmp/mod-linux" || exit 1
+if has nm; then
+    out=$(nm "$tmp/gen-mac" 2>&1)
+    expect "nm: generic instance symbols" "$out" ' T _max\[i64\]$'
+    expect "nm: method of a generic struct instance" "$out" ' T _Pair\[i64,\*u8\]\.swap$'
+    out=$(nm "$tmp/mod-mac" 2>&1)
+    n=$(printf '%s\n' "$out" | grep -c ' t _helper$')
+    if [ "$n" = 2 ] && printf '%s\n' "$out" | grep -q ' T _helper$'; then ok "nm: two private helpers are local symbols"; else bad "nm: two private helpers are local symbols"; fi
+fi
+if has objdump; then
+    out=$(objdump -d "$tmp/gen-mac" 2>&1)
+    expect "objdump: Mach-O generic instance labelled" "$out" '<_max\[i64\]>:'
+    expect "objdump: Mach-O calls to instances resolved" "$out" 'call.*<_Pair\[i64,\*u8\]\.swap>'
+    out=$(objdump -d "$tmp/gen-linux" 2>&1)
+    expect "objdump: ELF generic instance labelled" "$out" '<max\[i64\]>:'
+fi
+if [ -n "$r2bin" ]; then
+    out=$("$r2bin" -q -e scr.color=0 -e log.level=0 -c 'aa; afl' "$tmp/gen-mac" 2>/dev/null)
+    expect "radare2: generic instances recovered (brackets shown as _)" "$out" 'sym\._max_i64_'
+fi
+if has dwarfdump; then
+    out=$(dwarfdump --verify "$tmp/gen-mac-g" 2>&1)
+    expect "dwarfdump: debug info of a generic program verifies" "$out" 'No errors'
+fi
+if has lldb && [ "$(uname -s)" = Darwin ]; then
+    out=$(lldb -b -o 'breakpoint set -n "max[i64]"' -o run -o bt "$tmp/gen-mac-g" 2>&1)
+    expect "lldb: breakpoint on a generic instance by name" "$out" 'frame #0: .*`max\[i64\] at generics\.mg:5'
+fi
+
 if [ -n "$LINUX" ] && has docker; then
     img=${TOOLS_IMAGE:-ctf-box}
     out=$(docker run --rm -v "$tmp":/t:ro --entrypoint sh "$img" -c '
@@ -85,7 +121,9 @@ if [ -n "$LINUX" ] && has docker; then
         readelf --debug-dump=info,decodedline -W /t/linux-g 2>&1 | grep -i -E "warning|error|corrupt"; echo "dwarf-done"
         readelf --debug-dump=decodedline -W /t/linux-g 2>&1 | grep -m1 -E "structs.mg +74 +0x"
         gdb -q -batch -ex "break structs.mg:74" -ex run -ex bt -ex "info line" /t/linux-g 2>&1 | grep -E "^#0|Line 74"
-        objdump -dl /t/linux-g 2>&1 | grep -m1 -E "structs.mg:74"' 2>&1)
+        objdump -dl /t/linux-g 2>&1 | grep -m1 -E "structs.mg:74"
+        readelf -s -W /t/mod-linux | grep -E "FUNC +(LOCAL|GLOBAL).* helper$"
+        gdb -q -batch -ex "break '"'"'max[i64]'"'"'" -ex run -ex bt /t/gen-linux-g 2>&1 | grep -E "^#0"' 2>&1)
     if printf '%s\n' "$out" | sed '/readelf-done/q' | grep -qi -E "warning|error|corrupt"; then bad "readelf: no complaints"; else ok "readelf: no complaints"; fi
     expect "readelf: function symbol with size" "$out" 'FUNC +GLOBAL.* Vec3\.dot'
     expect "readelf: object symbol" "$out" 'OBJECT +GLOBAL.* out_buf'
@@ -97,5 +135,8 @@ if [ -n "$LINUX" ] && has docker; then
     expect "readelf: line table maps code to structs.mg:74" "$out" 'structs\.mg +74 +0x'
     expect "gdb: breakpoint by file and line" "$out" '#0 .*structs\.mg:74'
     expect "objdump -dl: source lines in disassembly" "$out" 'structs\.mg:74'
+    n=$(printf '%s\n' "$out" | grep -c -E 'FUNC +LOCAL.* helper$')
+    if [ "$n" = 2 ] && printf '%s\n' "$out" | grep -q -E 'FUNC +GLOBAL.* helper$'; then ok "readelf: private helpers are local symbols"; else bad "readelf: private helpers are local symbols"; fi
+    expect "gdb: breakpoint on a generic instance (quoted name)" "$out" '#0 +max\[i64\] .*generics\.mg:[0-9]+$'
 fi
 exit $fail

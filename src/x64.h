@@ -1,4 +1,4 @@
-// Magnesium compiler - x86-64 instruction encoder interface.
+// Magnesium compiler - x86-64 instruction encoder interface (used by the x86-64 target, x86_64.c).
 #ifndef X64_H
 #define X64_H
 
@@ -23,13 +23,9 @@ typedef struct {
     int sym, fn;
 } XMem;
 
-extern bool x_listing; // also build the assembly listing in g_asm
-extern bool x_strict;  // print jump sizes explicitly (for cross-checking with nasm)
-
+// The listing goes to g_asm when g_listing is set; with g_strict_asm (--strict-asm) it spells
+// out jump sizes and prefixes names, so that NASM reassembles it to the same bytes.
 void x_comment(const char *fmt, ...) PRINTF(1, 2);
-void x_text(const char *fmt, ...) PRINTF(1, 2); // raw listing line
-int x_pos(void);
-const char *x_fn_name(int fn);
 
 // function-local labels
 void x_reset_labels(void);
@@ -92,6 +88,15 @@ void x_movq_xr(int x, int r);
 void x_movq_rx(int r, int x);
 void x_movups_load(int d, XMem m);
 void x_movups_store(XMem m, int s);
+
+// SSE2 packed forms: [pfx] 0F opc with a register / memory source (+ imm8); shifts 66 0F opc /ext ib
+void x_vrr(int pfx, int opc, int d, int s, const char *name);
+void x_vrm(int pfx, int opc, int d, XMem m, const char *name);
+void x_vrri(int pfx, int opc, int d, int s, int imm, const char *name);
+void x_vrmi(int pfx, int opc, int d, XMem m, int imm, const char *name);
+void x_vshift(int opc, int ext, int r, int imm, const char *name);
+void x_movd_xr(int x, int r);
+void x_movd_rx(int r, int x);
 
 void x_mov_ri_keepflags(int d, int64_t imm);
 void x_cmov_rr(int xcc, int d, int s);

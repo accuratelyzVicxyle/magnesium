@@ -9,36 +9,44 @@ const STDERR = 2;
 
 // ---------------------------------------------------------------- system calls
 // Each returns the kernel's result; errors come back as negative numbers.
+// System call numbers: macOS uses the same (BSD) numbers on both architectures;
+// Linux on aarch64 uses the generic table (contracts in docs/internals.md), where
+// several calls only exist in their *at form (openat instead of open, ...).
 
 fn sys_read(fd: i64, buf: *u8, len: i64) i64 {
     if OS_MACOS { return syscall(0x2000003, fd, buf, len); }
+    if ARCH_AARCH64 { return syscall(63, fd, buf, len); }
     return syscall(0, fd, buf, len);
 }
 
 fn sys_write(fd: i64, buf: *u8, len: i64) i64 {
     if OS_MACOS { return syscall(0x2000004, fd, buf, len); }
+    if ARCH_AARCH64 { return syscall(64, fd, buf, len); }
     return syscall(1, fd, buf, len);
 }
 
 // flags: 0 = read only, 1 = write only, 2 = read/write
 fn sys_open(path: *u8, flags: i64, mode: i64) i64 {
     if OS_MACOS { return syscall(0x2000005, path, flags, mode); }
+    if ARCH_AARCH64 { return syscall(56, -100, path, flags, mode); } // openat(AT_FDCWD, ...)
     return syscall(2, path, flags, mode);
 }
 
 fn sys_close(fd: i64) i64 {
     if OS_MACOS { return syscall(0x2000006, fd); }
+    if ARCH_AARCH64 { return syscall(57, fd); }
     return syscall(3, fd);
 }
 
 fn sys_exit(code: i64) {
-    if OS_MACOS { syscall(0x2000001, code); } else { syscall(231, code); }
+    if OS_MACOS { syscall(0x2000001, code); } else if ARCH_AARCH64 { syscall(94, code); } else { syscall(231, code); }
 }
 
 // Map `len` bytes of fresh, zeroed, readable and writable memory. Null on failure.
 fn sys_mmap(len: i64) *void {
     var r: i64;
     if OS_MACOS { r = syscall(0x20000c5, 0, len, 3, 0x1002, -1, 0); }
+    else if ARCH_AARCH64 { r = syscall(222, 0, len, 3, 0x22, -1, 0); }
     else { r = syscall(9, 0, len, 3, 0x22, -1, 0); }
     if r < 0 && r > -4096 { return null; }
     return r as *void;
@@ -46,6 +54,7 @@ fn sys_mmap(len: i64) *void {
 
 fn sys_munmap(p: *void, len: i64) i64 {
     if OS_MACOS { return syscall(0x2000049, p, len); }
+    if ARCH_AARCH64 { return syscall(215, p, len); }
     return syscall(11, p, len);
 }
 
@@ -460,6 +469,10 @@ fn read_line(buf: *u8, cap: i64) i64 {
 // free slot, and poison bytes in freed blocks. Each is checked, so damage to
 // it is reported instead of trusted.
 //
+// The heap's pages are 4 KiB everywhere; the kernel's may be 16 or 64 KiB.
+// Everything the heap asks of the kernel covers whole kernel pages, and is
+// checked to ("heap: system calls").
+//
 // What it catches, and what it does not, is in docs/heap.md: this is allocator
 // hardening, not memory safety. Raw pointers stay raw.
 
@@ -504,6 +517,9 @@ struct HeapStats {
     zero_skipped: i64,    // bytes alloc_zeroed did not have to clear
     mode: i64,            // HEAP_* flags in effect
     kernel_secret: bool,  // the per-process secret came from the kernel (false: weak fallback)
+    page: i64,            // the kernel's page size: every request to the kernel covers whole pages of it
+    kernel_page: i64,     // the same, unless heap_set_page or MG_HEAP_PAGE simulates bigger pages than the kernel's
+    misaligned: i64,      // requests to the kernel refused because they were not whole pages (a heap bug: always 0)
     front: HeapBin,       // per-class front caches; hits: allocations served
     partial: HeapBin,     // slabs with some free slots; hits: chosen as a class's current slab
     full: HeapBin,        // slabs without free slots; hits: slabs that filled up
@@ -534,7 +550,7 @@ struct HeapClassStats {
 
 // ---------------------------------------------------------------- heap: constants
 
-const RB_PAGE = 4096;
+const RB_PAGE = 4096;                   // the heap's own page, whatever the kernel's (rb.os_page) is
 const RB_PAGE_SHIFT = 12;
 const RB_CHUNK_SHIFT = 22;
 const RB_CHUNK = 1 << 22;               // 4 MiB, aligned to its size
@@ -572,6 +588,7 @@ const RB_GUARD_MAX = 1024;              // huge mappings with guard pages (3 ker
 const RB_NCOND = 64;                    // condemned blocks remembered by address (more are counted)
 const RB_CHECK_SLACK = 1024;            // strict mode: heap_check at least 1024 operations apart
 const RB_MODE_SET = 0x100;              // rb_mode_req: heap_set_mode was called
+const RB_PAGE_REQ = 16;                 // rb_mode_req >> 16: the page size heap_set_page asked for (0: none)
 
 // Feature switches for the bins that exist to save time or memory: set one to
 // false to measure what it buys (docs/heap.md, "Costs"). The safety bins
@@ -726,6 +743,11 @@ struct Ribbon {
     qcap: i64,
     qmaxb: i64,
     ops: i64,              // strict mode: operations since the last heap_check
+    // the kernel's pages ("heap: system calls")
+    os_page: i64,          // every request to the kernel covers whole pages of this size
+    os_pages: i64,         // the same in RB_PAGE units
+    kpage: i64,            // the kernel's real page size (smaller than os_page when bigger pages are simulated)
+    misaligned: i64,       // requests refused by rb_aligned
     // results passed out of the inner functions
     took_fresh: bool,
     got_zero: bool,
@@ -812,17 +834,92 @@ struct Ribbon {
 }
 
 var rb: *Ribbon;           // null until the first allocation
-var rb_mode_req: i64;      // heap_set_mode's choice, with RB_MODE_SET
+var rb_mode_req: i64;      // heap_set_mode's choice, with RB_MODE_SET; heap_set_page's << RB_PAGE_REQ
 
 // The entry stub stores its stack pointer here (the compiler does so only when
-// this variable is used): [0] is argc, then argv, a null, the environment.
+// this variable is used): [0] is argc, then argv, a null, the environment, a
+// null, and on Linux the auxiliary vector.
 var rt_entry_sp: *i64;
 
 // ---------------------------------------------------------------- heap: system calls
+//
+// The heap's own page is 4 KiB (RB_PAGE) on every system: slabs and page runs
+// are made of those. The kernel's page may be bigger: 16 KiB for arm64
+// programs on macOS and on some Linux systems (Raspberry Pi 5, Asahi), 64 KiB
+// on others. A request about memory the heap already has (munmap, mprotect,
+// madvise, mmap over it) must cover whole kernel pages: Linux and xnu refuse a
+// start that is not aligned to one, and round a length up to whole pages,
+// which would reach into the neighbouring memory (madvise would zero a block in
+// use). rb.os_page is the kernel's page size: from the auxiliary vector on
+// Linux (AT_PAGESZ), 16 KiB for arm64 and 4 KiB for x86-64 on macOS (which
+// has no auxiliary vector). Every request is checked against it before it is
+// made (rb_aligned), so a mistake is refused instead of corrupting memory.
+//
+// Bigger pages can be tried on a machine with small ones: heap_set_page or
+// MG_HEAP_PAGE makes os_page bigger than the kernel's real page (rb.kpage).
+// The heap then aligns everything it asks for to os_page, rb_mmap gives it
+// mappings aligned to os_page as such a kernel would, and a request that is
+// not aligned is reported in every mode, so tests show it.
 
-// mmap of anonymous private memory; with `fixed`, it replaces whatever is at
-// `addr` (which is how pages are handed back on macOS). Null on failure.
-fn rb_mmap(addr: *u8, len: i64, prot: i64, fixed: bool) *u8 {
+// The kernel's page size (above). AT_PAGESZ is type 6 in the (type, value)
+// pairs after the environment; a value that is not a power of two from 4 KiB
+// to 4 MiB is ignored (there is no such kernel).
+fn rb_kernel_page() i64 {
+    if OS_MACOS {
+        if ARCH_AARCH64 { return 16384; }
+        return RB_PAGE;
+    }
+    var v = rt_entry_sp;
+    if v == null { return RB_PAGE; }
+    v = v + v[0] + 2;                   // the environment
+    while v[0] != 0 { v = v + 1; }
+    v = v + 1;                          // the auxiliary vector, ended by type 0
+    while v[0] != 0 {
+        if v[0] == 6 {
+            let n = v[1];
+            if n > RB_PAGE && n <= RB_CHUNK && n & (n - 1) == 0 { return n; }
+            return RB_PAGE;
+        }
+        v = v + 2;
+    }
+    return RB_PAGE;
+}
+
+// Can the heap work with pages of `size` bytes on a kernel whose pages are
+// `kpage` bytes? A power of two, a multiple of the kernel's, at most a chunk.
+fn rb_page_ok(size: i64, kpage: i64) bool {
+    return size >= kpage && size <= RB_CHUNK && size & (size - 1) == 0;
+}
+
+fn rb_round_page(n: i64) i64 { return (n + rb.os_page - 1) & ~(rb.os_page - 1); }
+
+// The first page (an RB_PAGE index in a chunk) at or after page i, and at or
+// before it, where a kernel page starts. With 4 KiB kernel pages, i itself.
+fn rb_kp_up(i: i64) i64 { return (i + rb.os_pages - 1) & ~(rb.os_pages - 1); }
+fn rb_kp_down(i: i64) i64 { return i & ~(rb.os_pages - 1); }
+
+// Is [p, p + len) whole kernel pages? A request that is not is a bug in the
+// heap: it is not made, and it is counted (heap_stats().misaligned); strict
+// and paranoid modes report it as a heap error, and so does every mode when
+// bigger pages are simulated (heap_set_page, MG_HEAP_PAGE).
+fn rb_aligned(p: *u8, len: i64, op: *u8) bool {
+    if ((p as i64) | len) & (rb.os_page - 1) == 0 && len > 0 { return true; }
+    rb.misaligned += 1;
+    if rb.checks || rb.os_page > rb.kpage {
+        rb_err_begin();
+        rt_msg_str(op);
+        rt_msg_str(" of a range that is not whole pages of the kernel's (");
+        rt_msg_int(rb.os_page);
+        rt_msg_str(" bytes) was refused (a bug in the heap)");
+        rb_err_end(null);
+    }
+    return false;
+}
+
+// The system calls themselves, unchecked. mmap of anonymous private memory;
+// with `fixed`, it replaces whatever is at `addr` (which is how pages are
+// handed back on macOS). Null on failure.
+fn rb_sys_mmap(addr: *u8, len: i64, prot: i64, fixed: bool) *u8 {
     var r: i64;
     if OS_MACOS {
         var fl = 0x1002;                // MAP_ANON | MAP_PRIVATE
@@ -831,19 +928,42 @@ fn rb_mmap(addr: *u8, len: i64, prot: i64, fixed: bool) *u8 {
     } else {
         var fl = 0x22;                  // MAP_PRIVATE | MAP_ANONYMOUS
         if fixed { fl |= 0x10; }
-        r = syscall(9, addr, len, prot, fl, -1, 0);
+        if ARCH_AARCH64 { r = syscall(222, addr, len, prot, fl, -1, 0); }
+        else { r = syscall(9, addr, len, prot, fl, -1, 0); }
     }
     if r < 0 && r > -4096 { return null; }
     return r as *u8;
 }
 
+fn rb_sys_munmap(p: *u8, len: i64) {
+    if OS_MACOS { syscall(0x2000049, p, len); } else if ARCH_AARCH64 { syscall(215, p, len); } else { syscall(11, p, len); }
+}
+
+// mmap, checked: `len` whole pages, and with `fixed`, `addr` aligned to one.
+// With simulated bigger pages, a new mapping is aligned to them (by mapping
+// more and cutting off the ends), as a kernel with such pages would give it.
+fn rb_mmap(addr: *u8, len: i64, prot: i64, fixed: bool) *u8 {
+    if !rb_aligned(addr, len, "mmap") { return null; }
+    if fixed || rb.os_page == rb.kpage { return rb_sys_mmap(addr, len, prot, fixed); }
+    let extra = rb.os_page - rb.kpage;
+    let raw = rb_sys_mmap(null, len + extra, prot, false);
+    if raw == null { return null; }
+    let p = (((raw as u64) + ((rb.os_page - 1) as u64)) & ~((rb.os_page - 1) as u64)) as *u8;
+    if p > raw { rb_sys_munmap(raw, p - raw); }
+    if raw + extra > p { rb_sys_munmap(p + len, (raw + extra) - p); }
+    return p;
+}
+
 fn rb_munmap(p: *u8, len: i64) {
-    if OS_MACOS { syscall(0x2000049, p, len); } else { syscall(11, p, len); }
+    if !rb_aligned(p, len, "munmap") { return; }
+    rb_sys_munmap(p, len);
     rb.munmaps += 1;
 }
 
 fn rb_mprotect(p: *u8, len: i64, prot: i64) bool {
+    if !rb_aligned(p, len, "mprotect") { return false; }
     if OS_MACOS { return syscall(0x200004a, p, len, prot) == 0; }
+    if ARCH_AARCH64 { return syscall(226, p, len, prot) == 0; }
     return syscall(10, p, len, prot) == 0;
 }
 
@@ -853,12 +973,15 @@ fn rb_note_mapped(len: i64) {
     if rb.mapped > rb.peak { rb.peak = rb.mapped; }
 }
 
-// Fresh, zeroed, readable and writable memory for metadata; panics when there is none.
+// Fresh, zeroed, readable and writable memory for metadata (`len` rounded up
+// to whole kernel pages, which rb_round_page gives callers that unmap it
+// later); panics when there is none.
 fn rb_map_meta(len: i64) *u8 {
-    let p = rb_mmap(null, len, 3, false);
+    let n = rb_round_page(len);
+    let p = rb_mmap(null, n, 3, false);
     if p == null { panic("out of memory"); }
-    rb_note_mapped(len);
-    rb.meta += len;
+    rb_note_mapped(n);
+    rb.meta += n;
     return p;
 }
 
@@ -868,21 +991,18 @@ fn rb_unmap(p: *u8, len: i64) {
 }
 
 // Map `len` bytes (a multiple of 4 MiB) aligned to 4 MiB: map 4 MiB more and
-// cut off the misaligned ends. Not counted in the statistics (how many cuts
-// are needed depends on where the kernel put the mapping, and the counts are
-// meant to be the same on every run); null on failure.
+// cut off the misaligned ends (whole kernel pages: the mapping starts at a
+// kernel page and 4 MiB is a multiple of one). The cuts are not counted in the
+// statistics (how many are needed depends on where the kernel put the
+// mapping, and the counts are meant to be the same on every run); null on
+// failure.
 fn rb_map_aligned(len: i64, prot: i64) *u8 {
     let raw = rb_mmap(null, len + RB_CHUNK, prot, false);
     if raw == null { return null; }
     let base = (((raw as u64) + (RB_CHUNK - 1)) & ~((RB_CHUNK - 1) as u64)) as *u8;
     let lead = base - raw;
-    if OS_MACOS {
-        if lead > 0 { syscall(0x2000049, raw, lead); }
-        syscall(0x2000049, base + len, RB_CHUNK - lead);
-    } else {
-        if lead > 0 { syscall(11, raw, lead); }
-        syscall(11, base + len, RB_CHUNK - lead);
-    }
+    if lead > 0 && rb_aligned(raw, lead, "munmap") { rb_sys_munmap(raw, lead); }
+    if rb_aligned(base + len, RB_CHUNK - lead, "munmap") { rb_sys_munmap(base + len, RB_CHUNK - lead); }
     return base;
 }
 
@@ -891,20 +1011,26 @@ fn rb_map_aligned(len: i64, prot: i64) *u8 {
 // anonymous memory frees the pages at once and guarantees zeros after.
 // macOS: its MADV_DONTNEED and MADV_FREE may keep the contents, so the range
 // is replaced by a new anonymous mapping (mmap MAP_FIXED), which does both.
+// Either call works on whole kernel pages, so the range must be whole pages
+// (rb_purge hands back only the kernel pages that lie wholly in a free run).
 // tests/cases/heap_decommit.mg checks both systems with mincore.
 fn rb_decommit(p: *u8, len: i64) bool {
+    if !rb_aligned(p, len, "decommit") { return false; }
     var ok: bool;
-    if OS_MACOS { ok = rb_mmap(p, len, 3, true) == p; } else { ok = syscall(28, p, len, 4) == 0; }
+    if OS_MACOS { ok = rb_sys_mmap(p, len, 3, true) == p; }
+    else if ARCH_AARCH64 { ok = syscall(233, p, len, 4) == 0; }
+    else { ok = syscall(28, p, len, 4) == 0; }
     if ok { rb.decommits += 1; }
     return ok;
 }
 
-// Random bytes from the kernel: getrandom on Linux (syscall 318 with
+// Random bytes from the kernel: getrandom on Linux (syscall 318, aarch64 278, with
 // GRND_NONBLOCK, so a process started before the kernel's pool is seeded gets
 // the fallback instead of waiting), getentropy on macOS (SYS_getentropy = 500
 // in <sys/syscall.h>; at most 256 bytes; returns 0).
 fn rb_entropy(buf: *u8, n: i64) bool {
     if OS_MACOS { return syscall(0x20001f4, buf, n) == 0; }
+    if ARCH_AARCH64 { return syscall(278, buf, n, 1) == n; }
     return syscall(318, buf, n, 1) == n;
 }
 
@@ -1017,8 +1143,9 @@ fn rb_pool_take(pool: *RbPool) *u8 {
         return r;
     }
     if pool.end - pool.cur < pool.size {
-        pool.cur = rb_map_meta(65536);
-        pool.end = pool.cur + 65536;
+        let n = rb_round_page(65536);
+        pool.cur = rb_map_meta(n);
+        pool.end = pool.cur + n;
     }
     let q = pool.cur;
     pool.cur += pool.size;
@@ -1181,8 +1308,56 @@ fn rb_err_internal(what: *u8) {
 // A call here wins over the MG_HEAP environment variable.
 fn heap_set_mode(mode: i64) bool {
     if rb != null { return false; }
-    rb_mode_req = (mode & 0xff) | RB_MODE_SET;
+    rb_mode_req = (rb_mode_req & ~0x1ff) | (mode & 0xff) | RB_MODE_SET;
     return true;
+}
+
+// A test hook: make the heap treat the kernel's pages as `size` bytes, to try
+// on a machine with 4 KiB pages what a kernel with 16 KiB or 64 KiB pages
+// requires (docs/heap.md, "Page sizes"). `size` must be a power of two, at
+// least the kernel's page size and at most 4 MiB. Before the first allocation
+// only; returns false if it is too late or `size` is not allowed. A call here
+// wins over the MG_HEAP_PAGE environment variable.
+fn heap_set_page(size: i64) bool {
+    if rb != null || !rb_page_ok(size, rb_kernel_page()) { return false; }
+    rb_mode_req = (rb_mode_req & 0x1ff) | (size << RB_PAGE_REQ);
+    return true;
+}
+
+// MG_HEAP_PAGE=N: the same as heap_set_page(N); N in bytes, or with k for KiB
+// (16k, 64k). Returns 0 if the variable is not set or N is not allowed (with a
+// warning).
+fn rb_env_page(kpage: i64) i64 {
+    let sp = rt_entry_sp;
+    if sp == null { return 0; }
+    let env = (sp + sp[0] + 2) as **u8;
+    var i = 0;
+    while env[i] != null {
+        let e = env[i];
+        i += 1;
+        if !mem_eq(e, "MG_HEAP_PAGE=", 13) { continue; }
+        var v = 0;
+        var k = 13;
+        while e[k] >= '0' && e[k] <= '9' && v <= RB_CHUNK {
+            v = v * 10 + (e[k] - '0') as i64;
+            k += 1;
+        }
+        if e[k] == 'k' || e[k] == 'K' {
+            v *= 1024;
+            k += 1;
+        }
+        if e[k] == 0 && rb_page_ok(v, kpage) { return v; }
+        rt_msg_len = 0;
+        rt_msg_str("heap: MG_HEAP_PAGE=");
+        rt_msg_str(e + 13);
+        rt_msg_str(" ignored (it must be a power of two from the kernel's page size, ");
+        rt_msg_int(kpage);
+        rt_msg_str(", to 4194304; 16k and 64k work too)\n");
+        flush();
+        sys_write(STDERR, &rt_msg, rt_msg_len);
+        return 0;
+    }
+    return 0;
 }
 
 // MG_HEAP=word,word,...: fast, strict, paranoid, continue
@@ -1217,11 +1392,19 @@ fn rb_read_env() {
 }
 
 fn rb_init() {
-    // the allocator's own state, in a mapping of its own
-    let len = (sizeof(Ribbon) + RB_PAGE - 1) & ~(RB_PAGE - 1);
-    let st = rb_mmap(null, len, 3, false);
+    // the kernel's page size, or a bigger one to simulate
+    let kpage = rb_kernel_page();
+    var page = rb_mode_req >> RB_PAGE_REQ;
+    if page == 0 { page = rb_env_page(kpage); }
+    if page < kpage { page = kpage; }
+    // the allocator's own state, in a mapping of its own (never unmapped)
+    let len = (sizeof(Ribbon) + page - 1) & ~(page - 1);
+    let st = rb_sys_mmap(null, len, 3, false);
     if st == null { panic("out of memory"); }
     rb = st as *Ribbon;
+    rb.os_page = page;
+    rb.os_pages = page >> RB_PAGE_SHIFT;
+    rb.kpage = kpage;
     rb_note_mapped(len);
     rb.meta = len;
 
@@ -1240,7 +1423,7 @@ fn rb_init() {
         // id. Much weaker: heap_stats().kernel_secret is false and heap_dump says so.
         rb.weak_secret = true;
         var pid: i64;
-        if OS_MACOS { pid = syscall(0x2000014); } else { pid = syscall(39); }
+        if OS_MACOS { pid = syscall(0x2000014); } else if ARCH_AARCH64 { pid = syscall(172); } else { pid = syscall(39); }
         seed[0] = (&seed[0] as u64) ^ ((rb as u64) << 7);
         seed[1] = (rt_entry_sp as u64) ^ (pid as u64);
         seed[2] = (&rb_mode_req as u64) * 0x9e3779b97f4a7c15;
@@ -1494,7 +1677,7 @@ fn rb_chunk_new() {
     let base = rb_map_aligned(RB_CHUNK, 3);
     if base == null { panic("out of memory"); }
     rb_note_mapped(RB_CHUNK);
-    let meta_len = (sizeof(RbChunk) + RB_PAGE - 1) & ~(RB_PAGE - 1);
+    let meta_len = rb_round_page(sizeof(RbChunk));
     let ch = rb_map_meta(meta_len) as *RbChunk;
     ch.kind = RB_META_CHUNK;
     ch.base = base;
@@ -1526,17 +1709,28 @@ fn rb_chunk_release(ch: *RbChunk) {
     rb.nchunks -= 1;
     rb.empty_chunks -= 1;
     rb_unmap(ch.base, RB_CHUNK);
-    let meta_len = (sizeof(RbChunk) + RB_PAGE - 1) & ~(RB_PAGE - 1);
+    let meta_len = rb_round_page(sizeof(RbChunk));
     rb.meta -= meta_len;
     rb_unmap(ch as *u8, meta_len);
 }
 
 // A free, coalesced run goes into the run bins if any of its pages may hold
-// memory, otherwise into the decommitted bins. Bins are exact page counts
-// (1 to 1024) with a bitmap of the non-empty ones, so best fit is a few word scans.
+// memory that can be handed back, otherwise into the decommitted bins. Bins
+// are exact page counts (1 to 1024) with a bitmap of the non-empty ones, so
+// best fit is a few word scans.
+//
+// Only the kernel pages that lie wholly in the run can be handed back (its
+// interior, rb_kp_up to rb_kp_down): with kernel pages bigger than 4 KiB, the
+// first and last pages of a run may share a kernel page with a neighbour in
+// use (free neighbours are always merged with it), and stay as they are until
+// that neighbour is freed too. With 4 KiB kernel pages the interior is the
+// whole run.
 fn rb_bin_insert(r: *RbRun) {
     let n = r.npages;
-    if rb_bits_any(&r.chunk.dirty[0], rb_page_index(r), n) {
+    let s = rb_page_index(r);
+    let a = rb_kp_up(s);
+    let e = rb_kp_down(s + n);
+    if a < e && rb_bits_any(&r.chunk.dirty[0], a, e - a) {
         rb_list_push(&rb.dirty_bins[n], r, RB_L_DIRTY);
         rb.dirty_mask[n >> 6] |= (1 as u64) << (n & 63);
         rb.dirty_pages += n;
@@ -1634,7 +1828,10 @@ fn rb_decay() {
     rb.dirty_low = rb.dirty_pages;
 }
 
-// Decommit free runs, largest first, until at most `keep` dirty free pages remain.
+// Decommit free runs, largest first, until at most `keep` dirty free pages
+// remain. Each run's interior (the kernel pages wholly inside it, which
+// rb_bin_insert made sure has dirty pages) is handed back, and only those
+// pages become known to be zero; the run then goes to the decommitted bins.
 fn rb_purge(keep: i64) {
     var b = RB_CHUNK_PAGES;
     while rb.dirty_pages > keep && b > 0 {
@@ -1644,8 +1841,11 @@ fn rb_purge(keep: i64) {
             continue;
         }
         rb_bin_remove(r);
-        if rb_decommit(r.start, r.npages * RB_PAGE) {
-            rb_bits_set(&r.chunk.dirty[0], rb_page_index(r), r.npages, false);
+        let s = rb_page_index(r);
+        let a = rb_kp_up(s);
+        let e = rb_kp_down(s + r.npages);
+        if rb_decommit(r.start + (a - s) * RB_PAGE, (e - a) * RB_PAGE) {
+            rb_bits_set(&r.chunk.dirty[0], a, e - a, false);
             rb_bin_insert(r);
         } else {
             rb_bin_insert(r);
@@ -2043,15 +2243,17 @@ fn rb_alloc_large(size: i64, zero: bool) *u8 {
 // with the data starting one page after a 4 MiB boundary, so that the block
 // owns its address-map entries. The block is placed at the end of the data
 // pages, so a linear overflow of more than the (at most 23) slack bytes runs
-// into the trailing guard page and faults at once.
+// into the trailing guard page and faults at once. These pages are the
+// kernel's (rb.os_page): the guards and the data must be whole kernel pages.
 //
 // Each guarded block costs three kernel mappings (Linux allows 65530 per
 // process by default): after RB_GUARD_MAX of them, new huge blocks get a
 // single mapping without guards (heap_stats().guarded counts the others).
 fn rb_alloc_huge(size: i64, zero: bool) *u8 {
     if size > (1 << 46) { panic("out of memory"); }
+    let pg = rb.os_page;
     let total = (size + RB_CANARY + 15) & ~15;
-    let data_len = (total + RB_PAGE - 1) & ~(RB_PAGE - 1);
+    let data_len = (total + pg - 1) & ~(pg - 1);
     var h: *RbHuge = null;
     var fresh = false;
     if RB_USE_RETAIN {
@@ -2087,17 +2289,17 @@ fn rb_alloc_huge(size: i64, zero: bool) *u8 {
         h.data_len = data_len;
         if rb.guarded < RB_GUARD_MAX {
             // reserve inaccessible address space, then open the data pages in it
-            let reg_len = (data_len + 2 * RB_PAGE + RB_CHUNK - 1) & ~(RB_CHUNK - 1);
+            let reg_len = (data_len + 2 * pg + RB_CHUNK - 1) & ~(RB_CHUNK - 1);
             let map_len = reg_len + RB_CHUNK;
             let map = rb_mmap(null, map_len, 0, false);
             if map == null { panic("out of memory"); }
             let base = (((map as u64) + (RB_CHUNK - 1)) & ~((RB_CHUNK - 1) as u64)) as *u8;
-            if !rb_mprotect(base + RB_PAGE, data_len, 3) { panic("out of memory"); }
+            if !rb_mprotect(base + pg, data_len, 3) { panic("out of memory"); }
             h.map = map;
             h.map_len = map_len;
             h.base = base;
             h.reg_len = reg_len;
-            h.data = base + RB_PAGE;
+            h.data = base + pg;
             h.guarded = true;
             rb.guarded += 1;
             rb.reserved += map_len - data_len;
@@ -2516,6 +2718,41 @@ fn heap_class_size(cls: i64) i64 {
     return rb.cls[cls].size;
 }
 
+// How many of the bits s .. s+n-1 of `words` are 1?
+fn rb_bits_count(words: *u64, s: i64, n: i64) i64 {
+    var c = 0;
+    for i in s..s + n {
+        if (words[i >> 6] >> (i & 63)) & 1 != 0 { c += 1; }
+    }
+    return c;
+}
+
+// Bytes of free chunk pages that hold no memory: the decommitted runs, less
+// the pages of theirs that may still hold some. Those are only ever at their
+// ends, in a kernel page shared with a neighbour in use (rb_bin_insert), so
+// with 4 KiB kernel pages there are none.
+fn rb_clean_bytes() i64 {
+    var held = 0;
+    if rb.os_pages > 1 {
+        for w in 0..17 {
+            var bits = rb.clean_mask[w];
+            while bits != 0 {
+                var r = rb.clean_bins[w * 64 + rb_ctz(bits)].head;
+                bits &= bits - 1;
+                while r != null {
+                    let s = rb_page_index(r);
+                    let a = rb_kp_up(s);
+                    let e = rb_kp_down(s + r.npages);
+                    if a >= e { held += rb_bits_count(&r.chunk.dirty[0], s, r.npages); }
+                    else { held += rb_bits_count(&r.chunk.dirty[0], s, a - s) + rb_bits_count(&r.chunk.dirty[0], e, s + r.npages - e); }
+                    r = r.next;
+                }
+            }
+        }
+    }
+    return (rb.clean_pages - held) * RB_PAGE;
+}
+
 fn rb_zero_slots(r: *RbRun) i64 {
     if r == null || !r.zero || r.tiny { return 0; }
     return r.nslots - r.fresh;
@@ -2565,7 +2802,7 @@ fn heap_stats() HeapStats {
     s.metadata = rb.meta;
     s.reserved = rb.reserved;
     s.peak_mapped = rb.peak;
-    s.clean = rb.clean_pages * RB_PAGE;
+    s.clean = rb_clean_bytes();
     let backed = s.mapped - s.metadata - s.clean;
     if backed > 0 { s.fragmentation = (backed - s.in_use) * 100 / backed; }
     s.allocs = rb.allocs;
@@ -2584,6 +2821,9 @@ fn heap_stats() HeapStats {
     s.zero_skipped = rb.zeroed_bytes;
     s.mode = rb.mode;
     s.kernel_secret = !rb.weak_secret;
+    s.page = rb.os_page;
+    s.kernel_page = rb.kpage;
+    s.misaligned = rb.misaligned;
     s.front = HeapBin { count: rb.fc_total, bytes: rb.fc_bytes, hits: rb.h_front };
     for i in 0..RB_NSLAB {
         let c = &rb.cls[i];
@@ -2628,7 +2868,7 @@ fn heap_stats() HeapStats {
 // retained huge blocks. Returns the number of bytes no longer backed by memory.
 fn heap_trim() i64 {
     if rb == null { return 0; }
-    let before = rb.mapped - rb.clean_pages * RB_PAGE;
+    let before = rb.mapped - rb_clean_bytes();
     while rb.qn > 0 { rb_evict(); }
     for i in 0..RB_NSLAB {
         let c = &rb.cls[i];
@@ -2671,7 +2911,7 @@ fn heap_trim() i64 {
         rb.retained_bytes -= h.data_len;
         rb_huge_unmap(h);
     }
-    return before - (rb.mapped - rb.clean_pages * RB_PAGE);
+    return before - (rb.mapped - rb_clean_bytes());
 }
 
 // ---------------------------------------------------------------- heap: heap_check
@@ -2784,6 +3024,12 @@ fn heap_check() i64 {
             if r.kind == RB_RUN_FREE {
                 if ch.page[i + r.npages - 1] != r { rb_ck_fail("a free run's last page does not point to it"); }
                 if r.where == RB_L_DIRTY { dirty += r.npages; } else if r.where == RB_L_CLEAN { clean += r.npages; } else { rb_ck_fail("a free run is in no bin"); }
+                // in the run bins exactly when it has memory that can be handed back (rb_bin_insert)
+                let a = rb_kp_up(i);
+                let e = rb_kp_down(i + r.npages);
+                if (a < e && rb_bits_any(&ch.dirty[0], a, e - a)) != (r.where == RB_L_DIRTY) {
+                    rb_ck_fail("a free run is in the wrong kind of bin (with or without memory)");
+                }
             } else if r.kind == RB_RUN_SLAB {
                 nslabs += 1;
                 rb_check_slab(r, "heap_check");
@@ -2873,27 +3119,29 @@ fn heap_check() i64 {
         }
     }
     if nfc != rb.fc_total || fcb != rb.fc_bytes { rb_ck_fail("the front-cache counts are wrong"); }
-    // huge blocks
+    // huge blocks: their data (between the guards) is whole kernel pages
     var h = rb.huge_live.head;
     while h != null {
         live += 1;
         let end = h.data + h.data_len;
+        if ((h.data as i64) | h.data_len) & (rb.os_page - 1) != 0 { rb_ck_fail("a huge block is not whole kernel pages"); }
         if *((end - 8) as *u64) != rb_mac(h.user, h.size) || !rb_canary_fill_ok(h.user, h.size, end) {
             rb.ck_problems += 1;
             rb_err_overflow(h.size, 0, h.size, "heap_check");
         }
         h = h.next;
     }
-    if !rb.strict {
-        h = rb.retained.head;
-        while h != null {
+    h = rb.retained.head;
+    while h != null {
+        if ((h.data as i64) | h.data_len) & (rb.os_page - 1) != 0 { rb_ck_fail("a huge block is not whole kernel pages"); }
+        if !rb.strict {
             let bad = rb_poison_bad(h.user, 0, rb_min(RB_POISON_FAST, h.size + RB_CANARY));
             if bad >= 0 {
                 rb.ck_problems += 1;
                 rb_err_uaf(0, h.size, bad, "heap_check");
             }
-            h = h.next;
         }
+        h = h.next;
     }
     if live + rb.ck_live != rb.live { rb_ck_fail("the count of live blocks is wrong"); }
     rb.checking = false;
@@ -2939,6 +3187,11 @@ fn heap_dump() {
     if rb.paranoid { print("paranoid"); } else if rb.strict { print("strict"); } else { print("fast"); }
     if rb.cont { print(", continue on error"); }
     if rb.weak_secret { print(", WEAK SECRET (no kernel randomness)"); }
+    if rb.os_page != RB_PAGE {
+        print(", ", rb.os_page >> 10, " KiB kernel pages");
+        if rb.os_page > rb.kpage { print(" (simulated)"); }
+    }
+    if rb.misaligned > 0 { print(", ", rb.misaligned, " MISALIGNED KERNEL REQUESTS REFUSED"); }
     println("");
     print("  in use ");
     rb_dump_bytes(s.in_use);
@@ -3024,3 +3277,5 @@ fn heap_dump() {
         k += 1;
     }
 }
+
+import "std/fmt";

@@ -4,7 +4,7 @@
 # documents must resolve. The rules for marking up examples are at the top of
 # tests/check_docs.py.
 #
-#   tests/check_docs.sh                  all of docs/, CONTRIBUTING.md, CHANGELOG.md, editors/
+#   tests/check_docs.sh                  README.md, ROADMAP.md, all of docs/, CONTRIBUTING.md, CHANGELOG.md, editors/
 #   tests/check_docs.sh docs/tutorial.md just one file
 #   LINKS_ONLY=1 tests/check_docs.sh     only the links (no compiler needed)
 cd "$(dirname "$0")/.." || exit 1

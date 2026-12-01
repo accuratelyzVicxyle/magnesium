@@ -1,0 +1,5 @@
+tests/errors/generic_op.mg:3:10: error: `bool` values can only be compared with `==` and `!=`
+    3 |     if a > b { return a; }
+      |          ^
+      = note: in `max[bool]`, instantiated at tests/errors/generic_op.mg:6:32
+      = note: in `pick[bool]`, instantiated at tests/errors/generic_op.mg:9:17

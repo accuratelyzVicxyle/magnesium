@@ -1,0 +1,61 @@
+# Build the browser playground (playground/, docs/playground.md) and publish it with GitHub
+# Pages on every push to main. One-time setup in the repository: Settings > Pages > Source:
+# "GitHub Actions". The site is then at https://<owner>.github.io/<repo>/.
+#
+# scripts/build-playground.sh downloads the pinned wasi-sdk (checked against its SHA-256)
+# into build/wasi-sdk/, which is cached between runs.
+name: Playground
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["playground/**", "src/**", "lib/**", "examples/**", "scripts/build-playground.sh", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: build/wasi-sdk
+          key: wasi-sdk-34-${{ runner.os }}-${{ runner.arch }}
+      - name: Build the native compiler (the tests compare against it)
+        run: make
+      - name: Build the playground
+        run: scripts/build-playground.sh
+      - name: Test the WebAssembly compiler (byte-identical to native), links, listing, file parser
+        run: node playground/test/run.mjs
+      - name: Test the page in headless Chrome
+        # the runner image has Google Chrome; a failure here is reported but does not stop the deploy
+        continue-on-error: true
+        run: node playground/test/browser.mjs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/playground
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

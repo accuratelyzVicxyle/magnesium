@@ -55,7 +55,7 @@ def default_files():
     out = []
     for base, _, files in os.walk(os.path.join(ROOT, "docs")):
         out += [os.path.join(base, f) for f in files if f.endswith(".md")]
-    for f in ["CONTRIBUTING.md", "CHANGELOG.md", os.path.join("editors", "README.md"),
+    for f in ["README.md", "ROADMAP.md", "CONTRIBUTING.md", "CHANGELOG.md", os.path.join("editors", "README.md"),
               os.path.join("editors", "vscode", "README.md")]:
         if os.path.exists(os.path.join(ROOT, f)):
             out.append(os.path.join(ROOT, f))

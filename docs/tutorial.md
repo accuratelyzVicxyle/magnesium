@@ -16,16 +16,17 @@ You should be comfortable with a terminal and have seen at least one C-like lang
 8. [Bounds checks and `assert`](#8-bounds-checks-and-assert)
 9. [Structs, methods and enums](#9-structs-methods-and-enums)
 10. [Pointers and memory](#10-pointers-and-memory)
-11. [Strings](#11-strings)
-12. [Reading input](#12-reading-input)
-13. [Command-line arguments and exit codes](#13-command-line-arguments-and-exit-codes)
-14. [Files](#14-files)
-15. [Splitting a program into files](#15-splitting-a-program-into-files)
-16. [System calls](#16-system-calls)
-17. [Debugging with `-g`](#17-debugging-with--g)
-18. [Looking at the assembly](#18-looking-at-the-assembly)
-19. [Cross-compiling](#19-cross-compiling)
-20. [Where to go next](#20-where-to-go-next)
+11. [Generic code](#11-generic-code)
+12. [Strings](#12-strings)
+13. [Reading input](#13-reading-input)
+14. [Command-line arguments and exit codes](#14-command-line-arguments-and-exit-codes)
+15. [Files](#15-files)
+16. [Splitting a program into files](#16-splitting-a-program-into-files)
+17. [System calls](#17-system-calls)
+18. [Debugging with `-g`](#18-debugging-with--g)
+19. [Looking at the assembly](#19-looking-at-the-assembly)
+20. [Cross-compiling](#20-cross-compiling)
+21. [Where to go next](#21-where-to-go-next)
 
 ## 1. Installing
 
@@ -38,7 +39,7 @@ make
 ./magnesium version
 ```
 
-The last line prints `magnesium 0.2.0`. The compiler is the single file `./magnesium`; it finds its standard library in `lib/` next to itself.
+The last line prints `magnesium 0.3.0`. The compiler is the single file `./magnesium`; it finds its standard library in `lib/` next to itself.
 
 To run the test suite:
 
@@ -98,6 +99,18 @@ A few things to notice already:
 - `fn main()` is where the program starts. It can return nothing (exit code 0) or an integer exit code.
 - Statements end with `;`. Blocks use `{ }`. Comments are `// ...` and `/* ... */`.
 - `println` prints any mix of strings, numbers and booleans, then a newline. `print` does the same without the newline.
+- `printfln` prints a format string with `{}` placeholders filled in: `printfln("{} + {} = {}", a, b, a + b)`. [Section 3](#3-variables-and-types) shows more.
+
+If the program has mistakes, the compiler lists them all (up to 20) instead of stopping at the first, each with the line and a caret under the spot, and suggests the right name when one is misspelled:
+
+```text
+hello.mg:2:5: error: undefined function `prinln`
+    2 |     prinln("Hello, world!");
+      |     ^
+      = help: did you mean `println`?
+```
+
+`magnesium check hello.mg` reports the errors without building anything.
 
 ## 3. Variables and types
 
@@ -119,6 +132,28 @@ Magnesium 2026 4 2.5 true
 ```
 
 `let` makes a binding you cannot change; `var` makes one you can. Use `let` unless you need `var`.
+
+For output laid out in columns, `printfln` (and `printf`, without the newline) takes a format string. **The placeholders are `{}`, not C's `%d`**, and they work for every type; what goes after a colon says how to lay the value out:
+
+```rust
+fn main() {
+    let name = "Magnesium";
+    let year = 2026;
+    printfln("{} was released in {}", name, year);
+    printfln("[{:12}] [{:>12}] [{:^12}]", name, name, name);
+    printfln("{:05} {:x} {:#b} {:+}", 42, 255, 5, 7);
+    printfln("{:.2} {:8.3}|", 3.14159, 2.0 / 3.0);
+}
+```
+
+```text
+Magnesium was released in 2026
+[Magnesium   ] [   Magnesium] [ Magnesium  ]
+00042 ff 0b101 +7
+3.14    0.667|
+```
+
+`{:12}` pads to 12 characters, `<`, `>` and `^` choose left, right or centre, `0` pads numbers with zeros, `x` and `b` print hexadecimal and binary, and `.2` gives a float two decimals. The compiler checks the format string against the arguments: a missing argument, an extra one, or `{:x}` on a float is a compile-time error, not garbage at run time. `format(&buf, ...)` builds the text in a buffer instead of printing it, and `eprintfln` prints to standard error; the [language reference](language.md#formatted-output) has the details.
 
 The basic types are the integers `i8 i16 i32 i64` (signed) and `u8 u16 u32 u64` (unsigned), the floats `f32 f64`, and `bool`. `isize` and `usize` are other names for `i64` and `u64`.
 
@@ -188,6 +223,43 @@ hello, reader
 ```
 
 The return type follows the parameter list, with no arrow. Parameters are read-only inside the function; copy one into a `var` if you need to change it. Functions can be declared in any order, and a function that returns a value must return on every path (the compiler checks).
+
+### When something fails: `try`
+
+Magnesium has no exceptions. A function that can fail says so in its result, the way the standard library does: a negative number (an error code) from a function that returns an integer, `false` from one that returns `bool`, `null` from one that returns a pointer. Checking every result by hand gets long, so `try` does it: `try f()` gives the result of `f()`, unless it is a failure, which it returns from the current function right away.
+
+```rust
+// The value of a decimal digit, or -1 if `c` is not one.
+fn digit(c: u8) i64 {
+    if c < '0' || c > '9' { return -1; }
+    return (c - '0') as i64;
+}
+
+// The two-digit number at the start of `s`, or -1.
+fn two_digits(s: *u8) i64 {
+    let tens = try digit(s[0]);   // if digit says -1, two_digits returns -1 here
+    let ones = try digit(s[1]);
+    return tens * 10 + ones;
+}
+
+// Whether `s` starts with a two-digit number: a failure here is `false`.
+fn starts_with_number(s: *u8) bool {
+    try two_digits(s) else false;
+    return true;
+}
+
+fn main() {
+    println(two_digits("42"), " ", two_digits("4x"));
+    println(starts_with_number("99 balloons"), " ", starts_with_number("ninety-nine"));
+}
+```
+
+```text
+42 -1
+true false
+```
+
+Without `try`, `two_digits` would need `let tens = digit(s[0]); if tens < 0 { return tens; }` for every call. A failure is passed on unchanged when it fits the function's own result (an error code from an integer function, `false` from a `bool` function, `null` from a pointer function); otherwise `try ... else VALUE` says what to return instead, as in `starts_with_number`. Deferred statements (section 5) still run when `try` returns, and `errdefer` runs only then: it is the way to undo half-finished work. Section 14 uses both.
 
 ## 5. Control flow
 
@@ -642,7 +714,79 @@ result -1
 
 There is no garbage collector, and memory reached through raw pointers is not checked. Reading past the end of an allocation, using memory after `free`, or keeping a pointer to a local variable after its function returns are all bugs the compiler does not catch; the [language reference](language.md#undefined-behaviour-and-traps) lists what is checked and what is not.
 
-## 11. Strings
+## 11. Generic code
+
+A function that works for every type of element is written once with a **type parameter** in square brackets, and called with whatever types you have:
+
+```rust
+fn largest[T](xs: []T) T {
+    var best = xs[0];
+    for x in xs {
+        if x > best { best = x; }
+    }
+    return best;
+}
+
+fn main() {
+    var ints = [3, 41, 7];
+    var reals = [2.5, -1.0, 9.75];
+    var bytes: [3]u8 = ['m', 'g', 'z'];
+    println(largest(&ints), " ", largest(&reals), " ", largest(&bytes));
+    println(largest[i64](ints[..2]));
+}
+```
+
+```text
+41 9.75 122
+41
+```
+
+The compiler works out `T` from the arguments (`largest(&ints)` is `largest[i64]`), or you write it in brackets yourself, as in the last line. Each type a generic is used with gets its own compiled copy, so `largest[f64]` is as fast as a function written for `f64` alone; the copies are named `largest[i64]`, `largest[f64]`, `largest[u8]` in the executable (and in `nm`, gdb and lldb).
+
+Structs can be generic too, and so can their methods. The standard library's `Vec[T]` (in `std/vec`) is a growable array of any element type, and `Map[K, V]` and `StrMap[V]` (in `std/map`) are hash maps:
+
+```rust
+import "std/vec";
+import "std/map";
+
+struct Pair[A, B] { first: A, second: B }
+
+fn Pair[A, B].swap(self: *Pair[A, B]) Pair[B, A] {
+    return Pair[B, A] { first: self.second, second: self.first };
+}
+
+fn by_length(a: []u8, b: []u8) bool { return a.len < b.len; }
+
+fn main() {
+    var p = Pair[i64, []u8] { first: 7, second: "seven" };
+    let q = p.swap();
+    println(q.first, " ", q.second);
+
+    var words: Vec[[]u8];
+    defer words.free();
+    words.push("generic");
+    words.push("code");
+    words.push("is");
+    words.sort(by_length);
+    for w in words.items() { print(w, " "); }
+    println("");
+
+    var lengths: StrMap[i64];
+    defer lengths.free();
+    for w in words.items() { lengths.put(w, w.len); }
+    println(lengths.get_or("code", 0), " ", lengths.has("nope"));
+}
+```
+
+```text
+seven 7
+is code generic 
+4 false
+```
+
+There are no constraints to declare: a generic is checked when it is used with particular types. `largest` above works for anything that has `>`; called with an array of `bool`, the compiler reports the `>` inside `largest` and adds a note saying which use led there. The [language reference](language.md#generics) has all the rules.
+
+## 12. Strings
 
 A string is a pointer to bytes ending in a zero byte: a `*u8`, exactly as in C. String literals are stored in the executable's read-only data. The runtime has the basics (`strlen`, `str_eq`, `mem_eq`, `parse_int`), and the rest is ordinary pointer code:
 
@@ -688,7 +832,7 @@ true false
 
 String literals are read-only: writing through one (`let s = "abc"; s[0] = 'x';`) crashes. Copy the text into an array or an allocation first.
 
-## 12. Reading input
+## 13. Reading input
 
 `read_line(buf, cap)` reads one line from standard input into a buffer (without the newline) and returns its length, or -1 at the end of the input. `read_byte()` returns one byte at a time, or -1.
 
@@ -725,7 +869,7 @@ skipping: not a number
 
 Output is buffered and flushed when the program exits, when it reads input, and when you call `flush()`, so prompts appear before the program waits for an answer.
 
-## 13. Command-line arguments and exit codes
+## 14. Command-line arguments and exit codes
 
 Declare `main` with two parameters to receive the command line. `argv[0]` is the program's own path, and `argv[argc]` is null.
 
@@ -776,7 +920,7 @@ fn main() {
 panic: value must be positive
 ```
 
-## 14. Files
+## 15. Files
 
 `import "std/fs";` adds three functions on top of the system calls: `read_file(path, &len)` returns the whole file as a freshly allocated, NUL-terminated buffer (or null), `write_file(path, data, len)` creates or replaces a file, and `read_fd(fd, &len)` reads everything from an open file descriptor such as `STDIN`.
 
@@ -796,21 +940,21 @@ fn count_lines(data: *u8, len: i64) i64 {
 
 fn main(argc: i64, argv: **u8) i64 {
     if argc != 3 {
-        eprint("usage: copy FROM TO\n");
+        eprintfln("usage: copy FROM TO");
         return 2;
     }
     var len = 0;
     let data = read_file(argv[1], &len);
     if data == null {
-        eprint("copy: cannot read the input file\n");
+        eprintfln("copy: cannot read {}", argv[1]);
         return 1;
     }
     defer free(data);
     if !write_file(argv[2], data, len) {
-        eprint("copy: cannot write the output file\n");
+        eprintfln("copy: cannot write {}", argv[2]);
         return 1;
     }
-    println("copied ", len, " bytes, ", count_lines(data, len), " lines");
+    printfln("copied {} bytes, {} lines", len, count_lines(data, len));
     return 0;
 }
 ```
@@ -823,9 +967,43 @@ fn main(argc: i64, argv: **u8) i64 {
 copied 52 bytes, 3 lines
 ```
 
+When a function opens several things one after another, `try` and `errdefer` keep it short: each `try` returns the error code of the step that failed, and each `errdefer` closes what was already open, but only on that path. On success the descriptors stay open for the caller.
+
+```rust
+import "std/os";
+
+// Open `a` and `b` for reading into fds[0] and fds[1]. 0, or a negative errno
+// (and then nothing stays open).
+fn open_both(a: *u8, b: *u8, fds: *i64) i64 {
+    let fa = try os_open_read(a);
+    errdefer {
+        os_close(fa);
+        printfln("  (closed {} again)", a);
+    }
+    let fb = try os_open_read(b);
+    fds[0] = fa;
+    fds[1] = fb;
+    return 0;
+}
+
+fn main() {
+    var fds: [2]i64;
+    let r = open_both("examples/hello.mg", "examples/wc.mg", &fds[0]);
+    printfln("both: {}", r);
+    let r2 = open_both("examples/hello.mg", "no/such/file", &fds[0]);
+    printfln("second missing: {} ({})", r2, os_errno_text(r2));
+}
+```
+
+```text
+both: 0
+  (closed examples/hello.mg again)
+second missing: -2 (no such file or directory)
+```
+
 For anything else (appending, seeking, directories) use the system calls in `std/core` directly, or the modules listed in the [documentation index](README.md#standard-library).
 
-## 15. Splitting a program into files
+## 16. Splitting a program into files
 
 `import "path";` includes another source file. The path is looked up relative to the importing file (with or without `.mg`), then in the standard library directory. A file is included only once, however many files import it.
 
@@ -834,22 +1012,30 @@ Save this as `geometry.mg`:
 <!-- check: name=geometry.mg -->
 ```rust
 // geometry.mg - a tiny library
-struct Geo_Rect { w: f64, h: f64 }
+struct Rect { w: f64, h: f64 }
 
-fn Geo_Rect.area(self: *Geo_Rect) f64 { return self.w * self.h; }
+fn Rect.area(self: *Rect) f64 { return self.w * self.h; }
 
-fn geo_square(side: f64) Geo_Rect { return Geo_Rect { w: side, h: side }; }
+fn square(side: f64) Rect { return Rect { w: side, h: checked(side) }; }
+
+priv fn checked(x: f64) f64 { // private: only geometry.mg can call it
+    if x < 0.0 { return 0.0; }
+    return x;
+}
 ```
 
 and this as `shapes2.mg`, next to it:
 
 ```rust
-import "geometry";
+import "geometry" as geo;
+
+struct Rect { label: *u8 }     // no clash: geometry's Rect is `geo.Rect` here
 
 fn main() {
-    var r = Geo_Rect { w: 2.0, h: 3.5 };
-    var s = geo_square(4.0);
-    println(r.area(), " ", s.area());
+    var r = geo.Rect { w: 2.0, h: 3.5 };
+    var s = geo.square(4.0);
+    let mine = Rect { label: "mine" };
+    println(r.area(), " ", s.area(), " ", mine.label);
 }
 ```
 
@@ -858,12 +1044,14 @@ fn main() {
 ```
 
 ```text
-7 16
+7 16 mine
 ```
 
-There are no namespaces or visibility rules: every function, global, constant and type of every included file lives in **one global namespace**, and two declarations with the same name anywhere in the program are an error. Libraries therefore prefix their names (`Geo_Rect`, `geo_square`). The runtime's own names (`alloc`, `print_int`, `out_buf` and the rest, listed in [std/core](std/core.md)) are taken in every program.
+`import "geometry" as geo;` makes geometry's names available as `geo.Rect`, `geo.square` and so on, in this file. They do not mix with the program's own names, which is why `shapes2.mg` can have its own `Rect`. Declarations marked `priv` are not available at all outside their file.
 
-## 16. System calls
+A plain `import "geometry";`, without `as`, works the way every Magnesium program before modules worked: the file's names are added to **one namespace shared by the whole program**, and used without a prefix (`square(4.0)`). Two declarations with the same name in that shared namespace are an error, so libraries meant to be imported plainly prefix their names (the standard library has `sort_i64`, `read_file`, `Rng.new`). The runtime's own names (`alloc`, `print_int`, `out_buf` and the rest, listed in [std/core](std/core.md)) are always shared. If any file imports a library plainly, it is shared for everyone; see [modules](language.md#modules-import-name-as-m) in the language reference.
+
+## 17. System calls
 
 Under all of this sits one primitive: `syscall(number, args...)` executes the processor's `syscall` instruction with up to six arguments and returns the kernel's answer. Errors come back as negative numbers (`-errno`) on both systems. The call numbers differ between macOS and Linux, and the compile-time constants `OS_MACOS` and `OS_LINUX` choose between them. An `if` on them costs nothing: the branch that does not apply is not compiled in.
 
@@ -897,7 +1085,7 @@ close(99) = -9
 
 `std/core` wraps the calls the runtime needs (`sys_read`, `sys_write`, `sys_open`, `sys_close`, `sys_exit`, `sys_mmap`, `sys_munmap`). On macOS a program calls the kernel directly rather than through Apple's system library; that works, but Apple does not promise the interface stays the same across releases.
 
-## 17. Debugging with `-g`
+## 18. Debugging with `-g`
 
 Build with `-g` and the executable carries DWARF line information: which source line every instruction came from. `-g` also turns inlining and tail calls off, so every function you wrote is a real function in the binary and every caller shows up in a backtrace. (Every executable that is not stripped also carries unwind tables, so backtraces work without `-g` too; they just show addresses instead of lines.)
 
@@ -939,7 +1127,7 @@ Two more habits help:
 - `print`/`println` output is buffered. If a program crashes, output that was not flushed yet is lost. Call `flush()` after a debug print, or use `eprint`, which is unbuffered.
 - `objdump -dl debugme` prints the disassembly annotated with `file:line`.
 
-## 18. Looking at the assembly
+## 19. Looking at the assembly
 
 `magnesium asm file.mg` prints exactly the instructions that will be in the executable, in Intel syntax, function by function. Save this as `square.mg`:
 
@@ -998,7 +1186,7 @@ objdump -d -M intel square
 
 `nm` lists every function and global variable by name (on macOS with the platform's leading underscore: `_main`, `_print_uint`). radare2 (`r2 -A square`, then `afl`, `pdf @ sym._main`), gdb and lldb read the same symbols.
 
-## 19. Cross-compiling
+## 20. Cross-compiling
 
 Either system can build for the other: add `--target linux` or `--target macos`.
 
@@ -1021,7 +1209,7 @@ The Linux executable needs nothing from the image it runs in: no libc, no loader
 
 Code that differs between the systems tests `OS_MACOS` or `OS_LINUX`, as in section 16. Everything in the standard library already does.
 
-## 20. Where to go next
+## 21. Where to go next
 
 - The [language reference](language.md) has every rule, with the exact semantics of each operator, the conversion table and the grammar.
 - The [standard library pages](README.md#standard-library) list every function.

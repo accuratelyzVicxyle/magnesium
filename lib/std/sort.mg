@@ -68,3 +68,58 @@ fn sort_by(base: *void, n: i64, size: i64, less: fn(*void, *void) bool) {
         mem_copy(p + j * size, &tmp, size);
     }
 }
+
+// Stable sort of any slice with a caller-supplied ordering: `less(a, b)` says whether a
+// belongs before b. Merge sort, O(n log n); uses a scratch copy of the slice.
+//     sort_slice(words, str_less);          // T is inferred from the slice
+fn sort_slice[T](xs: []T, less: fn(T, T) bool) {
+    let n = xs.len;
+    if n < 2 { return; }
+    var src: *T = xs.ptr;
+    var dst: *T = alloc(n * sizeof(T));
+    let spare = dst;
+    var width = 1;
+    while width < n {
+        var lo = 0;
+        while lo < n {
+            var mid = lo + width;
+            if mid > n { mid = n; }
+            var hi = mid + width;
+            if hi > n { hi = n; }
+            var i = lo;
+            var j = mid;
+            var k = lo;
+            while i < mid && j < hi {
+                if less(src[j], src[i]) {
+                    dst[k] = src[j];
+                    j += 1;
+                } else {
+                    dst[k] = src[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                dst[k] = src[i];
+                i += 1;
+                k += 1;
+            }
+            while j < hi {
+                dst[k] = src[j];
+                j += 1;
+                k += 1;
+            }
+            lo = hi;
+        }
+        let t = src;
+        src = dst;
+        dst = t;
+        width *= 2;
+    }
+    if src != xs.ptr { // the result ended up in the scratch copy
+        mem_copy(xs.ptr as *u8, src as *u8, n * sizeof(T));
+        free(src);
+    } else {
+        free(spare);
+    }
+}

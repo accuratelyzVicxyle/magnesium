@@ -40,6 +40,8 @@ enum TK {
     UNDEFINED,
     IMPORT,
     MATCH,
+    TRY,
+    ERRDEFER,
     // punctuation
     LPAREN,
     RPAREN,
@@ -117,16 +119,18 @@ struct Lexer {
     msg: ByteBuf,
 }
 
-var lex_kw_names: [24]*u8 = [
+const LEX_NKW = 26;
+
+var lex_kw_names: [LEX_NKW]*u8 = [
     "fn", "let", "var", "const", "struct", "enum", "if", "else", "while", "for", "in", "loop",
     "break", "continue", "return", "defer", "as", "sizeof", "true", "false", "null", "undefined",
-    "import", "match",
+    "import", "match", "try", "errdefer",
 ];
 
-var lex_kw_kinds: [24]i32 = [
+var lex_kw_kinds: [LEX_NKW]i32 = [
     TK.FN, TK.LET, TK.VAR, TK.CONST, TK.STRUCT, TK.ENUM, TK.IF, TK.ELSE, TK.WHILE, TK.FOR, TK.IN,
     TK.LOOP, TK.BREAK, TK.CONTINUE, TK.RETURN, TK.DEFER, TK.AS, TK.SIZEOF, TK.TRUE, TK.FALSE,
-    TK.NULL, TK.UNDEFINED, TK.IMPORT, TK.MATCH,
+    TK.NULL, TK.UNDEFINED, TK.IMPORT, TK.MATCH, TK.TRY, TK.ERRDEFER,
 ];
 
 fn lex_is_digit(c: u8) bool { return c >= '0' && c <= '9'; }
@@ -146,7 +150,7 @@ fn lex_is_comment(kind: i32) bool { return kind == TK.LINE_COMMENT || kind == TK
 
 // The keyword spelled by the `len` bytes at `s`, or TK.IDENT.
 fn lex_keyword(s: *u8, len: i64) i32 {
-    for i in 0..24 {
+    for i in 0..LEX_NKW {
         let k = lex_kw_names[i];
         if strlen(k) == len && mem_eq(k, s, len) { return lex_kw_kinds[i]; }
     }

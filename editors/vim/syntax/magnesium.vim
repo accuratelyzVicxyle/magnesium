@@ -15,28 +15,31 @@ syn case match
 " Keywords
 syn keyword mgConditional   if else match
 syn keyword mgRepeat        while for loop
-syn keyword mgKeyword       in break continue return defer
+syn keyword mgKeyword       in break continue return defer errdefer try
 syn keyword mgInclude       import
 syn keyword mgStorage       let var const
 syn keyword mgStructure     struct enum
 syn keyword mgFnKeyword     fn nextgroup=mgFuncName,mgMethodType skipwhite
 syn keyword mgOperatorWord  as sizeof
 syn keyword mgBoolean       true false
-syn keyword mgConstant      null undefined OS_MACOS OS_LINUX
+syn keyword mgConstant      null undefined OS_MACOS OS_LINUX ARCH_X86_64 ARCH_AARCH64
 syn keyword mgType          i8 i16 i32 i64 u8 u16 u32 u64 isize usize f32 f64 bool void
-syn keyword mgBuiltin       print println syscall sqrt mem_copy mem_fill assert
+syn keyword mgBuiltin       print println printf printfln eprintf eprintfln format syscall sqrt mem_copy mem_fill assert
 
-" fn name(   and   fn Type.method(
-syn match   mgMethodType    "\<\h\w*\ze\." contained nextgroup=mgMethodDot
+" fn name(   fn Type.method(   and the generic forms   fn name[T](   fn Type[T].method[U](
+syn match   mgMethodType    "\<\h\w*\%(\[[^\]]*\]\)\=\ze\." contained nextgroup=mgMethodDot
 syn match   mgMethodDot     "\." contained nextgroup=mgFuncName
-syn match   mgFuncName      "\<\h\w*\ze\s*(" contained
+syn match   mgFuncName      "\<\h\w*\ze\s*\%(\[[^\]]*\]\s*\)\=(" contained
+
+" priv before a top-level declaration (a keyword only there)
+syn match   mgStorageCtx    "^\s*\zspriv\ze\s\+\%(fn\|struct\|enum\|const\|var\|type\)\>"
 
 " struct Name / enum Name
 syn match   mgTypeDecl      "\%(\<\%(struct\|enum\)\s\+\)\@<=\h\w*"
 
 " type Name = T;  (`type` is a keyword only at the start of a top-level declaration)
-syn match   mgTypeKeyword   "^\s*\zstype\ze\s\+\h\w*\s*="
-syn match   mgTypeDecl      "\%(^\s*type\s\+\)\@<=\h\w*\ze\s*="
+syn match   mgTypeKeyword   "\%(^\s*\%(priv\s\+\)\=\)\@<=type\ze\s\+\h\w*\s*\%(\[[^\]]*\]\s*\)\=="
+syn match   mgTypeDecl      "\%(^\s*\%(priv\s\+\)\=type\s\+\)\@<=\h\w*\ze\s*\%(\[[^\]]*\]\s*\)\=="
 
 " the `[]` of a slice type, and the `len` / `ptr` of slices and arrays
 syn match   mgSliceType     "\[\]\ze\s*[*\[A-Za-z_]"
@@ -70,6 +73,7 @@ hi def link mgRepeat        Repeat
 hi def link mgKeyword       Keyword
 hi def link mgInclude       Include
 hi def link mgStorage       StorageClass
+hi def link mgStorageCtx    StorageClass
 hi def link mgStructure     Structure
 hi def link mgFnKeyword     Keyword
 hi def link mgOperatorWord  Operator

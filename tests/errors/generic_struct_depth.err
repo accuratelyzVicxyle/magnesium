@@ -1,0 +1,12 @@
+tests/errors/generic_struct_depth.mg:2:22: error: generic instantiation is nested more than 64 levels deep (`S[[1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1]i64]`); does a generic instantiate itself with ever larger types?
+    2 | struct S[T] { inner: S[[1]T] }
+      |                      ^
+      = note: in `S[[1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1]i64]`, instantiated at tests/errors/generic_struct_depth.mg:2:22
+      = note: in `S[[1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1]i64]`, instantiated at tests/errors/generic_struct_depth.mg:2:22
+      = note: in `S[[1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1]i64]`, instantiated at tests/errors/generic_struct_depth.mg:2:22
+      = note: in `S[[1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1]i64]`, instantiated at tests/errors/generic_struct_depth.mg:2:22
+      = note: in `S[[1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1]i64]`, instantiated at tests/errors/generic_struct_depth.mg:2:22
+      = note: ... 56 more ...
+      = note: in `S[[1][1]i64]`, instantiated at tests/errors/generic_struct_depth.mg:2:22
+      = note: in `S[[1]i64]`, instantiated at tests/errors/generic_struct_depth.mg:2:22
+      = note: in `S[i64]`, instantiated at tests/errors/generic_struct_depth.mg:3:20

@@ -8,23 +8,17 @@ const CHUNK = 65536;
 var chunk: [CHUNK]u8;
 
 // Copy everything from `fd` to stdout; 0 or a negative errno.
+// (`try` hands a negative result, an errno, straight back to the caller.)
 fn copy_fd(fd: i64) i64 {
     loop {
-        let n = os_read(fd, &chunk[0], CHUNK);
-        if n <= 0 { return n; }
-        let w = os_write_all(STDOUT, &chunk[0], n);
-        if w < 0 { return w; }
+        let n = try os_read(fd, &chunk[0], CHUNK);
+        if n == 0 { return 0; }
+        try os_write_all(STDOUT, &chunk[0], n);
     }
     return 0;
 }
 
-fn complain(name: *u8, err: i64) {
-    eprint("cat: ");
-    eprint(name);
-    eprint(": ");
-    eprint(os_errno_text(err));
-    eprint("\n");
-}
+fn complain(name: *u8, err: i64) { eprintfln("cat: {}: {}", name, os_errno_text(err)); }
 
 fn main(argc: i64, argv: **u8) i64 {
     if argc < 2 {

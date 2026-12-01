@@ -16,8 +16,13 @@ fn open_probe() {
         probe_fd = syscall(0x2000005, path, 0x602, 0x180);   // O_RDWR | O_CREAT | O_TRUNC
         syscall(0x200000a, path);                           // unlink: the open file stays usable
     } else {
-        probe_fd = syscall(2, path, 0x242, 0x180);
-        syscall(87, path);
+        if ARCH_AARCH64 {
+            probe_fd = syscall(56, -100, path, 0x242, 0x180); // openat
+            syscall(35, -100, path, 0);                       // unlinkat
+        } else {
+            probe_fd = syscall(2, path, 0x242, 0x180);
+            syscall(87, path);
+        }
     }
 }
 
@@ -55,7 +60,8 @@ fn main() i64 {
         fill(p, n, k);
         // the block ends at most 23 bytes before the guard page; its data pages start after another
         let end = p + ((n + 8 + 15) & ~15);
-        let data_len = (((n + 8 + 15) & ~15) + 4095) & ~4095;
+        let pg = heap_stats().page;     // the kernel's page size (4096, or bigger with MG_HEAP_PAGE)
+        let data_len = (((n + 8 + 15) & ~15) + pg - 1) & ~(pg - 1);
         let start = end - data_len;
         if !readable(p) || !readable(end - 1) || readable(end) || !readable(start) || readable(start - 1) { bad += 1; }
     }

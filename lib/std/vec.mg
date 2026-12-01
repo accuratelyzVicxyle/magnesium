@@ -1,10 +1,10 @@
 // std/vec - growable arrays.
 //
-// There are no generics, so this module has three kinds:
-//   VecI64  a growable array of i64
+//   Vec[T]  a growable array of any element type T: v.push(x), v.get(i), v.items()
+//   VecI64  a growable array of i64 (from before generics; Vec[i64] does the same)
 //   Bytes   a growable byte buffer
-//   Vec     a growable array of any fixed-size element (a struct, a pointer, ...),
-//           handled through pointers: v.push(&elem), v.at(i) as *T
+//   Vec     any fixed-size element through pointers: v.push(&elem), v.at(i) as *T
+//           (from before generics; Vec[T] is the typed version, a different type)
 //
 // A zero value (`var v: VecI64;` or `VecI64.new()`) is an empty container that
 // allocates on first use; `free` releases the memory. Indexes are checked: an index
@@ -354,3 +354,117 @@ fn vec_push(v: *Vec, elem: *void) { v.push(elem); }
 
 // Same as v.at(i).
 fn vec_at(v: *Vec, i: i64) *void { return v.at(i); }
+
+// ---------------------------------------------------------------- Vec[T]
+//
+//     var names: Vec[[]u8];
+//     defer names.free();
+//     names.push("ada");
+//     names.push("grace");
+//     for n in names.items() { println(n); }
+//     let p = names.at(0);                  // *[]u8, a pointer into the vector
+
+struct Vec[T] { data: *T, count: i64, cap: i64 }
+
+// An empty vector (the same as a zero `Vec[T]`).
+fn Vec[T].new() Vec[T] { return Vec[T] { }; }
+
+// Number of elements.
+fn Vec[T].len(self: *Vec[T]) i64 { return self.count; }
+
+// Make sure the vector can hold `n` elements in total without reallocating.
+fn Vec[T].reserve(self: *Vec[T], n: i64) {
+    if n <= self.cap { return; }
+    let c = vec_grow_cap(self.cap, n);
+    self.data = realloc(self.data, c * sizeof(T));
+    self.cap = c;
+}
+
+// Add `v` at the end.
+fn Vec[T].push(self: *Vec[T], v: T) {
+    if self.count == self.cap { self.reserve(self.count + 1); }
+    self.data[self.count] = v;
+    self.count += 1;
+}
+
+// Remove and return the last element (panics when empty).
+fn Vec[T].pop(self: *Vec[T]) T {
+    if self.count == 0 { panic("Vec.pop: empty"); }
+    self.count -= 1;
+    return self.data[self.count];
+}
+
+// The last element (panics when empty).
+fn Vec[T].last(self: *Vec[T]) T {
+    if self.count == 0 { panic("Vec.last: empty"); }
+    return self.data[self.count - 1];
+}
+
+// Element `i` (panics when out of range).
+fn Vec[T].get(self: *Vec[T], i: i64) T {
+    if i < 0 || i >= self.count { panic("Vec.get: index out of range"); }
+    return self.data[i];
+}
+
+// Pointer to element `i`, valid until the vector grows (panics when out of range).
+fn Vec[T].at(self: *Vec[T], i: i64) *T {
+    if i < 0 || i >= self.count { panic("Vec.at: index out of range"); }
+    return &self.data[i];
+}
+
+// Replace element `i` with `v`.
+fn Vec[T].set(self: *Vec[T], i: i64, v: T) {
+    if i < 0 || i >= self.count { panic("Vec.set: index out of range"); }
+    self.data[i] = v;
+}
+
+// Insert `v` before element `i` (0 <= i <= len), shifting the rest up.
+fn Vec[T].insert(self: *Vec[T], i: i64, v: T) {
+    if i < 0 || i > self.count { panic("Vec.insert: index out of range"); }
+    if self.count == self.cap { self.reserve(self.count + 1); }
+    var j = self.count;
+    while j > i {
+        self.data[j] = self.data[j - 1];
+        j -= 1;
+    }
+    self.data[i] = v;
+    self.count += 1;
+}
+
+// Remove and return element `i`; the rest shift down.
+fn Vec[T].remove(self: *Vec[T], i: i64) T {
+    if i < 0 || i >= self.count { panic("Vec.remove: index out of range"); }
+    let v = self.data[i];
+    for j in i..self.count - 1 { self.data[j] = self.data[j + 1]; }
+    self.count -= 1;
+    return v;
+}
+
+// Remove and return element `i`, moving the last element into its place (O(1)).
+fn Vec[T].swap_remove(self: *Vec[T], i: i64) T {
+    if i < 0 || i >= self.count { panic("Vec.swap_remove: index out of range"); }
+    let v = self.data[i];
+    self.count -= 1;
+    self.data[i] = self.data[self.count];
+    return v;
+}
+
+// The elements as a slice (for `for x in v.items()`), valid until the vector grows.
+fn Vec[T].items(self: *Vec[T]) []T {
+    if self.count == 0 { return self.data[0..0]; }
+    return self.data[0..self.count];
+}
+
+// Stable sort with a caller-supplied ordering: `less(a, b)` says whether a belongs before b.
+fn Vec[T].sort(self: *Vec[T], less: fn(T, T) bool) { sort_slice(self.items(), less); }
+
+// Remove every element, keeping the memory.
+fn Vec[T].clear(self: *Vec[T]) { self.count = 0; }
+
+// Release the memory; the vector is empty and reusable afterwards.
+fn Vec[T].free(self: *Vec[T]) {
+    free(self.data);
+    self.data = null;
+    self.count = 0;
+    self.cap = 0;
+}

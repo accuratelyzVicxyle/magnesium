@@ -7,14 +7,7 @@ import "std/net";
 import "std/os";
 
 fn fail(what: *u8, err: i64) i64 {
-    flush();
-    eprint("httpget: ");
-    eprint(what);
-    if err < 0 {
-        eprint(": ");
-        eprint(os_errno_text(err));
-    }
-    eprint("\n");
+    if err < 0 { eprintfln("httpget: {}: {}", what, os_errno_text(err)); } else { eprintfln("httpget: {}", what); }
     return 2;
 }
 

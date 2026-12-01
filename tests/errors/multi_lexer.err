@@ -1,0 +1,16 @@
+tests/errors/multi_lexer.mg:4:13: error: unterminated string literal
+    4 |     let s = "abc;
+      |             ^
+tests/errors/multi_lexer.mg:5:13: error: unexpected character `@`
+    5 |     let c = @;
+      |             ^
+tests/errors/multi_lexer.mg:6:13: error: unterminated character literal
+    6 |     let d = 'xy';
+      |             ^
+tests/errors/multi_lexer.mg:7:13: error: malformed integer literal
+    7 |     let n = 0x;
+      |             ^
+tests/errors/multi_lexer.mg:8:13: error: unknown escape sequence `\q`
+    8 |     let t = "\q";
+      |             ^
+magnesium: 5 errors

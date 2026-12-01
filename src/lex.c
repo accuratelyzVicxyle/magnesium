@@ -18,6 +18,7 @@ static const struct {
     {"as", T_AS},         {"sizeof", T_SIZEOF},       {"true", T_TRUE},
     {"false", T_FALSE},   {"null", T_NULL},           {"undefined", T_UNDEFINED},
     {"import", T_IMPORT},       {"match", T_MATCH},
+    {"try", T_TRY},       {"errdefer", T_ERRDEFER},
 };
 
 static const struct {
@@ -67,12 +68,19 @@ static int lex_escape(const char **pp, Loc loc) {
     case '\'': r = '\''; break;
     case 'x': {
         int h = hexval(p[0]), l = h < 0 ? -1 : hexval(p[1]);
-        if (l < 0) error_at(loc, "`\\x` escape needs two hex digits");
+        if (l < 0) {
+            error_report(loc, "`\\x` escape needs two hex digits");
+            r = 0;
+            break;
+        }
         r = h * 16 + l;
         p += 2;
         break;
     }
-    default: error_at(loc, "unknown escape sequence `\\%c`", c);
+    default:
+        error_report(loc, "unknown escape sequence `\\%c`", c);
+        if (!c) p--; // never step over the end of the text
+        r = c;
     }
     *pp = p;
     return r;
@@ -104,7 +112,10 @@ Token *lex(const char *file, const char *src) {
                     }
                     p++;
                 }
-                if (!*p) error_at(cl, "unterminated block comment");
+                if (!*p) {
+                    error_report(cl, "unterminated block comment");
+                    break;
+                }
                 p += 2;
             } else {
                 break;
@@ -138,6 +149,7 @@ Token *lex(const char *file, const char *src) {
                 if (strcmp(keywords[i].s, t.str) == 0) t.kind = keywords[i].k;
         } else if (isdigit((unsigned char)*p)) {
             int base = 10;
+            bool too_large = false; // reported once per literal
             if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) base = 16;
             else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) base = 2;
             else if (p[0] == '0' && (p[1] == 'o' || p[1] == 'O')) base = 8;
@@ -149,12 +161,14 @@ Token *lex(const char *file, const char *src) {
                     if (*p == '_') continue;
                     int d = hexval(*p);
                     if (d < 0 || d >= base) break;
-                    if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base)
-                        error_at(t.loc, "integer literal is too large");
+                    if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base && !too_large) {
+                        error_report(t.loc, "integer literal is too large");
+                        too_large = true;
+                    }
                     v = v * (uint64_t)base + (uint64_t)d;
                     digits++;
                 }
-                if (!digits) error_at(t.loc, "malformed integer literal");
+                if (!digits && !too_large) error_report(t.loc, "malformed integer literal"), too_large = true;
                 t.kind = T_INT;
                 t.ival = v;
             } else {
@@ -192,15 +206,20 @@ Token *lex(const char *file, const char *src) {
                     uint64_t v = 0;
                     for (int i = 0; i < bn; i++) {
                         uint64_t d = (uint64_t)(buf[i] - '0');
-                        if (v > (UINT64_MAX - d) / 10) error_at(t.loc, "integer literal is too large");
+                        if (v > (UINT64_MAX - d) / 10 && !too_large) {
+                            error_report(t.loc, "integer literal is too large");
+                            too_large = true;
+                        }
                         v = v * 10 + d;
                     }
                     t.kind = T_INT;
                     t.ival = v;
                 }
             }
-            if (isalnum((unsigned char)*p) || *p == '_')
-                error_at(t.loc, "invalid suffix on numeric literal");
+            if (isalnum((unsigned char)*p) || *p == '_') {
+                if (!too_large) error_report(t.loc, "invalid suffix on numeric literal");
+                while (isalnum((unsigned char)*p) || *p == '_') p++;
+            }
             t.len = (int)(p - t.start);
         } else if (*p == '"') {
             p++;
@@ -208,7 +227,10 @@ Token *lex(const char *file, const char *src) {
             sb_puts(&sb, "");
             int len = 0;
             while (*p != '"') {
-                if (!*p || *p == '\n') error_at(t.loc, "unterminated string literal");
+                if (!*p || *p == '\n') {
+                    error_report(t.loc, "unterminated string literal");
+                    break;
+                }
                 int c = (unsigned char)*p++;
                 if (c == '\\') c = lex_escape(&p, t.loc);
                 char tmp[2] = {(char)c, 0};
@@ -221,18 +243,26 @@ Token *lex(const char *file, const char *src) {
                 }
                 len++;
             }
-            p++;
+            if (*p == '"') p++;
             t.kind = T_STR;
             t.str = sb.s;
             t.slen = len;
             t.len = (int)(p - t.start);
         } else if (*p == '\'') {
             p++;
-            if (!*p || *p == '\n' || *p == '\'') error_at(t.loc, "empty character literal");
-            int c = (unsigned char)*p++;
-            if (c == '\\') c = lex_escape(&p, t.loc);
-            if (*p != '\'') error_at(t.loc, "unterminated character literal");
-            p++;
+            int c = 0;
+            if (!*p || *p == '\n' || *p == '\'') {
+                error_report(t.loc, "empty character literal");
+                if (*p == '\'') p++;
+            } else {
+                c = (unsigned char)*p++;
+                if (c == '\\') c = lex_escape(&p, t.loc);
+                if (*p != '\'') {
+                    error_report(t.loc, "unterminated character literal");
+                    while (*p && *p != '\n' && *p != '\'' && *p != ';' && *p != ')') p++;
+                }
+                if (*p == '\'') p++;
+            }
             t.kind = T_CHAR;
             t.ival = (uint64_t)(c & 0xff);
             t.len = (int)(p - t.start);
@@ -248,7 +278,12 @@ Token *lex(const char *file, const char *src) {
                     break;
                 }
             }
-            if (!found) error_at(t.loc, "unexpected character `%c`", *p);
+            if (!found) {
+                error_report(t.loc, "unexpected character `%c`", *p);
+                p++;
+                while ((*p & 0xc0) == 0x80) p++; // the rest of a UTF-8 sequence
+                continue;
+            }
         }
         toks[n++] = t;
     }

@@ -156,6 +156,19 @@ fn parse_type_inner(p: *Parser) *Ast {
         TK.IDENT => {
             n = ast_new(AK.TypeName, t);
             n.name = t;
+            if p.at(TK.DOT) && p.kind_at(1) == TK.IDENT { // mod.Name
+                p.next();
+                n.name = p.next();
+                n.flags |= AF_QUALIFIED;
+            }
+            if p.accept(TK.LBRACK) { // Name[A, B]
+                if p.at(TK.RBRACK) { p.error_expected("a type argument"); }
+                while p.more(TK.RBRACK) {
+                    ast_add(n, parse_type(p));
+                    if !p.list_comma(TK.RBRACK) { break; }
+                }
+                p.expect(TK.RBRACK, "`]`");
+            }
         }
         TK.STAR => {
             n = ast_new(AK.TypePtr, t);
@@ -281,6 +294,98 @@ fn parse_primary(p: *Parser) *Ast {
     return p.finish(n);
 }
 
+// Index into `sig` just after the bracket or parenthesis that closes the one at `i`, or -1.
+fn parse_skip_brackets(p: *Parser, start: i64) i64 {
+    var depth = 0;
+    var i = start;
+    while i < p.nsig {
+        let k = p.toks[p.sig[i]].kind;
+        if k == TK.EOF { return -1; }
+        if k == TK.LBRACK || k == TK.LPAREN { depth += 1; }
+        if k == TK.RBRACK || k == TK.RPAREN {
+            depth -= 1;
+            if depth == 0 { return i + 1; }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Does the token at `sig[i]` start something that can only be a type (so that inside
+// `name[...]` it is a type argument)? `[]T`, `[N]T`, `fn(...)`, and those behind `*`.
+// The same rule as type_only_at() in src/parse.c.
+fn parse_type_only_at(p: *Parser, start: i64) bool {
+    var i = start;
+    while p.toks[p.sig[i]].kind == TK.STAR { i += 1; }
+    let k0 = p.toks[p.sig[i]].kind;
+    if k0 == TK.FN { return true; }
+    if k0 != TK.LBRACK { return false; }
+    if p.toks[p.sig[i + 1]].kind == TK.RBRACK { return true; }
+    let j = parse_skip_brackets(p, i);
+    if j < 0 { return false; }
+    let k = p.toks[p.sig[j]].kind;
+    return k == TK.IDENT || k == TK.STAR || k == TK.FN || (k == TK.LBRACK && parse_type_only_at(p, j));
+}
+
+fn parse_index_item(p: *Parser) *Ast {
+    if parse_type_only_at(p, p.pos) { return parse_type(p); }
+    return parse_expr(p);
+}
+
+// `Name[A] {`, `m.Name {` and `m.Name[A] {` start a struct literal (like `Name {`).
+fn parse_struct_lit_type(e: *Ast) bool {
+    var b = e;
+    if b.kind == AK.Index { b = b.a; }
+    if b.kind == AK.Field { b = b.a; }
+    return b.kind == AK.Ident;
+}
+
+fn parse_struct_lit_ahead(p: *Parser) bool {
+    let k1 = p.kind_at(1);
+    return p.at(TK.LBRACE) && (k1 == TK.RBRACE || (k1 == TK.IDENT && p.kind_at(2) == TK.COLON));
+}
+
+// The fields of a struct literal, from its `{`; `n` is the StructLit.
+fn parse_struct_body(p: *Parser, n: *Ast, t: i64) *Ast {
+    p.next();
+    let saved = p.no_struct_lit;
+    p.no_struct_lit = false;
+    while p.more(TK.RBRACE) {
+        let init = ast_new(AK.FieldInit, p.peek());
+        init.name = p.expect(TK.IDENT, "a field name");
+        p.expect(TK.COLON, "`:`");
+        init.a = parse_expr(p);
+        init.depth = init.a.depth;
+        ast_add(n, p.finish(init));
+        if !p.list_comma(TK.RBRACE) { break; }
+    }
+    p.no_struct_lit = saved;
+    p.expect(TK.RBRACE, "`}`");
+    let ty = n.a; // the type is no part of the literal's height (as in the compiler)
+    n.a = null;
+    p.fin(n, t);
+    n.a = ty;
+    return n;
+}
+
+// Can `e` (the type of a struct literal) be read as a type? (src/parse.c: expr_to_type)
+fn parse_spells_type(p: *Parser, e: *Ast) bool {
+    if ast_is_type(e) || e.kind == AK.Ident { return true; }
+    if e.kind == AK.Field { return e.a.kind == AK.Ident; }
+    if e.kind == AK.Unary { return p.toks[e.name].kind == TK.STAR && parse_spells_type(p, e.a); }
+    if e.kind == AK.Index && e.flags & AF_RANGE == 0 && e.b != null {
+        if !(e.a.kind == AK.Ident || (e.a.kind == AK.Field && e.a.a.kind == AK.Ident)) { return false; }
+        if e.flags & AF_TARGS != 0 {
+            for k in 0..e.nkids {
+                if !parse_spells_type(p, e.kids[k]) { return false; }
+            }
+            return true;
+        }
+        return parse_spells_type(p, e.b);
+    }
+    return false;
+}
+
 fn parse_postfix(p: *Parser) *Ast {
     var e = parse_primary(p);
     loop {
@@ -303,23 +408,49 @@ fn parse_postfix(p: *Parser) *Ast {
             ix.a = e;
             let saved = p.no_struct_lit;
             p.no_struct_lit = false;
-            // a[i], or a slice: a[lo..hi], a[lo..], a[..hi], a[..]
-            if !p.at(TK.DOTDOT) && !p.at(TK.DOTDOTEQ) { ix.b = parse_expr(p); }
+            // a[i], or a slice: a[lo..hi], a[lo..], a[..hi], a[..]; or type arguments f[A, B]
+            if !p.at(TK.DOTDOT) && !p.at(TK.DOTDOTEQ) { ix.b = parse_index_item(p); }
             if p.at(TK.DOTDOTEQ) { p.error_at(p.peek(), "a slice excludes its end: write `lo..hi`, not `lo..=hi`"); }
-            if p.at(TK.DOTDOT) {
+            if p.at(TK.DOTDOT) && (ix.b == null || !ast_is_type(ix.b)) {
                 ix.flags |= AF_RANGE;
                 ix.name = p.next();
                 if !p.at(TK.RBRACK) { ix.c = parse_expr(p); }
+            } else if ix.b != null && p.at(TK.COMMA) {
+                ix.flags |= AF_TARGS;
+                ast_add(ix, ix.b);
+                while p.list_comma(TK.RBRACK) && !p.at(TK.RBRACK) && !p.failed { ast_add(ix, parse_index_item(p)); }
             }
             p.no_struct_lit = saved;
             p.expect(TK.RBRACK, "`]`");
             e = p.fin(ix, open);
+            if parse_struct_lit_type(e) && p.no_struct_lit && p.at(TK.LBRACE) && p.kind_at(1) == TK.IDENT &&
+               p.kind_at(2) == TK.COLON {
+                let name = e.a.tok;
+                var nt = name;
+                if e.a.kind == AK.Field { nt = e.a.name; }
+                p.msg.clear();
+                p.msg.puts("a struct literal in a condition or loop header needs parentheses: `(");
+                p.msg.write(p.lx.src + p.toks[nt].start, p.toks[nt].len);
+                p.msg.puts("[...] { ... })`");
+                p.error_at(open, p.msg.cstr());
+            }
+            if parse_struct_lit_type(e) && parse_struct_lit_ahead(p) && !p.no_struct_lit {
+                if !parse_spells_type(p, e) { p.error_at(open, "expected a struct type before `{`"); }
+                let sl = ast_new(AK.StructLit, e.tok);
+                sl.a = e;
+                e = parse_struct_body(p, sl, open);
+            }
         } else if p.at(TK.DOT) {
             let dot = p.next();
             let f = ast_new(AK.Field, e.tok);
             f.a = e;
             f.name = p.expect(TK.IDENT, "a field name after `.`");
             e = p.fin(f, dot);
+            if e.a.kind == AK.Ident && parse_struct_lit_ahead(p) && !p.no_struct_lit { // m.Name { ... }
+                let sl = ast_new(AK.StructLit, e.tok);
+                sl.a = e;
+                e = parse_struct_body(p, sl, dot);
+            }
         } else {
             return e;
         }
@@ -335,6 +466,16 @@ fn parse_unary(p: *Parser) *Ast {
             n.name = t;
             p.enter(t);
             n.a = parse_unary(p);
+            p.nesting -= 1;
+            return p.fin(n, t);
+        }
+        // try x / try x else value
+        TK.TRY => {
+            p.next();
+            let n = ast_new(AK.Try, t);
+            p.enter(t);
+            n.a = parse_unary(p);
+            if p.accept(TK.ELSE) { n.b = parse_unary(p); }
             p.nesting -= 1;
             return p.fin(n, t);
         }
@@ -503,9 +644,10 @@ fn parse_stmt(p: *Parser) *Ast {
             if !p.at(TK.SEMI) { s.a = parse_expr(p); }
             p.expect(TK.SEMI, "`;`");
         }
-        TK.DEFER => {
+        TK.DEFER, TK.ERRDEFER => {
             p.next();
             s = ast_new(AK.Defer, t);
+            s.name = t;
             if p.at(TK.LBRACE) { s.a = parse_block(p); } else { s.a = parse_simple(p); }
         }
         TK.MATCH => {
@@ -538,12 +680,28 @@ fn parse_stmt(p: *Parser) *Ast {
 
 // ---------------------------------------------------------------- declarations
 
+// `[A, B]` after the name of a generic: the type parameter names.
+fn parse_tparams(p: *Parser) *Ast {
+    let n = ast_new(AK.TypeParams, p.next());
+    loop {
+        if p.at(TK.RBRACK) && n.nkids > 0 { break; }
+        let id = ast_new(AK.Ident, p.peek());
+        id.name = p.expect(TK.IDENT, "a type parameter name");
+        ast_add(n, p.finish(id));
+        if p.failed || !p.list_comma(TK.RBRACK) { break; }
+    }
+    p.expect(TK.RBRACK, "`]`");
+    return p.finish(n);
+}
+
 fn parse_fn(p: *Parser) *Ast {
     let d = ast_new(AK.Fn, p.next());
     d.name = p.expect(TK.IDENT, "a function name");
+    if p.at(TK.LBRACK) { d.tp = parse_tparams(p); } // fn f[T] / fn S[T].m
     if p.accept(TK.DOT) { // method: fn Type.name(...)
         d.flags |= AF_METHOD;
         p.expect(TK.IDENT, "a method name");
+        if p.at(TK.LBRACK) { d.tp2 = parse_tparams(p); } // its own: fn S[T].m[U]
     }
     p.expect(TK.LPAREN, "`(`");
     while p.more(TK.RPAREN) {
@@ -561,7 +719,30 @@ fn parse_fn(p: *Parser) *Ast {
 }
 
 // One top-level declaration. `import` is recorded, not followed.
+// `priv` before a declaration (a contextual keyword, like `type`).
+fn parse_is_priv(p: *Parser) bool {
+    if p.kind() != TK.IDENT || !p.lx.text_is(p.peek(), "priv") { return false; }
+    let k = p.kind_at(1);
+    if k == TK.FN || k == TK.STRUCT || k == TK.ENUM || k == TK.CONST || k == TK.VAR || k == TK.IMPORT { return true; }
+    return k == TK.IDENT && p.lx.text_is(p.sig[p.pos + 1], "type");
+}
+
 fn parse_decl(p: *Parser) *Ast {
+    if parse_is_priv(p) {
+        let pt = p.next();
+        if p.at(TK.IMPORT) {
+            p.error_at(p.peek(), "`priv` is not allowed before `import`");
+            return ast_new(AK.Const, pt);
+        }
+        let d = parse_decl_inner(p);
+        d.flags |= AF_PRIV;
+        d.tok = pt;
+        return d;
+    }
+    return parse_decl_inner(p);
+}
+
+fn parse_decl_inner(p: *Parser) *Ast {
     let t = p.peek();
     var d: *Ast = null;
     match p.toks[t].kind {
@@ -569,6 +750,10 @@ fn parse_decl(p: *Parser) *Ast {
             p.next();
             d = ast_new(AK.Import, t);
             d.name = p.expect(TK.STR, "a string after `import`");
+            if p.accept(TK.AS) {
+                d.flags |= AF_ALIAS;
+                p.expect(TK.IDENT, "a module name after `as`");
+            }
             p.expect(TK.SEMI, "`;`");
         }
         TK.FN => { return parse_fn(p); }
@@ -576,6 +761,7 @@ fn parse_decl(p: *Parser) *Ast {
             p.next();
             d = ast_new(AK.Struct, t);
             d.name = p.expect(TK.IDENT, "a struct name");
+            if p.at(TK.LBRACK) { d.tp = parse_tparams(p); }
             p.expect(TK.LBRACE, "`{`");
             while p.more(TK.RBRACE) {
                 let field = ast_new(AK.StructField, p.peek());
@@ -638,6 +824,7 @@ fn parse_decl(p: *Parser) *Ast {
                 p.next();
                 d = ast_new(AK.TypeAlias, t);
                 d.name = p.next();
+                if p.at(TK.LBRACK) { d.tp = parse_tparams(p); }
                 p.expect(TK.ASSIGN, "`=` after the alias name");
                 d.a = parse_type(p);
                 p.expect(TK.SEMI, "`;`");

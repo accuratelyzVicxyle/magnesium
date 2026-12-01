@@ -1,6 +1,6 @@
 # Magnesium documentation
 
-Magnesium is a low-level programming language whose compiler turns source code directly into x86-64 machine code and writes a static macOS or Linux executable itself: no LLVM, no assembler, no linker, no C library. These pages describe version 0.2.0 (see the [changelog](../CHANGELOG.md) for what changed since 0.1.0).
+Magnesium is a low-level programming language whose compiler turns source code directly into x86-64 or ARM64 (AArch64) machine code and writes a static macOS or Linux executable itself: no LLVM, no assembler, no linker, no C library. These pages describe version 0.3.0 (see the [changelog](../CHANGELOG.md) for what changed since 0.2.0).
 
 ## Start here
 
@@ -13,17 +13,18 @@ Magnesium is a low-level programming language whose compiler turns source code d
 
 | Page | Contents |
 | --- | --- |
-| [Language reference](language.md) | Every rule of the language: lexical structure, types (including slices and type aliases), operators and their exact semantics, conversions, statements (`for` over ranges and collections, `defer`, `match`), bounds checks, constants, built-ins, program entry and exit, what traps and what is undefined, imports and the single global namespace, and the grammar in EBNF. |
+| [Language reference](language.md) | Every rule of the language: lexical structure, types (including slices and type aliases), operators and their exact semantics, conversions, statements (`for` over ranges and collections, `defer`, `match`), bounds checks, constants, built-ins, program entry and exit, what traps and what is undefined, generics, imports, modules (`import "x" as m;`, `priv`) and the shared namespace, and the grammar in EBNF. |
 | [The heap](heap.md) | Ribbon, the allocator behind `alloc` and `free`: tiers, the 272 size classes, the twelve kinds of bin (versus glibc's five) and what each is for, out-of-line metadata, the hardening and exactly what it catches and misses, fast and strict modes, `heap_stats`/`heap_check`/`heap_dump`, and measured costs. |
+| [AArch64](aarch64.md) | Compiling for 64-bit ARM: Linux (tested under emulation) and Apple silicon (untested on hardware), the conventions, how the code differs from x86-64, what the executables contain and why, and how the back end is tested. |
 | [Standard library](#standard-library) | One page per module, below. |
 
 ### Standard library
 
-`std/core` is part of every program. Every other module is included with `import "std/<name>";`. All modules share the program's [single global namespace](language.md#one-global-namespace), so each one prefixes its names.
+`std/core` is part of every program. Every other module is included with `import "std/<name>";`. Imported this way, all modules share the program's [global namespace](language.md#one-global-namespace), so each one prefixes its names; `import "std/map" as maps;` keeps a module's names to itself ([modules](language.md#modules-import-name-as-m)).
 
 | Module | Contents |
 | --- | --- |
-| [std/core](std/core.md) | Buffered output (`print_*`, `flush`, `eprint`), input (`read_byte`, `read_line`), the heap (`alloc`, `realloc`, `free`), `strlen`, `str_eq`, `parse_int`, `exit`, `panic`, system-call wrappers, and the handlers for failed bounds checks and assertions |
+| [std/core](std/core.md) | Buffered output (`print_*`, `flush`, `eprint`; with `std/fmt`, the run time of `printf` and `format`), input (`read_byte`, `read_line`), the heap (`alloc`, `realloc`, `free`), `strlen`, `str_eq`, `parse_int`, `exit`, `panic`, system-call wrappers, and the handlers for failed bounds checks and assertions |
 | [std/str](std/str.md) | C-string helpers and `StrBuf`, a growable string builder |
 | [std/vec](std/vec.md) | Growable arrays |
 | [std/map](std/map.md) | Hash maps with open addressing |
@@ -55,8 +56,9 @@ Magnesium is a low-level programming language whose compiler turns source code d
 | --- | --- |
 | [mgdis](mgdis.md) | An x86-64 disassembler and binary inspector for ELF and Mach-O files, written in Magnesium (`apps/mgdis/`). |
 | [mgfmt](mgfmt.md) | The Magnesium source formatter, written in Magnesium (`apps/mgfmt/`). |
+| [mglsp](mglsp.md) | A language server (diagnostics, definition, hover, completion, references, rename, formatting) for VS Code, Neovim, Vim and other editors, written in Magnesium (`apps/mglsp/`). |
 | [mgfuzz](../tools/fuzz/README.md) | A differential fuzzer that compares random Magnesium programs with equivalent C compiled by clang (`make fuzz`). |
-| [Editor support](../editors/README.md) | Syntax highlighting for VS Code and Vim. |
+| [Editor support](../editors/README.md) | Syntax highlighting for VS Code and Vim, and the VS Code client for mglsp. |
 | `tests/check_docs.sh` | Compiles and runs every complete program in these pages and compares the output with the text; checks the links. |
 
 ## Conventions in these pages

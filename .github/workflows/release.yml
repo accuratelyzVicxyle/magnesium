@@ -1,6 +1,6 @@
 # Build release archives and publish them as a GitHub release when a version tag is pushed:
 #
-#   git tag v0.2.0 && git push --tags
+#   git tag v0.3.0 && git push --tags
 #
 # Produces magnesium-linux-x86_64.tar.gz (a static binary that runs on any x86-64 Linux)
 # and magnesium-macos-universal.tar.gz (runs on Intel and Apple Silicon Macs; the programs

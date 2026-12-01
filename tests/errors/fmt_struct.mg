@@ -1,0 +1,3 @@
+// error: cannot format a value of type `Point`
+struct Point { x: i64, y: i64 }
+fn main() { let p = Point { x: 1, y: 2 }; printfln("{}", p); }

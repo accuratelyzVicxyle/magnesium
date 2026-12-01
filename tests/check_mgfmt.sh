@@ -28,7 +28,8 @@
 #               line breaks, blanks and extra comments between the tokens - must be accepted,
 #               come out as the same tokens and comments, and be stable
 #
-# Then the parser is compared with the compiler's on bad input:
+# Then the parser is compared with the compiler's on bad input (the compiler can report several
+# errors; mgfmt reports the first, so the compiler runs with --max-errors 1):
 #
 #   errors      each tests/errors/*.mg that the compiler rejects for its syntax is rejected by
 #               mgfmt with the same diagnostic; the others, which only fail later (types, names,
@@ -89,7 +90,7 @@ for f in $files; do
     if "$MGFMT" -w "$tmp/tree/$f" 2>"$tmp/err"; then accept=$((accept + 1))
     else
         # a file the compiler rejects with the same syntax error is not mgfmt's fault
-        "$MAGNESIUM" build "$f" -o "$tmp/err.bin" >/dev/null 2>"$tmp/cc.err"
+        "$MAGNESIUM" build --max-errors 1 "$f" -o "$tmp/err.bin" >/dev/null 2>"$tmp/cc.err"
         if [ "$(head -1 "$tmp/err")" = "$(head -1 "$tmp/cc.err" | sed "s|^$f:|$tmp/tree/$f:|")" ]; then
             broken=$((broken + 1))
             echo "$f" >>"$tmp/broken"
@@ -314,13 +315,14 @@ syntax_error() { # is this compiler message one of the lexer's or parser's synta
     *"error: unclosed "*|*"escape needs two hex digits"*) return 0 ;;
     *"error: a struct literal in a condition or loop header"*|*"error: a slice excludes its end"*) return 0 ;;
     *"error: code is nested too deeply"*|*"error: expression is too deep or too long"*) return 0 ;;
+    *"is not allowed before \`import\`"*|*"error: expected a struct type before"*) return 0 ;;
     esac
     return 1
 }
 err_syntax=0
 err_other=0
 for f in tests/errors/*.mg; do
-    "$MAGNESIUM" build "$f" -o "$tmp/err.bin" >/dev/null 2>"$tmp/cc.err"
+    "$MAGNESIUM" build --max-errors 1 "$f" -o "$tmp/err.bin" >/dev/null 2>"$tmp/cc.err"
     "$MGFMT" "$f" >/dev/null 2>"$tmp/fmt.err"
     rc=$?
     if syntax_error "$(head -1 "$tmp/cc.err")"; then
@@ -451,13 +453,44 @@ type Small = u8
 type = u8;
 type 3 = u8;
 fn main() { type Local = u8; }
+fn f[]() { }
+fn f[T() { }
+fn f[1](x: i64) { }
+struct S[ { }
+struct S[T { }
+type A[] = i64;
+type A[T = i64;
+fn S[T].m[](self: *S[T]) { }
+fn S[T].[U](self: *S[T]) { }
+fn main() { var x: Vec[] = 1; }
+fn main() { var x: Vec[i64 = 1; }
+fn main() { var x: m.; }
+fn main() { var x: m.Vec[i64; }
+import "x" as ;
+import "x" as 3;
+import "x" as m
+priv import "x";
+fn main() { if Pair[i64] { a: 1 }.a == 1 { } }
+fn main() { while m.P[i64] { a: 1 }.a == 1 { } }
+fn main() { let p = Pair[1] { a: 1 }; }
+fn main() { let p = Pair[i64, 2] { a: 1 }; }
+fn main() { let x = f[[]u8..]; }
+fn main() { let x = f[i64, ; }
+fn main() { let x = f[i64, []; }
+fn main() { let x = f[*[4]u8 1]; }
+priv priv fn f() { }
+priv let x = 1;
+fn main() { let p = Pair[-x] { a: 1 }; }
+fn main() { let p = Pair[*x, &y] { a: 1 }; }
+fn main() { let p = Pair[a.b.c] { a: 1 }; }
+fn main() { let p = Pair[a[1..2]] { a: 1 }; }
 EOF
 syn=0
 nsnip=0
 while IFS= read -r line; do
     nsnip=$((nsnip + 1))
     printf '%s\n' "$line" | awk '{ gsub(/<NL>/, "\n"); gsub(/<TAB>/, "\t"); print }' >"$tmp/snip.mg"
-    if "$MAGNESIUM" build "$tmp/snip.mg" -o "$tmp/err.bin" >/dev/null 2>"$tmp/cc.err"; then
+    if "$MAGNESIUM" build --max-errors 1 "$tmp/snip.mg" -o "$tmp/err.bin" >/dev/null 2>"$tmp/cc.err"; then
         bad "syntax snippet $nsnip compiles: $line"; continue
     fi
     "$MGFMT" "$tmp/snip.mg" >/dev/null 2>"$tmp/fmt.err"
@@ -509,7 +542,7 @@ src, out = os.path.join(tmp, "nest.mg"), os.path.join(tmp, "nest.out.mg")
 
 def compiler(gen, n):
     open(src, "w").write(gen(n))
-    cc = subprocess.run([MG, "build", src, "-o", os.path.join(tmp, "nest.bin")], capture_output=True)
+    cc = subprocess.run([MG, "build", "--max-errors", "1", src, "-o", os.path.join(tmp, "nest.bin")], capture_output=True)
     first = cc.stderr.decode("latin-1").split("\n")[0]
     return any(m in first for m in LIMIT), cc.stderr
 

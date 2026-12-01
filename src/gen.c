@@ -11,12 +11,16 @@
 //    to compare-and-branch instructions.
 #include "magnesium.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 Module g_mod;
 int g_target_os;
+// Defined (and set by --arch) in the back end; this weak copy only keeps a front end
+// without that support linkable, and gives way to the real one.
+__attribute__((weak)) int g_target_arch;
 
 // ---------------------------------------------------------------- types
 
@@ -30,6 +34,23 @@ typedef struct {
     int64_t offset;
 } Field;
 
+// The type arguments of a generic instance: parameter names and the types they stand for
+// (NULL while a call's arguments are still being matched).
+typedef struct TEnv {
+    const char **names;
+    Type **types;
+    int n;
+} TEnv;
+
+// An instance of a generic, and where it was asked for: errors in its code are followed by
+// notes that walk this chain back to ordinary code.
+typedef struct Inst {
+    const char *name;
+    Loc at;
+    struct Inst *parent;
+    int depth;
+} Inst;
+
 struct Type {
     TypeKind kind;
     int bits;  // TY_INT, TY_FLOAT
@@ -38,10 +59,14 @@ struct Type {
     int64_t len; // TY_ARRAY
     // TY_STRUCT
     const char *name;
+    const char *key; // unique: the key it is registered under (instances: `Vec[]@3[i64]`-style)
+    TEnv *env;       // an instance of a generic struct: its type arguments (decl is the generic)
+    Inst *inst;
     Decl *decl;
     Field *fields;
     int nfields;
     bool fields_done, fields_busy, laid_out, computing;
+    bool broken; // its declaration has an error: uses of it are not reported again
     Loc loc; // where an array type was written (for diagnostics)
     int64_t size, align;
     // TY_FN
@@ -56,6 +81,8 @@ typedef struct {
     Type *ty;
     Decl *d;
     int id;
+    TEnv *env;  // an instance of a generic: its type arguments (d is the generic)
+    Inst *inst;
 } Fn;
 
 typedef struct Var {
@@ -69,6 +96,7 @@ typedef struct Var {
     // words in vregs, so indexing it does not reload them from memory.
     bool sl_cached;
     int sl_ptr, sl_len;
+    bool poisoned; // its `let` failed: statements that use it are skipped silently
     struct Var *next;
 } Var;
 
@@ -76,6 +104,7 @@ typedef struct DeferRec {
     Stmt *s;
     Var *vars_at;
     struct DeferRec *next;
+    bool on_error; // errdefer
 } DeferRec;
 
 typedef struct Scope {
@@ -119,8 +148,69 @@ typedef struct {
 #define NOMEM ((Mem){-1, -1, 1, 0, -1, -1})
 
 static Map types, fns, globals, consts, enum_vals, aliases, enum_decls;
+static Map generics; // generic structs and aliases, under "Name[]" (scoped like other names)
+static Map gfns;     // generic functions
+static Map gmethods; // methods of generic structs ("Vec[].push") and methods with their own type parameters
 static Fn **fn_list;
 static int nfn_list;
+static Type **all_structs;
+static int nall_structs;
+static TEnv *tenv;     // the type arguments in force (inside a generic instance)
+static Inst *cur_inst; // the instance whose code is being checked
+#define MAX_INST_DEPTH 64
+
+// ---------------------------------------------------------------- modules
+//
+// Names of open files' public declarations are stored under their plain names; private
+// names and those of files imported only with `as` under "name@N" (N: the file's unit id).
+// A name written in file F is looked up as F's scoped name first, then as a shared one.
+
+static Program *g_prog;
+static Map units_by_file;
+
+static Unit *unit_of(Loc loc) {
+    static const char *last_file;
+    static Unit *last;
+    if (!loc.file) return NULL;
+    if (loc.file == last_file) return last;
+    last_file = loc.file;
+    last = map_get(&units_by_file, loc.file);
+    return last;
+}
+
+static const char *scoped_key(const char *name, Unit *u) { return sfmt("%s@%d", name, u->id); }
+
+static void *lookup(Map *m, const char *name, Loc loc) {
+    Unit *u = unit_of(loc);
+    if (u && u->scoped) {
+        void *r = map_get(m, scoped_key(name, u));
+        if (r) return r;
+    }
+    return map_get(m, name);
+}
+
+// The key a declaration is registered under (`base` is its name, or `Name[]` for a generic type).
+static const char *decl_key_of(Decl *d, const char *base) {
+    if (d->unit && (d->priv || !d->unit->open)) return scoped_key(base, d->unit);
+    return base;
+}
+
+static Var *local_var(const char *name);
+
+// Is `e` the name of a module imported with `import "..." as name;` in its file?
+static Unit *alias_unit(Expr *e) {
+    if (e->kind != E_IDENT) return NULL;
+    Unit *u = unit_of(e->loc);
+    if (!u || !u->aliases.n) return NULL;
+    Unit *t = map_get(&u->aliases, e->str);
+    if (!t || local_var(e->str)) return NULL;
+    return t;
+}
+
+static Unit *alias_named(const char *alias, Loc loc) {
+    Unit *u = unit_of(loc);
+    return u && u->aliases.n ? map_get(&u->aliases, alias) : NULL;
+}
 
 static Type *ty_void, *ty_bool, *ty_i8, *ty_i16, *ty_i32, *ty_i64;
 static Type *ty_u8, *ty_u16, *ty_u32, *ty_u64, *ty_f32, *ty_f64;
@@ -137,6 +227,41 @@ static int loop_depth, defer_depth;
 static Map addr_taken;
 static Map addr_direct; // locals whose own storage is exposed: `&x`, `&x.f` (but not `&x[i]`)
 static Loc cur_loc; // source position of the statement being compiled
+
+// ---------------------------------------------------------------- error recovery
+//
+// After an error the checker goes on with the next statement, declaration or function
+// (see error_at). To keep one mistake from producing a cascade of follow-up errors, a
+// name whose declaration failed is "poisoned": anything that uses it is abandoned
+// silently (error_silent), as is anything that uses a struct whose layout failed.
+
+static Map poisoned;       // global names whose declaration failed
+static Map undef_reported; // per function: names already reported as undefined
+static bool fn_failed;     // the function being compiled had an error
+static bool in_body;       // compiling a function body (not a global initializer)
+
+static void reset_after_error(void);
+enum { SUG_VALUE, SUG_FN, SUG_TYPE };
+NORETURN static void unknown_name(Loc loc, const char *name, int what, const char *msg);
+
+// Run `body`; if it reports an error, run `on_error` and go on.
+#define GUARDED(body, on_error)                                                                                \
+    do {                                                                                                       \
+        jmp_buf jb_, *saved_rec_ = g_recover;                                                                  \
+        TEnv *saved_env_ = tenv;                                                                               \
+        Inst *saved_inst_ = cur_inst;                                                                          \
+        g_recover = &jb_;                                                                                      \
+        if (setjmp(jb_) == 0) {                                                                                \
+            body;                                                                                              \
+        } else {                                                                                               \
+            g_recover = saved_rec_;                                                                            \
+            tenv = saved_env_;                                                                                 \
+            cur_inst = saved_inst_;                                                                            \
+            reset_after_error();                                                                               \
+            on_error;                                                                                          \
+        }                                                                                                      \
+        g_recover = saved_rec_;                                                                                \
+    } while (0)
 
 static Type *new_type(TypeKind k) {
     Type *t = xalloc(sizeof *t);
@@ -241,13 +366,67 @@ static const char *type_str(Type *t) {
     return sb.s;
 }
 
+// Like type_str, but different struct types always give different strings (two files may
+// each have a private `Node`): the key of a list of type arguments.
+static void type_key_sb(StrBuf *sb, Type *t) {
+    switch (t->kind) {
+    case TY_STRUCT: sb_puts(sb, t->key); break;
+    case TY_PTR: sb_puts(sb, "*"); type_key_sb(sb, t->elem); break;
+    case TY_SLICE: sb_puts(sb, "[]"); type_key_sb(sb, t->elem); break;
+    case TY_ARRAY: sb_printf(sb, "[%lld]", (long long)t->len); type_key_sb(sb, t->elem); break;
+    case TY_FN:
+        sb_puts(sb, "fn(");
+        for (int i = 0; i < t->nparams; i++) {
+            if (i) sb_puts(sb, ",");
+            type_key_sb(sb, t->params[i]);
+        }
+        sb_puts(sb, ")");
+        type_key_sb(sb, t->ret);
+        break;
+    default: type_str_sb(sb, t);
+    }
+}
+
+static const char *targs_key(Type **ts, int n) {
+    StrBuf sb = {0};
+    sb_puts(&sb, "[");
+    for (int i = 0; i < n; i++) {
+        if (i) sb_puts(&sb, ",");
+        type_key_sb(&sb, ts[i]);
+    }
+    sb_puts(&sb, "]");
+    return sb.s;
+}
+
+// `[i64, *u8]` for messages and type names; `compact` leaves out the spaces (symbol names).
+static const char *targs_str(Type **ts, int n, bool compact) {
+    StrBuf sb = {0};
+    sb_puts(&sb, "[");
+    for (int i = 0; i < n; i++) {
+        if (i) sb_puts(&sb, compact ? "," : ", ");
+        const char *a = type_str(ts[i]);
+        if (compact) {
+            for (const char *p = a; *p; p++)
+                if (*p != ' ') sb_printf(&sb, "%c", *p);
+        } else {
+            sb_puts(&sb, a);
+        }
+    }
+    sb_puts(&sb, "]");
+    return sb.s;
+}
+
 typedef struct CV CV;
 static Type *resolve(TypeExpr *te);
+static Decl *qual_decl(const char *alias, const char *name, bool generic, Loc loc);
+static int64_t *enum_member(Expr *e);
+static Decl *const_named(Expr *e);
 static Type *resolve_alias(Decl *d);
 static bool const_eval(Expr *e, CV *out);
 static double int_to_fconst(Type *t, int64_t v, bool is_unsigned);
 
 static void ensure_fields(Type *t) {
+    if (t->broken) error_silent();
     if (t->fields_done) {
         if (t->fields_busy) // e.g. struct S { a: [sizeof(S)]u8 }
             error_at(t->decl->loc, "the layout of struct `%s` depends on its own size", t->name);
@@ -257,6 +436,10 @@ static void ensure_fields(Type *t) {
     Decl *d = t->decl;
     t->nfields = d->nparams;
     t->fields = xalloc(sizeof(Field) * (size_t)d->nparams);
+    TEnv *saved_env = tenv;
+    Inst *saved_inst = cur_inst;
+    tenv = t->env; // the field types of an instance see its type arguments (and nothing else)
+    if (t->env) cur_inst = t->inst;
     for (int i = 0; i < d->nparams; i++) {
         for (int j = 0; j < i; j++)
             if (strcmp(d->params[j].name, d->params[i].name) == 0)
@@ -266,6 +449,8 @@ static void ensure_fields(Type *t) {
         if (t->fields[i].ty->kind == TY_VOID)
             error_at(d->params[i].loc, "field `%s` cannot have type `void`", d->params[i].name);
     }
+    tenv = saved_env;
+    cur_inst = saved_inst;
     t->fields_busy = false;
 }
 
@@ -301,6 +486,7 @@ static int64_t type_size(Type *t) {
         return t->len * es;
     }
     case TY_STRUCT:
+        if (t->broken) error_silent();
         if (!t->laid_out) {
             ensure_fields(t);
             if (t->computing)
@@ -366,6 +552,8 @@ static int64_t wrap_int(Type *t, int64_t v) {
 static bool builtin_const(const char *name, bool *out) {
     if (strcmp(name, "OS_MACOS") == 0) return *out = g_target_os == OS_MACOS, true;
     if (strcmp(name, "OS_LINUX") == 0) return *out = g_target_os == OS_LINUX, true;
+    if (strcmp(name, "ARCH_X86_64") == 0) return *out = g_target_arch == ARCH_X86_64, true;
+    if (strcmp(name, "ARCH_AARCH64") == 0) return *out = g_target_arch == ARCH_AARCH64, true;
     return false;
 }
 
@@ -384,16 +572,26 @@ static bool const_eval(Expr *e, CV *out) {
         *out = (CV){0, type_size(t), 0};
         return true;
     }
-    case E_IDENT: {
-        Decl *c = map_get(&consts, e->str);
+    case E_IDENT:
+    case E_FIELD: {
+        Decl *c = const_named(e);
         if (!c) {
+            if (e->kind == E_FIELD) {
+                int64_t *v = enum_member(e);
+                if (!v) return false;
+                *out = (CV){0, *v, 0};
+                return true;
+            }
             if (!builtin_const(e->str, &bc)) return false;
             *out = (CV){2, bc, 0};
             return true;
         }
         if (c->evaluating) error_at(c->loc, "constant `%s` is defined in terms of itself", c->name);
         c->evaluating++;
+        TEnv *saved_env = tenv; // a constant is the same everywhere, also inside a generic
+        tenv = NULL;
         bool ok = const_eval(c->init, out);
+        tenv = saved_env;
         c->evaluating--;
         if (ok && c->tex) {
             Type *t = resolve(c->tex);
@@ -402,15 +600,6 @@ static bool const_eval(Expr *e, CV *out) {
         }
         return ok;
     }
-    case E_FIELD:
-        if (e->a->kind == E_IDENT) {
-            int64_t *v = map_get(&enum_vals, sfmt("%s.%s", e->a->str, e->str));
-            if (v) {
-                *out = (CV){0, *v, 0};
-                return true;
-            }
-        }
-        return false;
     case E_CAST: {
         if (!const_eval(e->a, &a)) return false;
         Type *t = resolve(e->tex);
@@ -511,8 +700,14 @@ static bool is_const_expr(Expr *e) {
     bool bc;
     switch (e->kind) {
     case E_INT: case E_FLOAT: case E_STR: case E_BOOL: case E_NULL: case E_SIZEOF: return true;
-    case E_IDENT: return map_get(&consts, e->str) || map_get(&fns, e->str) || builtin_const(e->str, &bc);
-    case E_FIELD: return e->a->kind == E_IDENT && map_get(&enum_vals, sfmt("%s.%s", e->a->str, e->str));
+    case E_IDENT:
+        return lookup(&consts, e->str, e->loc) || lookup(&fns, e->str, e->loc) || builtin_const(e->str, &bc);
+    case E_FIELD: {
+        if (enum_member(e) || const_named(e)) return true;
+        Unit *u = alias_unit(e->a);
+        Decl *d = u ? map_get(&u->exports, e->str) : NULL;
+        return d && d->kind == D_FN && !d->ntparams;
+    }
     case E_UNARY: return e->op != T_AMP && e->op != T_STAR && is_const_expr(e->a);
     case E_CAST: return is_const_expr(e->a);
     case E_BINARY: return is_const_expr(e->a) && is_const_expr(e->b);
@@ -528,32 +723,136 @@ static bool is_const_expr(Expr *e) {
 // `type Name = T;` Aliases are resolved on first use, so they can refer to
 // each other and to structs in any order.
 static Type *resolve_alias(Decl *d) {
-    Type *t = map_get(&types, d->name);
+    Type *t = map_get(&types, d->key);
     if (t) return t;
     if (d->evaluating) error_at(d->loc, "type alias `%s` is defined in terms of itself", d->name);
     d->evaluating++;
+    TEnv *saved_env = tenv; // an alias means the same everywhere, also inside a generic
+    tenv = NULL;
     t = resolve(d->tex);
+    tenv = saved_env;
     d->evaluating--;
-    map_put(&types, d->name, t);
+    map_put(&types, d->key, t);
     // an alias of an enum also names its members: `type C = Color;` gives `C.Red`
-    Decl *en = d->tex->kind == TE_NAME ? map_get(&enum_decls, d->tex->name) : NULL;
-    if (en) {
-        map_put(&enum_decls, d->name, en);
-        for (int j = 0; j < en->nmembers; j++)
-            map_put(&enum_vals, sfmt("%s.%s", d->name, en->members[j]),
-                    map_get(&enum_vals, sfmt("%s.%s", en->name, en->members[j])));
+    Decl *en = NULL;
+    if (d->tex->kind == TE_NAME && !d->tex->ntargs) {
+        if (d->tex->mod) {
+            Decl *q = qual_decl(d->tex->mod, d->tex->name, false, d->tex->loc);
+            if (q->kind == D_ENUM) en = q;
+            else if (q->kind == D_ALIAS) en = map_get(&enum_decls, q->key);
+        } else {
+            en = lookup(&enum_decls, d->tex->name, d->tex->loc);
+        }
     }
+    if (en) map_put(&enum_decls, d->key, en);
+    return t;
+}
+
+static Inst *new_inst(const char *name, Loc at) {
+    Inst *in = xalloc(sizeof *in);
+    in->name = name;
+    in->at = at;
+    in->parent = cur_inst;
+    in->depth = cur_inst ? cur_inst->depth + 1 : 1;
+    if (in->depth > MAX_INST_DEPTH)
+        error_at(at, "generic instantiation is nested more than %d levels deep (`%s`); does a generic instantiate itself with ever larger types?",
+                 MAX_INST_DEPTH, name);
+    return in;
+}
+
+static TEnv *make_env(Decl *g, Type **ta) {
+    TEnv *env = xalloc(sizeof *env);
+    env->names = g->tparams;
+    env->types = ta;
+    env->n = g->ntparams;
+    return env;
+}
+
+// Generic struct `g` with type arguments `ta`: one type per distinct list of arguments.
+static Type *instantiate_struct(Decl *g, Type **ta, Loc at) {
+    if (!g->insts) g->insts = xalloc(sizeof(Map));
+    const char *k = targs_key(ta, g->ntparams);
+    Type *t = map_get(g->insts, k);
+    if (t) {
+        if (t->broken) error_silent();
+        return t;
+    }
+    t = new_type(TY_STRUCT);
+    t->name = sfmt("%s%s", g->name, targs_str(ta, g->ntparams, false));
+    t->inst = new_inst(t->name, at);
+    t->key = sfmt("%s%s", g->key, k);
+    t->decl = g;
+    t->env = make_env(g, ta);
+    map_put(g->insts, k, t);
+    PUSH(all_structs, nall_structs, t);
+    return t;
+}
+
+// The generic struct or alias that `te` (with type arguments) names.
+static Decl *generic_type_decl(TypeExpr *te) {
+    Decl *g;
+    if (te->mod) {
+        g = qual_decl(te->mod, te->name, true, te->loc);
+    } else {
+        g = lookup(&generics, sfmt("%s[]", te->name), te->loc);
+        if (!g) {
+            if (lookup(&types, te->name, te->loc) || lookup(&aliases, te->name, te->loc))
+                error_at(te->loc, "type `%s` is not generic: it takes no type arguments", te->name);
+            unknown_name(te->loc, te->name, SUG_TYPE, sfmt("unknown type `%s`", te->name));
+        }
+    }
+    if (map_get(&poisoned, g->key)) error_silent();
+    if (g->ntparams != te->ntargs)
+        error_at(te->loc, "`%s` takes %d type argument%s, found %d", te->name, g->ntparams, g->ntparams == 1 ? "" : "s",
+                 te->ntargs);
+    return g;
+}
+
+static Type *resolve_generic(Decl *g, Type **ta, Loc at) {
+    if (g->kind == D_STRUCT) return instantiate_struct(g, ta, at);
+    if (g->evaluating) error_at(g->loc, "type alias `%s` is defined in terms of itself", g->name); // a generic alias
+    g->evaluating++;
+    TEnv *saved_env = tenv;
+    tenv = make_env(g, ta);
+    Type *t = resolve(g->tex);
+    tenv = saved_env;
+    g->evaluating--;
     return t;
 }
 
 static Type *resolve(TypeExpr *te) {
     switch (te->kind) {
     case TE_NAME: {
-        Type *t = map_get(&types, te->name);
+        if (te->ntargs) { // Name[A, B]
+            Decl *g = generic_type_decl(te);
+            Type **ta = xalloc(sizeof(Type *) * (size_t)te->ntargs);
+            for (int i = 0; i < te->ntargs; i++) ta[i] = resolve(te->targs[i]);
+            return resolve_generic(g, ta, te->loc);
+        }
+        if (tenv && !te->mod)
+            for (int i = 0; i < tenv->n; i++)
+                if (strcmp(tenv->names[i], te->name) == 0) {
+                    if (!tenv->types[i]) error_at(te->loc, "internal error: type parameter `%s` is not known yet", te->name);
+                    return tenv->types[i];
+                }
+        if (te->mod) { // mod.Name
+            Decl *d = qual_decl(te->mod, te->name, false, te->loc);
+            if (map_get(&poisoned, d->key)) error_silent();
+            if (d->kind == D_ALIAS) return resolve_alias(d);
+            Type *t = d->kind == D_STRUCT || d->kind == D_ENUM ? map_get(&types, d->key) : NULL;
+            if (!t) error_at(te->loc, "`%s.%s` is not a type", te->mod, te->name);
+            return t;
+        }
+        Type *t = lookup(&types, te->name, te->loc);
         if (!t) {
-            Decl *al = map_get(&aliases, te->name);
-            if (al) return resolve_alias(al);
-            error_at(te->loc, "unknown type `%s`", te->name);
+            Decl *al = lookup(&aliases, te->name, te->loc);
+            if (al) {
+                if (map_get(&poisoned, al->key)) error_silent();
+                return resolve_alias(al);
+            }
+            if (lookup(&generics, sfmt("%s[]", te->name), te->loc))
+                error_at(te->loc, "generic type `%s` needs type arguments: `%s[...]`", te->name, te->name);
+            unknown_name(te->loc, te->name, SUG_TYPE, sfmt("unknown type `%s`", te->name));
         }
         return t;
     }
@@ -591,7 +890,7 @@ static Type *resolve(TypeExpr *te) {
 // ---------------------------------------------------------------- IR building
 
 int add_sym(const char *name, int sect, int64_t size, int64_t align, const uint8_t *bytes) {
-    Sym s = {name, (uint8_t)sect, size, align, NULL, false, 0};
+    Sym s = {name, (uint8_t)sect, size, align, NULL, false, 0, false};
     if (bytes) {
         s.bytes = xalloc((size_t)size);
         memcpy(s.bytes, bytes, (size_t)size);
@@ -868,11 +1167,201 @@ static void store(Place p, Val v) {
     INS(.op = OP_STORE, .m = p.m, .a = val_reg(v), .size = (uint8_t)size);
 }
 
-static Var *find_var(const char *name) {
+static Var *local_var(const char *name) {
     for (Scope *s = scope; s; s = s->parent)
         for (Var *v = s->vars; v; v = v->next)
-            if (strcmp(v->name, name) == 0) return v;
-    return map_get(&globals, name);
+            if (strcmp(v->name, name) == 0) {
+                if (v->poisoned) error_silent();
+                return v;
+            }
+    return NULL;
+}
+
+// Was the declaration that `name` (written at `loc`) refers to abandoned after an error?
+static bool poisoned_name(const char *name, Loc loc) {
+    if (!poisoned.n) return false;
+    Unit *u = unit_of(loc);
+    if (u && u->scoped && map_get(&poisoned, scoped_key(name, u))) return true;
+    return map_get(&poisoned, name) != NULL;
+}
+
+// A local variable, or a global variable as seen from `loc`.
+static Var *find_var(const char *name, Loc loc) {
+    Var *v = local_var(name);
+    if (v) return v;
+    if (poisoned_name(name, loc)) error_silent();
+    return lookup(&globals, name, loc);
+}
+
+// ---------------------------------------------------------------- "did you mean ...?"
+
+// Optimal string alignment distance (insertions, deletions, substitutions and
+// swaps of neighbours), ignoring case; NULL-safe, gives up beyond 64 bytes.
+static int edit_distance(const char *a, const char *b) {
+    int n = (int)strlen(a), m = (int)strlen(b);
+    if (n > 64 || m > 64) return 99;
+    int d[65][65];
+    for (int i = 0; i <= n; i++) d[i][0] = i;
+    for (int j = 0; j <= m; j++) d[0][j] = j;
+    for (int i = 1; i <= n; i++)
+        for (int j = 1; j <= m; j++) {
+            int ca = a[i - 1] | 0x20, cb = b[j - 1] | 0x20; // ASCII letters compare without case
+            int cost = ca != cb, v = d[i - 1][j - 1] + cost;
+            if (d[i - 1][j] + 1 < v) v = d[i - 1][j] + 1;
+            if (d[i][j - 1] + 1 < v) v = d[i][j - 1] + 1;
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && d[i - 2][j - 2] + 1 < v)
+                v = d[i - 2][j - 2] + 1;
+            d[i][j] = v;
+        }
+    return d[n][m];
+}
+
+typedef struct {
+    const char *name; // the misspelled name
+    const char *best;
+    int dist;
+} Suggest;
+
+static Unit *sg_unit; // the file the misspelled name is in: its scoped names are candidates
+
+// Consider `cand` (only the part after `prefix`, which it must start with).
+static void suggest_try(Suggest *sg, const char *cand, const char *prefix) {
+    if (!cand) return;
+    if (prefix) {
+        size_t pl = strlen(prefix);
+        if (strncmp(cand, prefix, pl) != 0) return;
+        cand += pl;
+    }
+    const char *at = strchr(cand, '@');
+    if (at) { // a scoped key `name@N` (or `Type@N.method`): a candidate only in file N
+        if (!sg_unit || atoi(at + 1) != sg_unit->id) return;
+        const char *rest = at + 1;
+        while (*rest >= '0' && *rest <= '9') rest++;
+        cand = sfmt("%.*s%s", (int)(at - cand), cand, rest);
+    }
+    size_t cl = strlen(cand);
+    if (cl > 2 && strcmp(cand + cl - 2, "[]") == 0) cand = xstrndup(cand, cl - 2); // a generic: `Vec[]`
+    if (strchr(cand, '.') || strcmp(cand, sg->name) == 0) return;
+    if (strncmp(cand, "rt_", 3) == 0 && strncmp(sg->name, "rt_", 3) != 0) return; // runtime internals
+    int len = (int)strlen(sg->name), lim = len / 3 < 3 ? len / 3 : 3;
+    int d = edit_distance(sg->name, cand);
+    if (d <= lim && d < sg->dist) sg->best = cand, sg->dist = d;
+}
+
+static void suggest_map(Suggest *sg, Map *m, const char *prefix) {
+    for (int i = 0; i < m->cap; i++)
+        if (m->keys[i]) suggest_try(sg, m->keys[i], prefix);
+}
+
+static const char *const builtin_fns[] = {"print", "println", "printf", "printfln", "eprintf", "eprintfln",
+                                          "format", "syscall", "sqrt", "mem_copy", "mem_fill", "assert"};
+static const char *const builtin_consts[] = {"OS_MACOS", "OS_LINUX", "ARCH_X86_64", "ARCH_AARCH64"};
+
+static void suggest_help(Suggest *sg) {
+    if (sg->best) error_help("did you mean `%s`?", sg->best);
+}
+
+// Report that `name` (used as a value, a function or a type) does not exist, with a
+// suggestion. Silent when the name's own declaration failed, and for the second use
+// of the same undefined name in a function.
+NORETURN static void unknown_name(Loc loc, const char *name, int what, const char *msg) {
+    if (poisoned_name(name, loc)) error_silent();
+    const char *key = what == SUG_TYPE ? sfmt("type %s", name) : name;
+    if (map_get(&undef_reported, key)) error_silent();
+    map_put(&undef_reported, key, (void *)1);
+    Suggest sg = {name, NULL, 99};
+    sg_unit = unit_of(loc);
+    if (what == SUG_TYPE) {
+        suggest_map(&sg, &types, NULL);
+        suggest_map(&sg, &aliases, NULL);
+        suggest_map(&sg, &generics, NULL);
+        if (tenv)
+            for (int i = 0; i < tenv->n; i++) suggest_try(&sg, tenv->names[i], NULL);
+    } else {
+        for (Scope *sc = scope; sc; sc = sc->parent) // locals first: the nearest wins a tie
+            for (Var *v = sc->vars; v; v = v->next) suggest_try(&sg, v->name, NULL);
+        suggest_map(&sg, &fns, NULL);
+        suggest_map(&sg, &gfns, NULL);
+        for (size_t i = 0; i < sizeof builtin_fns / sizeof *builtin_fns; i++) suggest_try(&sg, builtin_fns[i], NULL);
+        if (what == SUG_VALUE) {
+            suggest_map(&sg, &globals, NULL);
+            suggest_map(&sg, &consts, NULL);
+            for (size_t i = 0; i < sizeof builtin_consts / sizeof *builtin_consts; i++)
+                suggest_try(&sg, builtin_consts[i], NULL);
+        }
+    }
+    suggest_help(&sg);
+    error_at(loc, "%s", msg);
+}
+
+// `member` is not a field or method of struct `st` (or a member of the type registered as
+// `tkey`: an enum's members, a struct's functions).
+NORETURN static void unknown_member(Loc loc, Type *st, const char *tkey, const char *member, const char *msg) {
+    if (tkey && map_get(&poisoned, tkey)) error_silent();
+    if (st && st->kind == TY_STRUCT && map_get(&poisoned, sfmt("%s.%s", st->key, member))) error_silent();
+    Suggest sg = {member, NULL, 99};
+    sg_unit = NULL;
+    if (st && st->kind == TY_STRUCT) {
+        for (int i = 0; i < st->nfields; i++) suggest_try(&sg, st->fields[i].name, NULL);
+        suggest_map(&sg, &fns, sfmt("%s.", st->key));
+        if (st->env) suggest_map(&sg, &gmethods, sfmt("%s.", st->decl->key));
+    }
+    if (tkey) {
+        suggest_map(&sg, &enum_vals, sfmt("%s.", tkey));
+        suggest_map(&sg, &fns, sfmt("%s.", tkey));
+    }
+    suggest_help(&sg);
+    error_at(loc, "%s", msg);
+}
+
+// The public declaration `name` of the module imported as `alias` (in the file of `loc`);
+// with `generic`, the generic struct or alias of that name. An error if there is none.
+static Decl *qual_decl(const char *alias, const char *name, bool generic, Loc loc) {
+    Unit *u = alias_named(alias, loc);
+    if (!u) error_at(loc, "unknown module `%s` (import it with `import \"...\" as %s;`)", alias, alias);
+    const char *k = generic ? sfmt("%s[]", name) : name;
+    Decl *d = map_get(&u->exports, k);
+    if (d) return d;
+    Decl *p = map_get(&u->privs, k);
+    if (p) error_at(loc, "`%s` is private to `%s`", name, u->file);
+    if (generic && map_get(&u->exports, name)) error_at(loc, "type `%s.%s` is not generic: it takes no type arguments", alias, name);
+    if (!generic && map_get(&u->exports, k = sfmt("%s[]", name)))
+        error_at(loc, "generic type `%s.%s` needs type arguments: `%s.%s[...]`", alias, name, alias, name);
+    Suggest sg = {name, NULL, 99};
+    sg_unit = NULL;
+    suggest_map(&sg, &u->exports, NULL);
+    suggest_help(&sg);
+    error_at(loc, "module `%s` (`%s`) has no `%s`", alias, u->file, name);
+}
+
+// A private declaration may only be used in its own file.
+static void check_access(Decl *d, const char *what, Loc loc) {
+    if (d && d->priv && d->unit != unit_of(loc)) error_at(loc, "%s is private to `%s`", what, d->unit->file);
+}
+
+// `NAME` or `mod.NAME` naming a constant (local variables do not hide it here).
+static Decl *const_named(Expr *e) {
+    if (e->kind == E_IDENT) return lookup(&consts, e->str, e->loc);
+    if (e->kind != E_FIELD) return NULL;
+    Unit *u = alias_unit(e->a);
+    if (!u) return NULL;
+    Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
+    return d->kind == D_CONST ? map_get(&consts, d->key) : NULL;
+}
+
+// The enum that `e` names (`Color` or `mod.Color`, also through aliases), or NULL.
+static Decl *enum_named(Expr *e) {
+    if (e->kind == E_IDENT) return lookup(&enum_decls, e->str, e->loc);
+    if (e->kind != E_FIELD || !alias_unit(e->a)) return NULL;
+    Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
+    return d->kind == D_ENUM || d->kind == D_ALIAS ? map_get(&enum_decls, d->key) : NULL;
+}
+
+// `Enum.Member` or `mod.Enum.Member`: the member's value, or NULL.
+static int64_t *enum_member(Expr *e) {
+    if (e->kind != E_FIELD) return NULL;
+    Decl *en = enum_named(e->a);
+    return en ? map_get(&enum_vals, sfmt("%s.%s", en->key, e->str)) : NULL;
 }
 
 static Var *declare_var(const char *name, Type *ty, bool mut) {
@@ -940,6 +1429,7 @@ static void add_ref(int fn) {
 // ---------------------------------------------------------------- expressions
 
 static Val gen_expr(Expr *e, Type *hint);
+static Val gen_try(Expr *e, Type *hint);
 static Place gen_place(Expr *e);
 static bool gen_field(Expr *e, Place *p, Val *v);
 static Val gen_slice(Expr *e);
@@ -1098,11 +1588,15 @@ static void gen_fail_tails(void) {
             add_ref(fail_fns[k]->id);
             INS(.op = OP_CALL, .fn = fail_fns[k]->id, .args = args, .nargs = 1);
         } else { // write(2, message, length); exit(1)
-            bool mac = g_target_os == OS_MACOS;
+            // system call numbers: write and exit (on macOS the same for both architectures:
+            // the AArch64 back end turns the class prefix 0x2000000 into its own convention)
+            bool mac = g_target_os == OS_MACOS, a64 = g_target_arch == ARCH_AARCH64;
+            int64_t sys_write = mac ? 0x2000004 : a64 ? 64 : 1;
+            int64_t sys_exit = mac ? 0x2000001 : a64 ? 94 : 231;
             Mem gm = NOMEM;
             gm.sym = raw_fail_sym;
             int *wa = xalloc(sizeof(int) * 4), *ea = xalloc(sizeof(int) * 2);
-            wa[0] = val_reg(v_imm(ty_i64, mac ? 0x2000004 : 1));
+            wa[0] = val_reg(v_imm(ty_i64, sys_write));
             wa[1] = val_reg(v_imm(ty_i64, 2));
             wa[2] = new_vreg(CLS_GP);
             INS(.op = OP_LOAD, .dst = wa[2], .m = gm, .size = 8);
@@ -1110,7 +1604,7 @@ static void gen_fail_tails(void) {
             wa[3] = new_vreg(CLS_GP);
             INS(.op = OP_LOAD, .dst = wa[3], .m = gm, .size = 8);
             INS(.op = OP_SYSCALL, .dst = new_vreg(CLS_GP), .args = wa, .nargs = 4);
-            ea[0] = val_reg(v_imm(ty_i64, mac ? 0x2000001 : 231));
+            ea[0] = val_reg(v_imm(ty_i64, sys_exit));
             ea[1] = val_reg(v_imm(ty_i64, 1));
             INS(.op = OP_SYSCALL, .dst = new_vreg(CLS_GP), .args = ea, .nargs = 2);
         }
@@ -1277,8 +1771,12 @@ static bool is_literalish(Expr *e, int depth) {
     case E_BINARY:
         return binop_is_arith(e->op) && is_literalish(e->a, depth) && is_literalish(e->b, depth);
     case E_IDENT: {
-        if (find_var(e->str)) return false;
-        Decl *c = map_get(&consts, e->str);
+        if (find_var(e->str, e->loc)) return false;
+        Decl *c = lookup(&consts, e->str, e->loc);
+        return c && !c->tex && is_literalish(c->init, depth + 1);
+    }
+    case E_FIELD: {
+        Decl *c = alias_unit(e->a) ? const_named(e) : NULL;
         return c && !c->tex && is_literalish(c->init, depth + 1);
     }
     default: return false;
@@ -1720,13 +2218,309 @@ static int agg_arg(Val a) {
     return mem_addr(tmp);
 }
 
-// The name functions of a type are registered under: an alias of a struct
-// stands for the struct itself.
-static const char *type_name(Type *t, const char *written) { return t->kind == TY_STRUCT ? t->name : written; }
+// ---------------------------------------------------------------- generics
+
+static Type *fn_signature(Decl *d);
+static void add_func(Fn *f, const char *symbol, Decl *d, Type *recv);
+
+static Type *resolve_in(TypeExpr *te, TEnv *env) {
+    TEnv *saved = tenv;
+    tenv = env;
+    Type *t = resolve(te);
+    tenv = saved;
+    return t;
+}
+
+static char *no_spaces(const char *s) {
+    char *r = xalloc(strlen(s) + 1), *q = r;
+    for (; *s; s++)
+        if (*s != ' ') *q++ = *s;
+    return r;
+}
+
+// The (non-generic) struct a method with type parameters of its own belongs to.
+static Type *method_struct(Decl *g) {
+    const char *dot = strchr(g->name, '.');
+    if (!dot || g->recv_generic) return NULL;
+    Type *t = lookup(&types, xstrndup(g->name, (size_t)(dot - g->name)), g->loc);
+    return t && t->kind == TY_STRUCT ? t : NULL;
+}
+
+static Fn failed_inst; // marks an instance whose signature had an error
+
+// Generic function (or method) `g` with all its type arguments `ta`; `recv` is the struct
+// instance for a method of a generic struct. One function per distinct list of arguments.
+static Fn *instantiate_fn(Decl *g, Type **ta, Type *recv, Loc at) {
+    if (!g->insts) g->insts = xalloc(sizeof(Map));
+    const char *k = targs_key(ta, g->ntparams);
+    Fn *f = map_get(g->insts, k);
+    if (f == &failed_inst) error_silent();
+    if (f) return f;
+    int nown = g->ntparams - g->nrecv_tparams;
+    const char *own = nown ? targs_str(ta + g->nrecv_tparams, nown, false) : "";
+    const char *dot = strchr(g->name, '.');
+    const char *name = recv ? sfmt("%s%s%s", recv->name, dot, own) : sfmt("%s%s", g->name, own);
+    Inst *in = new_inst(name, at);
+    map_put(g->insts, k, &failed_inst);
+    TEnv *saved = tenv;
+    Inst *saved_inst = cur_inst;
+    tenv = make_env(g, ta);
+    cur_inst = in;
+    Type *ft = fn_signature(g);
+    f = xalloc(sizeof *f);
+    *f = (Fn){name, ft, g, nfn_list, tenv, in};
+    tenv = saved;
+    cur_inst = saved_inst;
+    map_put(g->insts, k, f);
+    add_func(f, no_spaces(name), g, recv ? recv : method_struct(g));
+    return f;
+}
+
+// The method `name` of struct type `st`, a method of a generic struct being instantiated
+// for `st`'s type arguments; NULL if there is none. A method with type parameters of its
+// own is not instantiated here: it comes back in *tmpl.
+static Fn *find_method(Type *st, const char *name, Loc loc, Decl **tmpl) {
+    *tmpl = NULL;
+    Fn *f = map_get(&fns, sfmt("%s.%s", st->key, name));
+    if (f) {
+        check_access(f->d, sfmt("method `%s.%s`", st->name, name), loc);
+        return f;
+    }
+    Decl *g = map_get(&gmethods, sfmt("%s.%s", st->env ? st->decl->key : st->key, name));
+    if (!g) return NULL;
+    check_access(g, sfmt("method `%s.%s`", st->name, name), loc);
+    if (map_get(&poisoned, g->key)) error_silent();
+    if (g->ntparams > g->nrecv_tparams) {
+        *tmpl = g;
+        return NULL;
+    }
+    return instantiate_fn(g, st->env->types, st, loc);
+}
+
+// Does `te` mention a type parameter of `env` that has no type yet?
+static bool mentions_unbound(TypeExpr *te, TEnv *env) {
+    if (!te) return false;
+    switch (te->kind) {
+    case TE_NAME:
+        if (!te->mod && !te->ntargs)
+            for (int i = 0; i < env->n; i++)
+                if (strcmp(env->names[i], te->name) == 0) return !env->types[i];
+        for (int i = 0; i < te->ntargs; i++)
+            if (mentions_unbound(te->targs[i], env)) return true;
+        return false;
+    case TE_PTR:
+    case TE_SLICE:
+    case TE_ARRAY: return mentions_unbound(te->elem, env);
+    case TE_FN:
+        for (int i = 0; i < te->nparams; i++)
+            if (mentions_unbound(te->params[i], env)) return true;
+        return mentions_unbound(te->ret, env);
+    }
+    return false;
+}
+
+// Match parameter type `te` against the argument type `t`, giving the parameters of `env`
+// that are still open the types they correspond to. A mismatch is left for the call to report.
+static void unify(TypeExpr *te, Type *t, TEnv *env) {
+    switch (te->kind) {
+    case TE_NAME:
+        if (!te->mod && !te->ntargs) {
+            for (int i = 0; i < env->n; i++)
+                if (strcmp(env->names[i], te->name) == 0) {
+                    if (!env->types[i]) env->types[i] = t;
+                    return;
+                }
+            return;
+        }
+        if (te->ntargs) {
+            Unit *u = te->mod ? alias_named(te->mod, te->loc) : NULL;
+            Decl *g = te->mod ? (u ? map_get(&u->exports, sfmt("%s[]", te->name)) : NULL)
+                              : lookup(&generics, sfmt("%s[]", te->name), te->loc);
+            if (!g || g->ntparams != te->ntargs) return;
+            if (g->kind == D_ALIAS && !g->evaluating) { // a generic alias: match what it stands for
+                Type **sub = xalloc(sizeof(Type *) * (size_t)g->ntparams);
+                TEnv senv = {g->tparams, sub, g->ntparams};
+                g->evaluating++;
+                unify(g->tex, t, &senv);
+                g->evaluating--;
+                for (int i = 0; i < te->ntargs; i++)
+                    if (sub[i]) unify(te->targs[i], sub[i], env);
+            } else if (t->kind == TY_STRUCT && t->env && g == t->decl) {
+                for (int i = 0; i < te->ntargs; i++) unify(te->targs[i], t->env->types[i], env);
+            }
+        }
+        return;
+    case TE_PTR:
+        if (t->kind == TY_PTR) unify(te->elem, t->elem, env);
+        return;
+    case TE_SLICE:
+        if (t->kind == TY_SLICE) unify(te->elem, t->elem, env);
+        else if (t->kind == TY_PTR && t->elem->kind == TY_ARRAY) unify(te->elem, t->elem->elem, env); // &array
+        return;
+    case TE_ARRAY:
+        if (t->kind == TY_ARRAY) unify(te->elem, t->elem, env);
+        return;
+    case TE_FN:
+        if (t->kind != TY_FN || t->nparams != te->nparams) return;
+        for (int i = 0; i < te->nparams; i++) unify(te->params[i], t->params[i], env);
+        if (te->ret) unify(te->ret, t->ret, env);
+        return;
+    }
+}
+
+static bool is_literalish(Expr *e, int depth);
+
+// A call of generic `g` whose type arguments ta[] (the first ones may be fixed already: a
+// method's struct arguments) are inferred from the arguments, left to right. Arguments are
+// evaluated in order, except that literals (and `null`), which have no side effects, wait
+// until another argument has fixed the type they should take. Their registers are stored in
+// regs[], ready to be passed.
+static Fn *infer_call(Expr *e, Decl *g, Type **ta, Type *recv, int has_self, int *regs) {
+    TEnv env = {g->tparams, ta, g->ntparams};
+    int n = e->nargs;
+    if (n + has_self != g->nparams)
+        error_at(e->loc, "wrong number of arguments: expected %d, found %d", g->nparams - has_self, n);
+    Val *vals = xalloc(sizeof(Val) * (size_t)(n + 1));
+    bool *done = xalloc((size_t)n + 1), *evaluated = xalloc((size_t)n + 1);
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < n; i++) {
+            if (evaluated[i]) continue;
+            Expr *ax = e->args[i];
+            TypeExpr *pte = g->params[i + has_self].tex;
+            bool open = mentions_unbound(pte, &env);
+            if (pass == 0 && open && (ax->kind == E_NULL || is_literalish(ax, 0))) continue;
+            Type *pt = open ? NULL : resolve_in(pte, &env);
+            vals[i] = gen_expr(ax, pt);
+            evaluated[i] = true;
+            if (open) {
+                if (vals[i].ty->kind == TY_VOID) error_at(ax->loc, "cannot bind a `void` value");
+                unify(pte, vals[i].ty, &env);
+                if (mentions_unbound(pte, &env)) continue;
+                pt = resolve_in(pte, &env);
+            }
+            vals[i] = coerce(vals[i], pt, ax->loc, "argument");
+            regs[i] = is_agg(pt) ? agg_arg(vals[i]) : val_reg(vals[i]);
+            done[i] = true;
+        }
+    for (int k = 0; k < g->ntparams; k++)
+        if (!ta[k]) {
+            const char *base = recv ? sfmt("%s%s", recv->name, strchr(g->name, '.')) : g->name;
+            if (!recv && g->recv_generic) base = sfmt("%s", g->name);
+            error_at(e->loc, "cannot infer the type parameter `%s` of `%s` from the arguments%s", g->tparams[k], base,
+                     recv ? "" : sfmt("; give the type arguments: `%s[...](...)`", g->name));
+        }
+    if (!recv && g->recv_generic) { // `Pair.new(1, 2)`: the struct's type arguments came from the arguments too
+        const char *dot = strrchr(g->key, '.');
+        Decl *sd = map_get(&generics, xstrndup(g->key, (size_t)(dot - g->key)));
+        recv = instantiate_struct(sd, ta, e->loc);
+    }
+    Fn *f = instantiate_fn(g, ta, recv, e->loc);
+    for (int i = 0; i < n; i++)
+        if (!done[i]) {
+            Type *pt = f->ty->params[i + has_self];
+            vals[i] = coerce(vals[i], pt, e->args[i]->loc, "argument");
+            regs[i] = is_agg(pt) ? agg_arg(vals[i]) : val_reg(vals[i]);
+        }
+    return f;
+}
+
+// The generic function named by `e` (`f` or `mod.f`, not hidden by a variable), or NULL.
+static Decl *generic_fn_named(Expr *e) {
+    if (e->kind == E_IDENT) return find_var(e->str, e->loc) ? NULL : lookup(&gfns, e->str, e->loc);
+    if (e->kind != E_FIELD || !alias_unit(e->a)) return NULL;
+    Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
+    return d->kind == D_FN && d->ntparams ? map_get(&gfns, d->key) : NULL;
+}
+
+// The generic struct or alias named by `e` (`Vec` or `mod.Vec`, about to get type arguments).
+static bool names_generic_type(Expr *e) {
+    if (e->kind == E_IDENT) return !local_var(e->str) && lookup(&generics, sfmt("%s[]", e->str), e->loc);
+    if (e->kind != E_FIELD || !alias_unit(e->a)) return false;
+    return map_get(&alias_unit(e->a)->exports, sfmt("%s[]", e->str)) != NULL;
+}
+
+// `Pair.new` where `Pair` is a generic struct named without type arguments: the method
+// template, whose struct arguments are then inferred like its own (NULL if there is none).
+static Decl *generic_struct_method(Expr *c) {
+    Decl *sd;
+    if (c->a->kind == E_IDENT) sd = lookup(&generics, sfmt("%s[]", c->a->str), c->a->loc);
+    else sd = map_get(&alias_unit(c->a->a)->exports, sfmt("%s[]", c->a->str));
+    if (!sd || sd->kind != D_STRUCT) return NULL;
+    Decl *g = map_get(&gmethods, sfmt("%s.%s", sd->key, c->str));
+    if (!g) {
+        Suggest sg = {c->str, NULL, 99};
+        sg_unit = NULL;
+        suggest_map(&sg, &gmethods, sfmt("%s.", sd->key));
+        suggest_help(&sg);
+        error_at(c->loc, "generic struct `%s` has no function `%s`", sd->name, c->str);
+    }
+    check_access(g, sfmt("method `%s.%s`", sd->name, c->str), c->loc);
+    if (map_get(&poisoned, g->key)) error_silent();
+    return g;
+}
+
+// `f[A, B]`: the instance of generic function `g`.
+static Fn *explicit_instance(Expr *e, Decl *g) {
+    int n = e->nargs ? e->nargs : 1;
+    if (n != g->ntparams)
+        error_at(e->loc, "`%s` takes %d type argument%s, found %d", g->name, g->ntparams, g->ntparams == 1 ? "" : "s", n);
+    Type **ta = xalloc(sizeof(Type *) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        Expr *ax = e->nargs ? e->args[i] : e->b;
+        TypeExpr *te = expr_to_type(ax);
+        if (!te) error_at(ax->loc, "type argument %d of `%s` is not a type", i + 1, g->name);
+        ta[i] = resolve(te);
+    }
+    return instantiate_fn(g, ta, NULL, e->loc);
+}
+
+// The type that expression `e` names, when it names one (`Point`, `T`, `Vec[i64]`,
+// `mod.Point`, `mod.Vec[i64]`) and no variable hides it; NULL otherwise.
+static Type *type_named_by(Expr *e) {
+    switch (e->kind) {
+    case E_IDENT:
+        if (find_var(e->str, e->loc)) return NULL;
+        if (tenv)
+            for (int i = 0; i < tenv->n; i++)
+                if (strcmp(tenv->names[i], e->str) == 0) return tenv->types[i];
+        return lookup(&types, e->str, e->loc);
+    case E_INDEX:
+        if (!e->b || !names_generic_type(e->a)) return NULL;
+        {
+            TypeExpr *te = expr_to_type(e);
+            if (!te) error_at(e->loc, "the type arguments of `%s` must be types", e->a->str);
+            return resolve(te);
+        }
+    case E_FIELD: {
+        Unit *u = alias_unit(e->a);
+        if (!u) return NULL;
+        Decl *d = map_get(&u->exports, e->str);
+        if (!d || (d->kind != D_STRUCT && d->kind != D_ENUM && d->kind != D_ALIAS)) return NULL;
+        return resolve(expr_to_type(e));
+    }
+    default: return NULL;
+    }
+}
+
+// The key under which the functions and members of the type `e` names are registered:
+// a struct's key, or an enum's (also through an alias).
+static const char *type_key_of(Type *t, Expr *e) {
+    if (t->kind == TY_STRUCT) return t->key;
+    Decl *en = enum_named(e);
+    return en ? en->key : e->kind == E_IDENT ? e->str : NULL;
+}
+
+// A missing piece of the runtime is reported once, not at every use.
+static NORETURN void runtime_missing(Loc loc, const char *what, const char *name) {
+    static Map reported;
+    if (map_get(&reported, name)) error_silent();
+    map_put(&reported, name, (void *)1);
+    error_at(loc, "the runtime %s `%s` is missing (is the standard library loaded?)", what, name);
+}
 
 static Fn *need_fn(const char *name, Loc loc) {
     Fn *f = map_get(&fns, name);
-    if (!f) error_at(loc, "the runtime function `%s` is missing (is the standard library loaded?)", name);
+    if (!f) runtime_missing(loc, "function", name);
     return f;
 }
 
@@ -1737,6 +2531,36 @@ static void call_void1(const char *name, int arg, Loc loc) {
     add_ref(f->id);
     INS(.op = OP_CALL, .fn = f->id, .args = args, .nargs = 1);
 }
+
+// print and println: one value, by its type.
+static void print_val(Val a, Loc loc) {
+    Type *t = a.ty;
+    bool bytes = t->kind == TY_PTR && t->elem->kind == TY_INT && t->elem->bits == 8;
+    bool byte_array = t->kind == TY_PTR && t->elem->kind == TY_ARRAY && t->elem->elem->kind == TY_INT &&
+                      t->elem->elem->bits == 8; // &buf, where buf is a [N]u8 holding a C string
+    if (bytes || byte_array) call_void1("print_str", val_reg(a), loc);
+    else if (t->kind == TY_INT) call_void1(t->sign ? "print_int" : "print_uint", val_reg(a), loc);
+    else if (t->kind == TY_BOOL) call_void1("print_bool", val_reg(a), loc);
+    else if (t->kind == TY_FLOAT) call_void1("print_float", val_reg(gen_cast(a, ty_f64, loc)), loc);
+    else if (is_ptrlike(t)) call_void1("print_hex", val_reg(a), loc);
+    else if (t->kind == TY_SLICE && is_byte(t->elem)) { // the bytes of a []u8
+        Fn *f = need_fn("print_bytes", loc);
+        int *args = xalloc(sizeof(int) * 2);
+        Mem lm = a.m;
+        lm.disp += 8;
+        args[0] = new_vreg(CLS_GP), args[1] = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = args[0], .m = a.m, .size = 8);
+        INS(.op = OP_LOAD, .dst = args[1], .m = lm, .size = 8);
+        add_ref(f->id);
+        INS(.op = OP_CALL, .fn = f->id, .args = args, .nargs = 2);
+    } else if (t->kind == TY_SLICE) {
+        error_at(loc, "cannot print a value of type `%s` (only `[]u8` prints as text; print the elements in a loop)",
+                 type_str(t));
+    } else error_at(loc, "cannot print a value of type `%s`", type_str(t));
+}
+
+enum { FMT_PRINTF, FMT_PRINTFLN, FMT_EPRINTF, FMT_EPRINTFLN, FMT_FORMAT };
+static Val gen_format(Expr *e, const char *name, int kind);
 
 // Compiler-provided functions. Returns false if `name` is not one of them.
 static bool gen_builtin(Expr *e, const char *name, Val *out) {
@@ -1780,36 +2604,16 @@ static bool gen_builtin(Expr *e, const char *name, Val *out) {
         return true;
     }
     if (strcmp(name, "print") == 0 || strcmp(name, "println") == 0) {
-        for (int i = 0; i < e->nargs; i++) {
-            Val a = gen_expr(e->args[i], NULL);
-            Loc loc = e->args[i]->loc;
-            Type *t = a.ty;
-            bool bytes = t->kind == TY_PTR && t->elem->kind == TY_INT && t->elem->bits == 8;
-            bool byte_array = t->kind == TY_PTR && t->elem->kind == TY_ARRAY && t->elem->elem->kind == TY_INT &&
-                              t->elem->elem->bits == 8; // &buf, where buf is a [N]u8 holding a C string
-            if (bytes || byte_array) call_void1("print_str", val_reg(a), loc);
-            else if (t->kind == TY_INT) call_void1(t->sign ? "print_int" : "print_uint", val_reg(a), loc);
-            else if (t->kind == TY_BOOL) call_void1("print_bool", val_reg(a), loc);
-            else if (t->kind == TY_FLOAT) call_void1("print_float", val_reg(gen_cast(a, ty_f64, loc)), loc);
-            else if (is_ptrlike(t)) call_void1("print_hex", val_reg(a), loc);
-            else if (t->kind == TY_SLICE && is_byte(t->elem)) { // the bytes of a []u8
-                Fn *f = need_fn("print_bytes", loc);
-                int *args = xalloc(sizeof(int) * 2);
-                Mem lm = a.m;
-                lm.disp += 8;
-                args[0] = new_vreg(CLS_GP), args[1] = new_vreg(CLS_GP);
-                INS(.op = OP_LOAD, .dst = args[0], .m = a.m, .size = 8);
-                INS(.op = OP_LOAD, .dst = args[1], .m = lm, .size = 8);
-                add_ref(f->id);
-                INS(.op = OP_CALL, .fn = f->id, .args = args, .nargs = 2);
-            } else if (t->kind == TY_SLICE) {
-                error_at(loc, "cannot print a value of type `%s` (only `[]u8` prints as text; print the elements in a loop)",
-                         type_str(t));
-            } else error_at(loc, "cannot print a value of type `%s`", type_str(t));
-        }
+        for (int i = 0; i < e->nargs; i++) print_val(gen_expr(e->args[i], NULL), e->args[i]->loc);
         if (name[5]) call_void1("print_char", val_reg(v_imm(ty_u8, '\n')), e->loc);
         return true;
     }
+    static const char *const fmt_names[] = {"printf", "printfln", "eprintf", "eprintfln", "format"};
+    for (int k = 0; k < 5; k++)
+        if (strcmp(name, fmt_names[k]) == 0) {
+            *out = gen_format(e, name, k);
+            return true;
+        }
     if (strcmp(name, "assert") == 0) { // always checked, also with --unchecked
         if (e->nargs != 1) error_at(e->loc, "`assert` takes one argument, the condition");
         int ok = new_block(), stub = new_block();
@@ -1828,15 +2632,53 @@ static Val gen_call(Expr *e) {
     int callee = -1;
     Val self = {0};
     int has_self = 0;
+    Decl *tmpl = NULL;     // a generic whose type arguments come from the arguments
+    Type **targs = NULL;   // ... those fixed already (a method's struct arguments)
+    Type *recv = NULL;     // ... the struct instance of a method
+    Type *self_st = NULL;  // a generic method called as v.m(...): the struct, and where v is
+    Mem self_m = NOMEM;
+    Type *nt;
+    Decl *g;
 
-    if (c->kind == E_IDENT && !find_var(c->str) && !map_get(&consts, c->str)) {
-        direct = map_get(&fns, c->str);
+    if (c->kind == E_IDENT && !find_var(c->str, c->loc) && !lookup(&consts, c->str, c->loc)) {
+        direct = lookup(&fns, c->str, c->loc);
         Val bv;
-        if (!direct && gen_builtin(e, c->str, &bv)) return bv;
-        if (!direct) error_at(c->loc, "undefined function `%s`", c->str);
-    } else if (c->kind == E_FIELD && c->a->kind == E_IDENT && !find_var(c->a->str) && map_get(&types, c->a->str)) {
-        direct = map_get(&fns, sfmt("%s.%s", type_name(map_get(&types, c->a->str), c->a->str), c->str)); // Type.function(...)
-        if (!direct) error_at(c->loc, "type `%s` has no function `%s`", c->a->str, c->str);
+        if (!direct && (tmpl = lookup(&gfns, c->str, c->loc))) {
+            if (map_get(&poisoned, tmpl->key)) error_silent();
+        } else {
+            if (!direct && gen_builtin(e, c->str, &bv)) return bv;
+            if (!direct) unknown_name(c->loc, c->str, SUG_FN, sfmt("undefined function `%s`", c->str));
+        }
+    } else if (c->kind == E_INDEX && (g = generic_fn_named(c->a))) { // f[A, B](...)
+        direct = explicit_instance(c, g);
+    } else if (c->kind == E_FIELD && alias_unit(c->a) && !type_named_by(c)) { // mod.f(...)
+        Decl *d = qual_decl(c->a->str, c->str, false, c->loc);
+        if (map_get(&poisoned, d->key)) error_silent();
+        if (d->kind == D_FN && d->ntparams) tmpl = map_get(&gfns, d->key);
+        else if (d->kind == D_FN) direct = map_get(&fns, d->key);
+        else {
+            Val cv = gen_expr(c, NULL); // a variable or constant holding a function
+            if (cv.ty->kind != TY_FN) error_at(c->loc, "cannot call a value of type `%s`", type_str(cv.ty));
+            fty = cv.ty;
+            callee = val_reg(stable(cv));
+        }
+    } else if (c->kind == E_FIELD && (nt = type_named_by(c->a))) { // Type.function(...)
+        direct = nt->kind == TY_STRUCT ? find_method(nt, c->str, c->loc, &tmpl) : NULL;
+        if (!direct && !tmpl) {
+            const char *tk = type_key_of(nt, c->a);
+            direct = tk && nt->kind != TY_STRUCT ? map_get(&fns, sfmt("%s.%s", tk, c->str)) : NULL;
+            if (!direct) {
+                const char *written = c->a->kind == E_IDENT ? c->a->str : type_str(nt);
+                unknown_member(c->loc, nt, tk, c->str, sfmt("type `%s` has no function `%s`", written, c->str));
+            }
+        }
+        if (tmpl) {
+            recv = nt->env ? nt : NULL;
+            targs = xalloc(sizeof(Type *) * (size_t)tmpl->ntparams);
+            for (int i = 0; i < tmpl->nrecv_tparams; i++) targs[i] = nt->env->types[i];
+        }
+    } else if (c->kind == E_FIELD && names_generic_type(c->a) && (tmpl = generic_struct_method(c))) { // Pair.new(...)
+        targs = xalloc(sizeof(Type *) * (size_t)tmpl->ntparams);
     } else if (c->kind == E_FIELD) {
         Val bv = gen_expr(c->a, NULL);
         Type *st = bv.ty->kind == TY_PTR ? bv.ty->elem : bv.ty;
@@ -1852,13 +2694,22 @@ static Val gen_call(Expr *e) {
             fty = fv.ty;
             callee = fv.reg;
         } else {
-            direct = map_get(&fns, sfmt("%s.%s", st->name, c->str));
-            if (!direct) error_at(c->loc, "struct `%s` has no field or method `%s`", st->name, c->str);
-            Type *p0 = direct->ty->nparams ? direct->ty->params[0] : NULL;
-            if (p0 && p0->kind == TY_PTR && p0->elem == st) self = v_reg(p0, mem_addr(sm));
-            else if (p0 == st) self = v_mem(st, sm, true, false);
-            else error_at(c->loc, "`%s.%s` cannot be called as a method: its first parameter is not `%s` or `*%s`",
-                          st->name, c->str, st->name, st->name);
+            direct = find_method(st, c->str, c->loc, &tmpl);
+            if (!direct && !tmpl)
+                unknown_member(c->loc, st, NULL, c->str, sfmt("struct `%s` has no field or method `%s`", st->name, c->str));
+            if (tmpl) { // v.m(...) with type parameters of m's own: the receiver is checked below
+                recv = st->env ? st : NULL;
+                targs = xalloc(sizeof(Type *) * (size_t)tmpl->ntparams);
+                for (int i = 0; i < tmpl->nrecv_tparams; i++) targs[i] = st->env->types[i];
+                self_st = st;
+                self_m = sm;
+            } else {
+                Type *p0 = direct->ty->nparams ? direct->ty->params[0] : NULL;
+                if (p0 && p0->kind == TY_PTR && p0->elem == st) self = v_reg(p0, mem_addr(sm));
+                else if (p0 == st) self = v_mem(st, sm, true, false);
+                else error_at(c->loc, "`%s.%s` cannot be called as a method: its first parameter is not `%s` or `*%s`",
+                              st->name, c->str, st->name, st->name);
+            }
             has_self = 1;
         }
     } else {
@@ -1866,6 +2717,22 @@ static Val gen_call(Expr *e) {
         if (cv.ty->kind != TY_FN) error_at(c->loc, "cannot call a value of type `%s`", type_str(cv.ty));
         fty = cv.ty;
         callee = val_reg(stable(cv));
+    }
+
+    int *pre = NULL; // a generic call: the arguments, evaluated while inferring
+    if (tmpl) {
+        if (!targs) targs = xalloc(sizeof(Type *) * (size_t)tmpl->ntparams);
+        pre = xalloc(sizeof(int) * (size_t)(e->nargs + 1));
+        if (self_st && !tmpl->nparams)
+            error_at(c->loc, "`%s` cannot be called as a method: it has no parameters", c->str);
+        direct = infer_call(e, tmpl, targs, recv, has_self, pre);
+        if (self_st) {
+            Type *p0 = direct->ty->params[0];
+            if (p0->kind == TY_PTR && p0->elem == self_st) self = v_reg(p0, mem_addr(self_m));
+            else if (p0 == self_st) self = v_mem(self_st, self_m, true, false);
+            else error_at(c->loc, "`%s` cannot be called as a method: its first parameter is not `%s` or `*%s`",
+                          direct->name, self_st->name, self_st->name);
+        }
     }
     if (direct) fty = direct->ty;
 
@@ -1886,6 +2753,9 @@ static Val gen_call(Expr *e) {
         Loc aloc = e->loc;
         if (has_self && i == 0) {
             a = self;
+        } else if (pre) {
+            args[n++] = pre[i - has_self];
+            continue;
         } else {
             Expr *ax = e->args[i - has_self];
             aloc = ax->loc;
@@ -1914,6 +2784,468 @@ static Val fn_value(Fn *f) {
     return v_reg(f->ty, d);
 }
 
+// ---------------------------------------------------------------- formatted output
+//
+// printf, printfln, eprintf, eprintfln and format take a format string that is a
+// literal, so it is taken apart here, checked against the arguments, and turned into
+// calls of the runtime (std/fmt: FmtOut, rt_fmt_*). Without a spec, printf prints a
+// value with exactly the calls println uses.
+
+typedef struct {
+    bool ph;          // a placeholder (otherwise literal text)
+    char *text;       // literal text
+    int len;
+    int off;          // byte offset in the decoded string (for error positions)
+    bool has_spec;    // `{:...}`
+    char type, fill;  // 0 = default
+    int align;        // 0 default, 1 <, 2 >, 3 ^
+    bool plus, alt, zero;
+    int width, prec;  // prec -1 = none
+} FmtPiece;
+
+// Where byte `off` of string literal `s` is in the source.
+static Loc str_loc(Expr *s, int off) {
+    Loc l = s->loc;
+    if (!s->raw || s->raw[0] != '"') return l;
+    const char *p = s->raw + 1;
+    for (int i = 0; i < off && *p && *p != '"' && *p != '\n'; i++) {
+        if (*p == '\\') p += p[1] == 'x' ? 4 : 2;
+        else p++;
+    }
+    l.col += (int)(p - s->raw);
+    return l;
+}
+
+static bool fmt_type_char(int c) { return c == 'd' || c == 'x' || c == 'X' || c == 'b' || c == 'o' || c == 'c'; }
+
+// The format string argument: a string literal, or a constant whose value is one.
+static Expr *format_string(Expr *e, const char *fn) {
+    for (int guard = 0; e->kind == E_IDENT && guard < 64; guard++) {
+        if (find_var(e->str, e->loc)) break;
+        Decl *c = lookup(&consts, e->str, e->loc);
+        if (!c) break;
+        e = c->init;
+    }
+    if (e->kind != E_STR)
+        error_at(e->loc, "the format string of `%s` must be a string literal (it is checked when the program is compiled)", fn);
+    return e;
+}
+
+static int parse_format(Expr *s, FmtPiece **out) {
+    FmtPiece *ps = NULL;
+    int n = 0;
+    const char *str = s->str;
+    int len = s->slen, i = 0;
+    StrBuf lit = {0};
+    int lit_off = 0;
+    sb_puts(&lit, "");
+#define FLUSH_LIT()                                                                                       \
+    do {                                                                                                  \
+        if (lit.len) {                                                                                    \
+            FmtPiece lp = {.text = xstrndup(lit.s, lit.len), .len = (int)lit.len, .off = lit_off, .prec = -1}; \
+            PUSH(ps, n, lp);                                                                              \
+            lit.len = 0;                                                                                  \
+            lit.s[0] = 0;                                                                                 \
+        }                                                                                                 \
+    } while (0)
+    while (i < len) {
+        char c = str[i];
+        if (c == '}' && i + 1 < len && str[i + 1] == '}') {
+            if (!lit.len) lit_off = i;
+            sb_puts(&lit, "}");
+            i += 2;
+            continue;
+        }
+        if (c == '}') error_at(str_loc(s, i), "unmatched `}` in the format string (write `}}` for a literal `}`)");
+        if (c == '{' && i + 1 < len && str[i + 1] == '{') {
+            if (!lit.len) lit_off = i;
+            sb_puts(&lit, "{");
+            i += 2;
+            continue;
+        }
+        if (c != '{') {
+            if (!lit.len) lit_off = i;
+            if (c == 0) { // an embedded NUL byte (`\0`)
+                sb_puts(&lit, " ");
+                lit.s[lit.len - 1] = 0;
+            } else {
+                char tmp[2] = {c, 0};
+                sb_puts(&lit, tmp);
+            }
+            i++;
+            continue;
+        }
+        FLUSH_LIT();
+        FmtPiece p = {.ph = true, .off = i, .prec = -1};
+        int j = i + 1;
+        if (j >= len) error_at(str_loc(s, i), "the format string has an unclosed `{` (write `{{` for a literal `{`)");
+        if (str[j] == ':') {
+            p.has_spec = true;
+            j++;
+            // [[fill]align]
+            if (j + 1 < len && (str[j + 1] == '<' || str[j + 1] == '>' || str[j + 1] == '^') && str[j] != '{' &&
+                str[j] != '}') {
+                if ((unsigned char)str[j] >= 0x80 || (unsigned char)str[j] < 0x20)
+                    error_at(str_loc(s, j), "the fill character must be a printable ASCII character");
+                p.fill = str[j];
+                p.align = str[j + 1] == '<' ? 1 : str[j + 1] == '>' ? 2 : 3;
+                j += 2;
+            } else if (j < len && (str[j] == '<' || str[j] == '>' || str[j] == '^')) {
+                p.align = str[j] == '<' ? 1 : str[j] == '>' ? 2 : 3;
+                j++;
+            }
+            if (j < len && str[j] == '+') p.plus = true, j++;
+            if (j < len && str[j] == '#') p.alt = true, j++;
+            if (j < len && str[j] == '0') p.zero = true, j++;
+            int wstart = j;
+            while (j < len && str[j] >= '0' && str[j] <= '9') {
+                p.width = p.width * 10 + (str[j] - '0');
+                if (p.width > 1000) error_at(str_loc(s, wstart), "the width is too large (at most 1000)");
+                j++;
+            }
+            if (j < len && str[j] == '.') {
+                j++;
+                int pstart = j;
+                if (j >= len || str[j] < '0' || str[j] > '9')
+                    error_at(str_loc(s, j < len ? j : pstart - 1), "the precision after `.` is missing (a number, as in `{:.2}`)");
+                p.prec = 0;
+                while (j < len && str[j] >= '0' && str[j] <= '9') {
+                    p.prec = p.prec * 10 + (str[j] - '0');
+                    if (p.prec > 1000) error_at(str_loc(s, pstart), "the precision is too large (at most 1000)");
+                    j++;
+                }
+            }
+            if (j < len && fmt_type_char(str[j])) p.type = str[j++];
+            if (p.zero && p.align) error_at(str_loc(s, i), "the `0` flag cannot be combined with an alignment");
+            if (j >= len) error_at(str_loc(s, i), "the format string has an unclosed `{` (write `{{` for a literal `{`)");
+            if (str[j] != '}') {
+                char ch = str[j];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))
+                    error_at(str_loc(s, j), "unknown format type `%c` (expected d, x, X, b, o or c)", ch);
+                if (ch == '*')
+                    error_at(str_loc(s, j), "a width or precision taken from an argument (`*`) is not supported");
+                error_at(str_loc(s, j), "unexpected `%c` in the format spec (the order is [[fill]align][+][#][0][width][.precision][type])",
+                         (unsigned char)ch >= 0x20 && (unsigned char)ch < 0x7f ? ch : '?');
+            }
+        } else if (str[j] != '}') {
+            char ch = str[j];
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
+                error_at(str_loc(s, i), "named and numbered placeholders are not supported: write `{}` and pass the value as an argument");
+            error_at(str_loc(s, i), "invalid placeholder: expected `}` or `:` after `{` (write `{{` for a literal `{`)");
+        }
+        PUSH(ps, n, p);
+        i = j + 1;
+    }
+    FLUSH_LIT();
+#undef FLUSH_LIT
+    *out = ps;
+    return n;
+}
+
+// Is there a C-style conversion (`%d`, `%s`, ...) in the text? Then the programmer probably
+// expected printf to work like C's.
+static bool has_c_conversion(Expr *s) {
+    for (int i = 0; i + 1 < s->slen; i++) {
+        char c = s->str[i + 1];
+        if (s->str[i] == '%' && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            return true;
+    }
+    return false;
+}
+
+enum { FA_INT, FA_BOOL, FA_FLOAT, FA_CSTR, FA_BYTES, FA_PTR, FA_BAD };
+
+static int fmt_class(Type *t) {
+    if (t->kind == TY_INT) return FA_INT;
+    if (t->kind == TY_BOOL) return FA_BOOL;
+    if (t->kind == TY_FLOAT) return FA_FLOAT;
+    if (t->kind == TY_PTR && ((t->elem->kind == TY_INT && t->elem->bits == 8) ||
+                              (t->elem->kind == TY_ARRAY && t->elem->elem->kind == TY_INT && t->elem->elem->bits == 8)))
+        return FA_CSTR;
+    if (t->kind == TY_SLICE && is_byte(t->elem)) return FA_BYTES;
+    if (is_ptrlike(t)) return FA_PTR;
+    return FA_BAD;
+}
+
+// Does the spec of placeholder `p` suit a value of type `t`?
+static void check_spec(FmtPiece *p, Type *t, Expr *s, Loc arg_loc) {
+    int k = fmt_class(t);
+    Loc at = str_loc(s, p->off);
+    if (k == FA_BAD) {
+        if (t->kind == TY_SLICE)
+            error_at(arg_loc, "cannot format a value of type `%s` (only `[]u8` formats as text; format the elements in a loop)",
+                     type_str(t));
+        error_at(arg_loc, "cannot format a value of type `%s`", type_str(t));
+    }
+    bool text = k == FA_CSTR || k == FA_BYTES || k == FA_BOOL;
+    if (p->type == 'c' && k != FA_INT) error_at(at, "the format type `c` needs an integer, found `%s`", type_str(t));
+    if (p->type && k != FA_INT && !(k == FA_PTR && (p->type == 'x' || p->type == 'X')))
+        error_at(at, "the format type `%c` needs an integer%s, found `%s`", p->type,
+                 p->type == 'x' || p->type == 'X' ? " or a pointer" : "", type_str(t));
+    if (p->prec >= 0 && k != FA_FLOAT && k != FA_CSTR && k != FA_BYTES)
+        error_at(at, "a precision applies to floats and text, not to `%s`", type_str(t));
+    if (p->plus && k != FA_INT && k != FA_FLOAT) error_at(at, "`+` applies to numbers, not to `%s`", type_str(t));
+    if (p->alt && !(p->type == 'x' || p->type == 'X' || p->type == 'b' || p->type == 'o'))
+        error_at(at, "`#` needs the format type `x`, `X`, `b` or `o`");
+    if (p->zero && text) error_at(at, "`0` padding applies to numbers, not to `%s`", type_str(t));
+}
+
+static int64_t pack_spec(FmtPiece *p, int k) {
+    int64_t ty = p->type;
+    if (!ty && k == FA_PTR) ty = 'p';
+    return ty | (int64_t)(unsigned char)p->fill << 8 | (int64_t)p->align << 16 | (int64_t)p->plus << 18 |
+           (int64_t)p->alt << 19 | (int64_t)p->zero << 20 | (int64_t)p->width << 24 | (int64_t)(p->prec + 1) << 40;
+}
+
+// Call the runtime function `name` with `n` argument vregs; returns the result vreg (or -1).
+static int call_rt(const char *name, Loc loc, bool want, int n, ...) {
+    Fn *f = need_fn(name, loc);
+    int *args = xalloc(sizeof(int) * (size_t)(n ? n : 1));
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n; i++) args[i] = va_arg(ap, int);
+    va_end(ap);
+    add_ref(f->id);
+    int d = want ? new_vreg(CLS_GP) : -1;
+    INS(.op = OP_CALL, .dst = d, .fn = f->id, .args = args, .nargs = n);
+    return d;
+}
+
+// The runtime's FmtOut type and the offset of one of its fields.
+static Type *fmtout_type(Loc loc) {
+    Type *t = map_get(&types, "FmtOut");
+    if (!t || t->kind != TY_STRUCT) runtime_missing(loc, "type", "FmtOut");
+    return t;
+}
+
+static Mem fmtout_field(Type *ft, Mem m, const char *field, Loc loc) {
+    int fi = find_field(ft, field);
+    if (fi < 0) error_at(loc, "the runtime type `FmtOut` has no field `%s`", field);
+    m.disp += (int32_t)ft->fields[fi].offset;
+    return m;
+}
+
+// A new FmtOut on the stack that sends its text to runtime function `sink`.
+static int new_fmtout(const char *sink, Loc loc, Mem *slot_out) {
+    Type *ft = fmtout_type(loc);
+    Mem m = NOMEM;
+    m.slot = new_slot(type_size(ft), type_align(ft));
+    emit_memzero(m, ft);
+    Fn *f = need_fn(sink, loc);
+    INS(.op = OP_STORE, .m = fmtout_field(ft, m, "write", loc), .a = fn_value(f).reg, .size = 8);
+    *slot_out = m;
+    return mem_addr(m);
+}
+
+// One value through the runtime: rt_fmt_int and friends.
+static void fmt_value(int out, Val a, FmtPiece *p, Loc loc) {
+    int k = fmt_class(a.ty);
+    int64_t spec = pack_spec(p, k);
+    int sp = val_reg(v_imm(ty_i64, spec));
+    switch (k) {
+    case FA_INT:
+        if (a.ty->sign && (p->type == 0 || p->type == 'd')) {
+            call_rt("rt_fmt_int", loc, false, 3, out, val_reg(a), sp);
+        } else {
+            if (a.ty->sign) { // hex, binary, octal, char: the bits of the value at its own width
+                Type *ut = a.ty->bits == 8 ? ty_u8 : a.ty->bits == 16 ? ty_u16 : a.ty->bits == 32 ? ty_u32 : ty_u64;
+                a = gen_cast(a, ut, loc);
+            }
+            call_rt("rt_fmt_uint", loc, false, 3, out, val_reg(a), sp);
+        }
+        break;
+    case FA_BOOL: call_rt("rt_fmt_bool", loc, false, 3, out, val_reg(a), sp); break;
+    case FA_FLOAT: call_rt("rt_fmt_float", loc, false, 3, out, val_reg(gen_cast(a, ty_f64, loc)), sp); break;
+    case FA_CSTR: call_rt("rt_fmt_str", loc, false, 4, out, val_reg(a), val_reg(v_imm(ty_i64, -1)), sp); break;
+    case FA_BYTES: {
+        Mem lm = a.m;
+        lm.disp += 8;
+        int pr = new_vreg(CLS_GP), lr = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = pr, .m = a.m, .size = 8);
+        INS(.op = OP_LOAD, .dst = lr, .m = lm, .size = 8);
+        call_rt("rt_fmt_str", loc, false, 4, out, pr, lr, sp);
+        break;
+    }
+    default: call_rt("rt_fmt_uint", loc, false, 3, out, val_reg(a), sp); break;
+    }
+}
+
+// printf("...", args) and friends; `kind` says which.
+static Val gen_format(Expr *e, const char *name, int kind) {
+    int first = kind == FMT_FORMAT ? 1 : 0; // index of the format string
+    if (e->nargs <= first)
+        error_at(e->loc, kind == FMT_FORMAT ? "`format` takes a destination, a format string and its arguments"
+                                            : "`%s` takes a format string and its arguments",
+                 name);
+    // the destination of `format`, evaluated first (left to right)
+    Val dest = v_void();
+    int dk = 0; // 1 buffer, 2 StrBuf, 3 FmtOut
+    if (kind == FMT_FORMAT) {
+        dest = gen_expr(e->args[0], NULL);
+        Type *t = dest.ty;
+        if (t->kind == TY_SLICE && is_byte(t->elem)) dk = 1;
+        else if (t->kind == TY_PTR && t->elem->kind == TY_ARRAY && is_byte(t->elem->elem)) {
+            dest = coerce(dest, slice_of(t->elem->elem), e->args[0]->loc, "format destination");
+            dk = 1;
+        } else if (t->kind == TY_PTR && t->elem->kind == TY_STRUCT && strcmp(t->elem->name, "StrBuf") == 0) dk = 2;
+        else if (t->kind == TY_PTR && t->elem->kind == TY_STRUCT && strcmp(t->elem->name, "FmtOut") == 0) dk = 3;
+        else
+            error_at(e->args[0]->loc,
+                     "`format` writes into a `[]u8`, a `*[N]u8`, a `*StrBuf` or a `*FmtOut`, not into a `%s`", type_str(t));
+        if (dk != 1) dest = v_reg(dest.ty, val_reg(stable(dest)));
+    }
+    Expr *fs = format_string(e->args[first], name);
+    FmtPiece *ps;
+    int np = parse_format(fs, &ps), nph = 0;
+    for (int i = 0; i < np; i++) nph += ps[i].ph;
+    int nargs = e->nargs - first - 1;
+    if (nargs != nph) {
+        if (has_c_conversion(fs))
+            error_help("Magnesium's format strings use `{}` placeholders, not C's `%%d`: write `{}`, `{:x}`, `{:.2}`, ...");
+        const char *counts = sfmt("the format string has %d placeholder%s for %d argument%s", nph, nph == 1 ? "" : "s",
+                                  nargs, nargs == 1 ? "" : "s");
+        if (nargs < nph) {
+            int k = 0;
+            for (int i = 0; i < np; i++)
+                if (ps[i].ph && k++ == nargs) error_at(str_loc(fs, ps[i].off), "this placeholder has no argument: %s", counts);
+        }
+        error_at(e->args[first + 1 + nph]->loc, "this argument has no placeholder: %s", counts);
+    }
+    // the destination: a FmtOut, or none for printf's plain pieces
+    bool std_out = kind == FMT_PRINTF || kind == FMT_PRINTFLN;
+    bool any_spec = false;
+    for (int i = 0; i < np; i++) any_spec |= ps[i].ph && ps[i].has_spec;
+    int out = -1;
+    Mem om = NOMEM;
+    Type *ft = NULL;
+    Val before = v_void();
+    if (!std_out || any_spec) ft = fmtout_type(e->loc);
+    if (std_out) {
+        if (any_spec) out = new_fmtout("rt_fmt_to_stdout", e->loc, &om);
+    } else if (kind == FMT_EPRINTF || kind == FMT_EPRINTFLN) {
+        call_rt("flush", e->loc, false, 0);
+        out = new_fmtout("rt_fmt_to_stderr", e->loc, &om);
+        Mem bm = NOMEM;
+        bm.slot = new_slot(256, 8);
+        INS(.op = OP_STORE, .m = fmtout_field(ft, om, "buf", e->loc), .a = mem_addr(bm), .size = 8);
+        INS(.op = OP_STORE, .m = fmtout_field(ft, om, "cap", e->loc), .b_imm = true, .imm = 256, .size = 8);
+    } else if (dk == 1) {
+        out = new_fmtout("rt_fmt_to_buf", e->loc, &om);
+        Mem lm = dest.m;
+        lm.disp += 8;
+        int pr = new_vreg(CLS_GP), lr = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = pr, .m = dest.m, .size = 8);
+        INS(.op = OP_LOAD, .dst = lr, .m = lm, .size = 8);
+        INS(.op = OP_STORE, .m = fmtout_field(ft, om, "buf", e->loc), .a = pr, .size = 8);
+        INS(.op = OP_STORE, .m = fmtout_field(ft, om, "cap", e->loc), .a = lr, .size = 8);
+    } else if (dk == 2) {
+        Fn *sink = map_get(&fns, "str_fmt_to_strbuf");
+        if (!sink) error_at(e->args[0]->loc, "`format` into a `StrBuf` needs `import \"std/str\";`");
+        out = new_fmtout("str_fmt_to_strbuf", e->loc, &om);
+        INS(.op = OP_STORE, .m = fmtout_field(ft, om, "ctx", e->loc), .a = dest.reg, .size = 8);
+    } else { // a FmtOut of the program's own
+        out = dest.reg;
+        om = NOMEM;
+        om.base = out;
+        int r = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = r, .m = fmtout_field(ft, om, "len", e->loc), .size = 8);
+        before = v_reg(ty_i64, r);
+    }
+    // the pieces, in order; each argument is evaluated when its turn comes
+    int ai = first + 1;
+    for (int i = 0; i < np; i++) {
+        FmtPiece *p = &ps[i];
+        if (!p->ph) {
+            Mem sm = NOMEM;
+            sm.sym = str_sym(p->text, p->len);
+            int sp = mem_addr(sm), ln = val_reg(v_imm(ty_i64, p->len));
+            if (out < 0) call_rt("print_bytes", e->loc, false, 2, sp, ln);
+            else call_rt("rt_fmt_bytes", e->loc, false, 3, out, sp, ln);
+            continue;
+        }
+        Expr *ax = e->args[ai++];
+        Val a = gen_expr(ax, NULL);
+        check_spec(p, a.ty, fs, ax->loc);
+        if (std_out && !p->has_spec) print_val(a, ax->loc);
+        else fmt_value(out, a, p, ax->loc);
+    }
+    if (kind == FMT_PRINTFLN) call_void1("print_char", val_reg(v_imm(ty_u8, '\n')), e->loc);
+    if (kind == FMT_EPRINTFLN) {
+        Mem sm = NOMEM;
+        sm.sym = str_sym("\n", 1);
+        call_rt("rt_fmt_bytes", e->loc, false, 3, out, mem_addr(sm), val_reg(v_imm(ty_i64, 1)));
+    }
+    if (kind == FMT_EPRINTF || kind == FMT_EPRINTFLN) call_rt("rt_fmt_end_stderr", e->loc, false, 1, out);
+    if (kind != FMT_FORMAT) return v_void();
+    if (dk == 1) return v_reg(ty_i64, call_rt("rt_fmt_end_buf", e->loc, true, 1, out));
+    int r = new_vreg(CLS_GP);
+    INS(.op = OP_LOAD, .dst = r, .m = fmtout_field(ft, om, "len", e->loc), .size = 8);
+    if (dk == 2) return v_reg(ty_i64, r);
+    return int3(OP_SUB, ty_i64, r, val_reg(before));
+}
+
+
+// The value of constant `c` where a `hint` is expected (an untyped number adapts to it).
+static Val const_value(Decl *c, Type *hint) {
+    if (c->evaluating) error_at(c->loc, "constant `%s` is defined in terms of itself", c->name);
+    c->evaluating++;
+    Scope *saved = scope; // constants only see global names
+    scope = NULL;
+    TEnv *saved_env = tenv;
+    tenv = NULL;
+    Val cv;
+    if (c->tex) {
+        Type *ct = resolve(c->tex);
+        cv = coerce(gen_expr(c->init, ct), ct, c->init->loc, "constant");
+    } else {
+        cv = gen_expr(c->init, hint);
+    }
+    scope = saved;
+    tenv = saved_env;
+    c->evaluating--;
+    cv.lvalue = false;
+    return cv;
+}
+
+// `mod.name` naming a global variable of another file, or NULL.
+static Var *qual_var(Expr *e) {
+    if (e->kind != E_FIELD || !alias_unit(e->a)) return NULL;
+    Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
+    if (map_get(&poisoned, d->key)) error_silent();
+    return d->kind == D_VAR ? map_get(&globals, d->key) : NULL;
+}
+
+// The struct type of the literal `e`: `Name { }`, `mod.Name { }`, `Name[A] { }`, or a generic
+// `Name { }` whose type arguments come from the expected type `hint`.
+static Type *struct_lit_type(Expr *e, Type *hint) {
+    Type *st = NULL;
+    Decl *g = NULL;
+    if (e->tex && (e->tex->ntargs || !e->tex->mod)) {
+        st = resolve(e->tex);
+    } else if (e->tex) { // mod.Name
+        Unit *u = alias_named(e->tex->mod, e->tex->loc);
+        g = u && !map_get(&u->exports, e->tex->name) ? map_get(&u->exports, sfmt("%s[]", e->tex->name)) : NULL;
+        if (!g) st = resolve(e->tex);
+    } else {
+        if (tenv)
+            for (int i = 0; i < tenv->n; i++)
+                if (strcmp(tenv->names[i], e->str) == 0) st = tenv->types[i];
+        if (!st) st = lookup(&types, e->str, e->loc);
+        if (!st) {
+            g = lookup(&generics, sfmt("%s[]", e->str), e->loc);
+            if (!g) unknown_name(e->loc, e->str, SUG_TYPE, sfmt("unknown type `%s`", e->str));
+        }
+    }
+    if (g) {
+        if (map_get(&poisoned, g->key)) error_silent();
+        if (!(hint && hint->kind == TY_STRUCT && hint->env && hint->decl == g))
+            error_at(e->loc, "generic struct `%s` needs type arguments: `%s[...] { ... }`", e->str, e->str);
+        st = hint;
+    }
+    if (st->kind != TY_STRUCT) error_at(e->loc, "`%s` is not a struct type", e->str);
+    return st;
+}
+
 static Val gen_expr(Expr *e, Type *hint) {
     switch (e->kind) {
     case E_INT: return int_literal(e->loc, hint, e->ival, false, e->is_char);
@@ -1935,36 +3267,23 @@ static Val gen_expr(Expr *e, Type *hint) {
         return int_literal(e->loc, hint, (uint64_t)type_size(ty), false, false);
     }
     case E_IDENT: {
-        Var *v = find_var(e->str);
+        Var *v = find_var(e->str, e->loc);
         if (v) {
             Val r = place_val((Place){.ty = v->ty, .is_reg = v->in_reg, .reg = v->reg, .m = v->m, .mut = v->mut}, e->loc);
             if (v->sl_cached) r.parts = true, r.part_ptr = v->sl_ptr, r.part_len = v->sl_len;
             return r;
         }
-        Decl *c = map_get(&consts, e->str);
-        if (c) {
-            if (c->evaluating) error_at(c->loc, "constant `%s` is defined in terms of itself", c->name);
-            c->evaluating++;
-            Scope *saved = scope; // constants only see global names
-            scope = NULL;
-            Val cv;
-            if (c->tex) {
-                Type *ct = resolve(c->tex);
-                cv = coerce(gen_expr(c->init, ct), ct, c->init->loc, "constant");
-            } else {
-                cv = gen_expr(c->init, hint);
-            }
-            scope = saved;
-            c->evaluating--;
-            cv.lvalue = false;
-            return cv;
-        }
-        Fn *f = map_get(&fns, e->str);
+        Decl *c = lookup(&consts, e->str, e->loc);
+        if (c) return const_value(c, hint);
+        Fn *f = lookup(&fns, e->str, e->loc);
         if (f) return fn_value(f);
         bool bc;
         if (builtin_const(e->str, &bc)) return v_imm(ty_bool, bc);
-        if (map_get(&types, e->str)) error_at(e->loc, "`%s` is a type, not a value", e->str);
-        error_at(e->loc, "undefined name `%s`", e->str);
+        if (lookup(&types, e->str, e->loc) || (tenv && type_named_by(e))) error_at(e->loc, "`%s` is a type, not a value", e->str);
+        if (lookup(&gfns, e->str, e->loc))
+            error_at(e->loc, "generic function `%s` needs type arguments here: `%s[...]`", e->str, e->str);
+        if (alias_unit(e)) error_at(e->loc, "`%s` is a module, not a value", e->str);
+        unknown_name(e->loc, e->str, SUG_VALUE, sfmt("undefined name `%s`", e->str));
     }
     case E_UNARY:
         switch (e->op) {
@@ -2001,9 +3320,13 @@ static Val gen_expr(Expr *e, Type *hint) {
             return v.ty->sign ? v_reg(v.ty, d) : normalize(v_reg(v.ty, d));
         }
         case T_AMP: {
-            if (e->a->kind == E_IDENT && !find_var(e->a->str)) {
-                Fn *f = map_get(&fns, e->a->str);
+            if (e->a->kind == E_IDENT && !find_var(e->a->str, e->a->loc)) {
+                Fn *f = lookup(&fns, e->a->str, e->a->loc);
                 if (f) return fn_value(f);
+            }
+            if ((e->a->kind == E_FIELD && alias_unit(e->a->a)) || (e->a->kind == E_INDEX && generic_fn_named(e->a->a))) {
+                Val fv = gen_expr(e->a, NULL); // &mod.f, &f[T]: a function's address
+                if (fv.ty->kind == TY_FN && (e->a->kind == E_INDEX || !qual_var(e->a))) return fv;
             }
             if (e->a->kind == E_INDEX) addr_of_index = e->a; // `&a[i]` may point one past the end
             Place p = gen_place(e->a);
@@ -2013,24 +3336,52 @@ static Val gen_expr(Expr *e, Type *hint) {
         default: return place_val(gen_place(e), e->loc); // T_STAR
         }
     case E_BINARY: return gen_binary(e, hint);
+    case E_TRY: return gen_try(e, hint);
     case E_CALL: return gen_call(e);
-    case E_FIELD:
-        if (e->a->kind == E_IDENT && !find_var(e->a->str)) {
-            int64_t *ev = map_get(&enum_vals, sfmt("%s.%s", e->a->str, e->str));
-            if (ev) return v_imm(ty_i32, *ev);
-            Type *nt = map_get(&types, e->a->str);
-            if (nt) {
-                Fn *f = map_get(&fns, sfmt("%s.%s", type_name(nt, e->a->str), e->str)); // Type.function as a value
-                if (f) return fn_value(f);
-                error_at(e->loc, "`%s` has no member `%s`", e->a->str, e->str);
+    case E_FIELD: {
+        if (alias_unit(e->a)) { // mod.name
+            Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
+            if (map_get(&poisoned, d->key)) error_silent();
+            switch (d->kind) {
+            case D_CONST: return const_value(map_get(&consts, d->key), hint);
+            case D_VAR: return place_val(gen_place(e), e->loc);
+            case D_FN:
+                if (d->ntparams)
+                    error_at(e->loc, "generic function `%s.%s` needs type arguments here: `%s.%s[...]`", e->a->str, e->str,
+                             e->a->str, e->str);
+                return fn_value(map_get(&fns, d->key));
+            default: error_at(e->loc, "`%s.%s` is a type, not a value", e->a->str, e->str);
             }
+        }
+        Type *nt = NULL;
+        if ((e->a->kind == E_IDENT && !find_var(e->a->str, e->a->loc)) || e->a->kind == E_INDEX ||
+            (e->a->kind == E_FIELD && alias_unit(e->a->a))) {
+            int64_t *ev = enum_member(e);
+            if (ev) return v_imm(ty_i32, *ev);
+            nt = type_named_by(e->a);
+        }
+        if (nt) {
+            Decl *tmpl;
+            Fn *f = nt->kind == TY_STRUCT ? find_method(nt, e->str, e->loc, &tmpl) : NULL; // Type.function as a value
+            if (f) return fn_value(f);
+            if (nt->kind == TY_STRUCT && tmpl)
+                error_at(e->loc, "generic method `%s.%s` cannot be used as a value", nt->name, e->str);
+            const char *written = e->a->kind == E_IDENT ? e->a->str : type_str(nt);
+            unknown_member(e->loc, nt, type_key_of(nt, e->a), e->str, sfmt("`%s` has no member `%s`", written, e->str));
         }
         {
             Place fp;
             Val fv;
             return gen_field(e, &fp, &fv) ? place_val(fp, e->loc) : fv;
         }
-    case E_INDEX: return place_val(gen_place(e), e->loc);
+    }
+    case E_INDEX: {
+        Decl *g = generic_fn_named(e->a);
+        if (g) return fn_value(explicit_instance(e, g)); // f[A]: a function value
+        if (names_generic_type(e->a)) error_at(e->loc, "`%s` is a type, not a value", type_str(type_named_by(e)));
+        return place_val(gen_place(e), e->loc);
+    }
+    case E_TYPE: error_at(e->loc, "a type is not a value");
     case E_SLICE: return gen_slice(e);
     case E_CAST: {
         Type *to = resolve(e->tex);
@@ -2045,15 +3396,15 @@ static Val gen_expr(Expr *e, Type *hint) {
         return gen_cast(v, to, e->loc);
     }
     case E_STRUCT_LIT: {
-        Type *st = map_get(&types, e->str);
-        if (!st) error_at(e->loc, "unknown type `%s`", e->str);
-        if (st->kind != TY_STRUCT) error_at(e->loc, "`%s` is not a struct type", e->str);
+        Type *st = struct_lit_type(e, hint);
         Mem tmp = NOMEM;
         tmp.slot = new_slot(type_size(st), type_align(st));
         if (e->nargs < st->nfields) emit_memzero(tmp, st);
         for (int i = 0; i < e->nargs; i++) {
             int fi = find_field(st, e->names[i]);
-            if (fi < 0) error_at(e->args[i]->loc, "struct `%s` has no field `%s`", st->name, e->names[i]);
+            if (fi < 0)
+                unknown_member(e->args[i]->loc, st, NULL, e->names[i],
+                               sfmt("struct `%s` has no field `%s`", st->name, e->names[i]));
             for (int j = 0; j < i; j++)
                 if (strcmp(e->names[j], e->names[i]) == 0)
                     error_at(e->args[i]->loc, "field `%s` initialized twice", e->names[i]);
@@ -2136,7 +3487,7 @@ static bool gen_field(Expr *e, Place *p, Val *v) {
     }
     if (st->kind != TY_STRUCT) error_at(e->loc, "type `%s` has no field `%s`", type_str(b.ty), e->str);
     int fi = find_field(st, e->str);
-    if (fi < 0) error_at(e->loc, "struct `%s` has no field `%s`", st->name, e->str);
+    if (fi < 0) unknown_member(e->loc, st, NULL, e->str, sfmt("struct `%s` has no field `%s`", st->name, e->str));
     m.disp += (int32_t)st->fields[fi].offset;
     *p = (Place){.ty = st->fields[fi].ty, .m = m, .mut = mut};
     return true;
@@ -2232,9 +3583,9 @@ static Val gen_slice(Expr *e) {
 static Place gen_place(Expr *e) {
     switch (e->kind) {
     case E_IDENT: {
-        Var *v = find_var(e->str);
+        Var *v = find_var(e->str, e->loc);
         if (v) return (Place){.ty = v->ty, .is_reg = v->in_reg, .reg = v->reg, .m = v->m, .mut = v->mut};
-        if (map_get(&consts, e->str) && !is_agg(gen_expr(e, NULL).ty))
+        if (lookup(&consts, e->str, e->loc) && !is_agg(gen_expr(e, NULL).ty))
             error_at(e->loc, "constant `%s` has no address and cannot be assigned", e->str);
         break;
     }
@@ -2300,6 +3651,13 @@ static Place gen_place(Expr *e) {
         return (Place){.ty = elem, .m = m, .mut = mut};
     }
     case E_FIELD: {
+        if (alias_unit(e->a)) { // mod.name
+            Var *g = qual_var(e);
+            if (g) return (Place){.ty = g->ty, .m = g->m, .mut = true};
+            if (const_named(e) && !is_agg(gen_expr(e, NULL).ty))
+                error_at(e->loc, "constant `%s.%s` has no address and cannot be assigned", e->a->str, e->str);
+            break;
+        }
         Place fp;
         Val fv;
         if (gen_field(e, &fp, &fv)) return fp;
@@ -2315,9 +3673,12 @@ static Place gen_place(Expr *e) {
 
 // ---------------------------------------------------------------- statements
 
-static void run_defers(Scope *from, Scope *until) {
+// The deferred statements of the scopes from `from` out to (not including) `until`,
+// innermost and latest first; errdefers only when a failing `try` leaves them.
+static void run_defers_ex(Scope *from, Scope *until, bool failing) {
     for (Scope *s = from; s != until; s = s->parent) {
         for (DeferRec *d = s->defers; d; d = d->next) {
+            if (d->on_error && !failing) continue;
             Scope *saved_scope = scope;
             Var *saved_vars = s->vars;
             Loop *saved_loop = loop;
@@ -2334,10 +3695,83 @@ static void run_defers(Scope *from, Scope *until) {
     }
 }
 
+static void run_defers(Scope *from, Scope *until) { run_defers_ex(from, until, false); }
+
 static bool any_defers(void) {
     for (Scope *s = scope; s; s = s->parent)
         if (s->defers) return true;
     return false;
+}
+
+// Return `v` (already of the function's return type) after running the deferred
+// statements; `failing`: a failing `try` returns, so errdefers run too.
+static void gen_return(Val v, bool failing) {
+    if (is_agg(fn_ret)) {
+        Mem out = NOMEM;
+        out.base = sret_reg;
+        emit_memcpy(out, v.m, fn_ret);
+        run_defers_ex(scope, NULL, failing);
+        INS(.op = OP_RET);
+    } else {
+        if (any_defers()) v = stable(v); // the value is fixed before deferred code runs
+        run_defers_ex(scope, NULL, failing);
+        if (v.k == VK_IMM) INS(.op = OP_RET, .b_imm = true, .imm = v.imm);
+        else INS(.op = OP_RET, .a = val_reg(v));
+    }
+    terminated = true;
+}
+
+// try e / try e else value: see "Error propagation" in docs/language.md.
+static Val gen_try(Expr *e, Type *hint) {
+    if (!in_body) error_at(e->loc, "`try` is only allowed inside a function");
+    if (defer_depth) error_at(e->loc, "`try` is not allowed inside `defer` (it would return from there)");
+    Val v = gen_expr(e->a, hint);
+    Type *t = v.ty;
+    bool is_int = t->kind == TY_INT && t->sign;
+    if (!is_int && t->kind != TY_BOOL && !is_ptrlike(t))
+        error_at(e->a->loc,
+                 "`try` needs a value that can report a failure: a signed integer (negative), a `bool` (false) or a "
+                 "pointer (null), not `%s`",
+                 type_str(t));
+    if (fn_ret->kind == TY_VOID)
+        error_at(e->loc, "`try` in a function that returns nothing would drop the failure; return a status from "
+                         "the function, or handle the failure with `if`");
+    if (!e->b) { // the failure itself is returned: it must fit the function's result
+        const char *why = NULL;
+        if (is_int && !(fn_ret->kind == TY_INT && fn_ret->sign))
+            why = sfmt("an error code (a negative `%s`) cannot be returned from a function that returns `%s`", type_str(t),
+                       type_str(fn_ret));
+        else if (is_int && fn_ret->bits < t->bits)
+            why = sfmt("an error code of type `%s` might not fit in the function's result type `%s`", type_str(t),
+                       type_str(fn_ret));
+        else if (t->kind == TY_BOOL && fn_ret->kind != TY_BOOL)
+            why = sfmt("a failed `bool` (false) cannot be returned from a function that returns `%s`", type_str(fn_ret));
+        else if (is_ptrlike(t) && !is_ptrlike(fn_ret))
+            why = sfmt("a failed pointer (null) cannot be returned from a function that returns `%s`", type_str(fn_ret));
+        if (why) {
+            error_help("say what to return on failure: `try ... else VALUE`");
+            error_at(e->loc, "%s", why);
+        }
+    }
+    v = stable(v);
+    int reg = val_reg(v), fail = new_block(), ok = new_block();
+    INS(.op = OP_BR, .cc = is_int ? CC_LT : CC_EQ, .a = reg, .b_imm = true, .imm = 0, .t1 = fail, .t2 = ok);
+    terminated = true;
+    Checked saved[8]; // the checks that passed before still hold on the way on
+    int nsaved = nchecked;
+    memcpy(saved, checked, sizeof saved);
+    start_block(fail);
+    Val rv;
+    if (e->b) rv = coerce(gen_expr(e->b, fn_ret), fn_ret, e->b->loc, "`try ... else` value");
+    else if (is_int) rv = v_reg(fn_ret, reg); // sign-extended already: it is the same number
+    else rv = v_imm(fn_ret, 0);               // false, null
+    gen_return(rv, true);
+    memcpy(checked, saved, sizeof saved);
+    nchecked = nsaved;
+    keep_checked = true;
+    start_block(ok);
+    keep_checked = false;
+    return v.k == VK_REG ? v_reg(t, reg) : v;
 }
 
 // Loops are bracketed by loop_begin/loop_end so the optimizer knows their extent.
@@ -2386,7 +3820,7 @@ static bool start_nonneg(Stmt *s, Val a) {
     Expr *e = s->e;
     if (e->kind == E_BINARY && e->op == T_PLUS && e->b->kind == E_INT && e->b->ival <= 1) e = e->a;
     if (e->kind != E_IDENT) return false;
-    Var *v = find_var(e->str);
+    Var *v = find_var(e->str, e->loc);
     if (!v || !v->in_reg) return false;
     for (RangeFact *f = range_facts; f; f = f->next)
         if (f->reg == v->reg) return true;
@@ -2456,7 +3890,7 @@ static bool while_fact(Expr *c, Stmt *body, RangeFact *out) {
     }
     *out = (RangeFact){.reg = v->reg, .hi_reg = -1, .next = range_facts};
     CV cv;
-    if (bound->kind == E_INT || (bound->kind == E_IDENT && !find_var(bound->str))) { // a literal or a named constant
+    if (bound->kind == E_INT || (bound->kind == E_IDENT && !find_var(bound->str, bound->loc))) { // a literal or a named constant
         if (!const_eval(bound, &cv) || cv.kind != 0 || cv.i < 0) return false;
         out->hi_is_imm = true;
         out->hi_imm = cv.i;
@@ -2469,7 +3903,7 @@ static bool while_fact(Expr *c, Stmt *body, RangeFact *out) {
         out->hi_reg = sv->sl_len;
         return true;
     }
-    Var *av = find_var(bound->a->str); // while i < array.len
+    Var *av = find_var(bound->a->str, bound->loc); // while i < array.len
     if (!av || av->ty->kind != TY_ARRAY) return false;
     out->hi_is_imm = true;
     out->hi_imm = av->ty->len;
@@ -2482,7 +3916,7 @@ static bool while_fact(Expr *c, Stmt *body, RangeFact *out) {
 // indexing an array or slice variable), as if the body had just made them.
 static void note_check(Expr *e) {
     if (e->a->kind != E_IDENT || e->b->kind != E_IDENT || nchecked == 8) return;
-    Var *iv = find_var(e->b->str), *sv = slice_var(e->a), *av = sv ? NULL : find_var(e->a->str);
+    Var *iv = find_var(e->b->str, e->loc), *sv = slice_var(e->a), *av = sv ? NULL : find_var(e->a->str, e->loc);
     if (!iv || !iv->in_reg || iv->ty->kind != TY_INT) return;
     if (sv) checked[nchecked++] = (Checked){iv->reg, sv->sl_len, 0};
     else if (av && av->ty->kind == TY_ARRAY) checked[nchecked++] = (Checked){iv->reg, -1, av->ty->len};
@@ -2599,10 +4033,40 @@ static void gen_foreach(Stmt *s) {
     start_block(be);
 }
 
+// Undo what an abandoned construct may have left half done.
+static void reset_after_error(void) {
+    keep_checked = false;
+    addr_of_index = NULL;
+    nchecked = 0;
+    fn_failed = true;
+    for (int i = 0; g_prog && i < g_prog->n; i++) g_prog->decls[i]->evaluating = 0;
+    for (int i = 0; i < nall_structs; i++) {
+        Type *t = all_structs[i];
+        if (t->fields_busy || t->computing) {
+            t->broken = true;
+            t->fields_busy = t->computing = false;
+        }
+    }
+}
+
+// A statement with an error is abandoned; checking goes on with the next one.
 static void gen_stmt(Stmt *s) {
     Loc saved = cur_loc;
     cur_loc = s->loc;
-    gen_stmt_inner(s);
+    Scope *sc = scope;
+    Var *sc_vars = scope ? scope->vars : NULL;
+    Loop *lp = loop;
+    int ld = loop_depth, dd = defer_depth;
+    RangeFact *rf = range_facts;
+    GUARDED(gen_stmt_inner(s), {
+        scope = sc;
+        if (scope) scope->vars = sc_vars;
+        loop = lp;
+        loop_depth = ld;
+        defer_depth = dd;
+        range_facts = rf;
+        if (s->kind == S_LET && scope) declare_var(s->name, ty_i64, s->mut)->poisoned = true;
+    });
     cur_loc = saved;
 }
 
@@ -2850,30 +4314,19 @@ static void gen_stmt_inner(Stmt *s) {
         if (defer_depth) error_at(s->loc, "`return` is not allowed inside `defer`");
         if (s->e) {
             if (fn_ret->kind == TY_VOID) error_at(s->loc, "this function does not return a value");
-            Val v = coerce(gen_expr(s->e, fn_ret), fn_ret, s->e->loc, "return value");
-            if (is_agg(fn_ret)) {
-                Mem out = NOMEM;
-                out.base = sret_reg;
-                emit_memcpy(out, v.m, fn_ret);
-                run_defers(scope, NULL);
-                INS(.op = OP_RET);
-            } else {
-                if (any_defers()) v = stable(v); // the value is fixed before deferred code runs
-                run_defers(scope, NULL);
-                if (v.k == VK_IMM) INS(.op = OP_RET, .b_imm = true, .imm = v.imm);
-                else INS(.op = OP_RET, .a = val_reg(v));
-            }
+            gen_return(coerce(gen_expr(s->e, fn_ret), fn_ret, s->e->loc, "return value"), false);
         } else {
             if (fn_ret->kind != TY_VOID) error_at(s->loc, "missing return value of type `%s`", type_str(fn_ret));
             run_defers(scope, NULL);
             INS(.op = OP_RET);
+            terminated = true;
         }
-        terminated = true;
         break;
     case S_DEFER: {
-        if (defer_depth) error_at(s->loc, "`defer` is not allowed inside another `defer`");
+        if (defer_depth)
+            error_at(s->loc, "`%s` is not allowed inside another `defer`", s->on_error ? "errdefer" : "defer");
         DeferRec *d = xalloc(sizeof *d);
-        *d = (DeferRec){s->body, scope->vars, scope->defers};
+        *d = (DeferRec){s->body, scope->vars, scope->defers, s->on_error};
         scope->defers = d;
         break;
     }
@@ -2959,6 +4412,8 @@ static void scan_stmt(Stmt *s) {
 static void gen_fn(Fn *f) {
     Decl *d = f->d;
     Type *ft = f->ty;
+    tenv = f->env; // an instance of a generic: its type arguments, and where it came from
+    cur_inst = f->inst;
     F = g_mod.funcs[f->id];
     cur = 0;
     terminated = true;
@@ -2968,6 +4423,8 @@ static void gen_fn(Fn *f) {
     loop_depth = defer_depth = 0;
     addr_taken = (Map){0};
     addr_direct = (Map){0};
+    undef_reported = (Map){0};
+    fn_failed = false;
     nonneg = (Map){0};
     for (int i = 0; i < d->nparams; i++) map_put(&nonneg, d->params[i].name, (void *)2);
     scan_nonneg(d->body);
@@ -3001,11 +4458,14 @@ static void gen_fn(Fn *f) {
         }
     }
 
+    in_body = true;
     gen_block(d->body);
+    in_body = false;
+    if (fn_failed) return; // its IR is incomplete; it is never compiled further
 
     if (!terminated) {
         if (ft->ret->kind == TY_VOID) INS(.op = OP_RET);
-        else if (cur_reachable()) error_at(d->loc, "function `%s` can reach its end without returning a value", d->name);
+        else if (cur_reachable()) error_at(d->loc, "function `%s` can reach its end without returning a value", f->name);
         else INS(.op = OP_RET);
     }
     terminated = true;
@@ -3016,13 +4476,32 @@ static void gen_fn(Fn *f) {
 
 // ---------------------------------------------------------------- top level
 
-static void check_free_name(const char *name, Loc loc) {
-    if (map_get(&types, name) || map_get(&fns, name) || map_get(&globals, name) || map_get(&consts, name) ||
-        map_get(&aliases, name))
+// `key` (the key of `name`) must not be taken by another declaration. The one exception:
+// a generic struct `S[T]` and a non-generic struct `S` may both exist (brackets tell them apart).
+enum { NAME_OTHER, NAME_STRUCT, NAME_GENERIC_STRUCT };
+static Map first_decl; // key -> the first declaration with that key (for "already defined")
+static void check_free_name(const char *key, const char *name, Loc loc, int kind) {
+    Type *t = map_get(&types, key);
+    const char *at = strchr(key, '@');
+    const char *gkey = at ? sfmt("%.*s[]%s", (int)(at - key), key, at) : sfmt("%s[]", key);
+    Decl *g = map_get(&generics, gkey);
+    bool clash = map_get(&fns, key) || map_get(&globals, key) || map_get(&consts, key) || map_get(&aliases, key) ||
+                 map_get(&gfns, key);
+    if (kind == NAME_GENERIC_STRUCT) clash = clash || g || (t && (t->kind != TY_STRUCT || map_get(&enum_decls, key)));
+    else if (kind == NAME_STRUCT) clash = clash || t || (g && g->kind != D_STRUCT);
+    else clash = clash || t || g;
+    if (clash) {
+        Decl *o = map_get(&first_decl, key);
+        if (!o && g) o = g;
+        if (o && o->loc.file && loc.file && strcmp(o->loc.file, loc.file) != 0)
+            error_help("the other `%s` is declared at %s:%d; the names of a file imported without `as` are shared by the whole program",
+                       name, o->loc.file, o->loc.line);
         error_at(loc, "`%s` is already defined", name);
+    }
 }
 
-static void declare_fn(Decl *d) {
+// The type of function `d` (its parameters and result, resolved in the current type arguments).
+static Type *fn_signature(Decl *d) {
     Type *ft = new_type(TY_FN);
     ft->nparams = d->nparams;
     ft->params = xalloc(sizeof(Type *) * (size_t)d->nparams);
@@ -3035,18 +4514,127 @@ static void declare_fn(Decl *d) {
                 error_at(d->params[i].loc, "duplicate parameter `%s`", d->params[i].name);
     }
     ft->ret = d->tex ? resolve(d->tex) : ty_void;
+    return ft;
+}
+
+// Is `d` outside the shared namespace (private, or in a file imported only with `as`)? Its
+// symbol in the executable is then a local one: another file may use the same name.
+static bool decl_scoped(Decl *d) { return d && d->unit && (d->priv || !d->unit->open); }
+
+// Does the name of type `t` involve such a declaration?
+static bool type_scoped(Type *t) {
+    switch (t->kind) {
+    case TY_STRUCT:
+        if (decl_scoped(t->decl)) return true;
+        if (t->env)
+            for (int i = 0; i < t->env->n; i++)
+                if (type_scoped(t->env->types[i])) return true;
+        return false;
+    case TY_PTR:
+    case TY_SLICE:
+    case TY_ARRAY: return type_scoped(t->elem);
+    case TY_FN:
+        for (int i = 0; i < t->nparams; i++)
+            if (type_scoped(t->params[i])) return true;
+        return type_scoped(t->ret);
+    default: return false;
+    }
+}
+
+// Give function `f` its id's place in the module (its code is generated in step 6).
+// `recv`: the struct of a method.
+static void add_func(Fn *f, const char *symbol, Decl *d, Type *recv) {
+    PUSH(fn_list, nfn_list, f);
+    Func *fu = xalloc(sizeof *fu);
+    fu->local = decl_scoped(d) || (recv && type_scoped(recv));
+    if (f->env)
+        for (int i = 0; i < f->env->n; i++) fu->local = fu->local || type_scoped(f->env->types[i]);
+    fu->name = symbol;
+    fu->id = f->id;
+    fu->file = d->loc.file;
+    fu->line = d->loc.line;
+    PUSH(g_mod.funcs, g_mod.nfuncs, fu);
+}
+
+static const char *const builtin_type_names[] = {"void", "bool", "i8", "i16", "i32", "i64", "u8", "u16",
+                                                "u32", "u64", "f32", "f64", "isize", "usize"};
+
+static void check_tparams(Decl *d) {
+    for (int i = 0; i < d->ntparams; i++) {
+        for (size_t k = 0; k < sizeof builtin_type_names / sizeof *builtin_type_names; k++)
+            if (strcmp(d->tparams[i], builtin_type_names[k]) == 0)
+                error_at(d->loc, "`%s` is a built-in type and cannot be the name of a type parameter%s", d->tparams[i],
+                         d->recv_generic && i < d->nrecv_tparams
+                             ? " (a method cannot be declared for one instance: write the struct's parameters, `fn S[T].name`)"
+                             : "");
+        for (int j = 0; j < i; j++)
+            if (strcmp(d->tparams[i], d->tparams[j]) == 0) error_at(d->loc, "duplicate type parameter `%s`", d->tparams[i]);
+    }
+}
+
+// A generic function or method: registered as a template, instantiated when used.
+static void declare_generic_fn(Decl *d) {
+    check_tparams(d);
+    const char *dot = strchr(d->name, '.');
+    if (!dot) {
+        if (strcmp(d->name, "main") == 0) error_at(d->loc, "`main` cannot be generic");
+        check_free_name(d->key, d->name, d->loc, NAME_OTHER);
+        map_put(&gfns, d->key, d);
+        return;
+    }
+    const char *sname = xstrndup(d->name, (size_t)(dot - d->name));
+    Decl *sd;
+    if (d->recv_generic) {
+        sd = lookup(&generics, sfmt("%s[]", sname), d->loc);
+        if (!sd || sd->kind != D_STRUCT) {
+            if (lookup(&types, sname, d->loc)) error_at(d->loc, "struct `%s` is not generic: write `fn %s.%s`", sname, sname, dot + 1);
+            error_at(d->loc, "`%s` is not a generic struct type", sname);
+        }
+        if (sd->ntparams != d->nrecv_tparams)
+            error_at(d->loc, "struct `%s` has %d type parameter%s, the method names %d", sname, sd->ntparams,
+                     sd->ntparams == 1 ? "" : "s", d->nrecv_tparams);
+        for (int i = 0; i < sd->nparams; i++)
+            if (strcmp(sd->params[i].name, dot + 1) == 0)
+                error_at(d->loc, "struct `%s` already has a field named `%s`", sname, dot + 1);
+    } else {
+        Type *recv = lookup(&types, sname, d->loc);
+        if (!recv || recv->kind != TY_STRUCT) error_at(d->loc, "`%s` is not a struct type", sname);
+        if (find_field(recv, dot + 1) >= 0)
+            error_at(d->loc, "struct `%s` already has a field named `%s`", recv->name, dot + 1);
+        sd = recv->decl;
+        d->key = sfmt("%s.%s", recv->key, dot + 1);
+        if (map_get(&fns, d->key) || map_get(&gmethods, d->key)) error_at(d->loc, "function `%s` is already defined", d->name);
+        map_put(&gmethods, d->key, d);
+        return;
+    }
+    d->key = sfmt("%s.%s", sd->key, dot + 1);
+    if (map_get(&gmethods, d->key)) error_at(d->loc, "function `%s` is already defined", d->name);
+    map_put(&gmethods, d->key, d);
+}
+
+static void declare_fn(Decl *d) {
+    if (d->ntparams) {
+        declare_generic_fn(d);
+        return;
+    }
+    Type *ft = fn_signature(d);
 
     const char *dot = strchr(d->name, '.');
     Type *recv = NULL;
     if (dot) {
-        recv = map_get(&types, xstrndup(d->name, (size_t)(dot - d->name)));
-        if (!recv || recv->kind != TY_STRUCT)
+        const char *sname = xstrndup(d->name, (size_t)(dot - d->name));
+        recv = lookup(&types, sname, d->loc);
+        if (!recv || recv->kind != TY_STRUCT) {
+            if (lookup(&generics, sfmt("%s[]", sname), d->loc))
+                error_at(d->loc, "methods of the generic struct `%s` are declared as `fn %s[T].%s(...)`", sname, sname, dot + 1);
             error_at(d->loc, "`%.*s` is not a struct type", (int)(dot - d->name), d->name);
+        }
         d->name = sfmt("%s.%s", recv->name, dot + 1); // written through an alias: file it under the struct
         dot = strchr(d->name, '.');
+        d->key = sfmt("%s.%s", recv->key, dot + 1);
     }
-    if (map_get(&fns, d->name)) error_at(d->loc, "function `%s` is already defined", d->name);
-    check_free_name(d->name, d->loc);
+    if (map_get(&fns, d->key) || (recv && map_get(&gmethods, d->key))) error_at(d->loc, "function `%s` is already defined", d->name);
+    if (!recv) check_free_name(d->key, d->name, d->loc, NAME_OTHER);
     if (recv && find_field(recv, dot + 1) >= 0)
         error_at(d->loc, "struct `%s` already has a field named `%s`", recv->name, dot + 1);
     if (strcmp(d->name, "main") == 0) {
@@ -3056,18 +4644,13 @@ static void declare_fn(Decl *d) {
         else if (ft->nparams != 0) ok = false;
         if (!ok)
             error_at(d->loc, "`main` must be `fn main()` or `fn main(argc: i64, argv: **u8)`, returning nothing or an integer exit code");
+        if (d->priv) error_at(d->loc, "`main` cannot be private");
     }
 
     Fn *f = xalloc(sizeof *f);
-    *f = (Fn){d->name, ft, d, nfn_list};
-    map_put(&fns, d->name, f);
-    PUSH(fn_list, nfn_list, f);
-    Func *fu = xalloc(sizeof *fu);
-    fu->name = d->name;
-    fu->id = f->id;
-    fu->file = d->loc.file;
-    fu->line = d->loc.line;
-    PUSH(g_mod.funcs, g_mod.nfuncs, fu);
+    *f = (Fn){d->name, ft, d, nfn_list, NULL, NULL};
+    map_put(&fns, d->key, f);
+    add_func(f, d->name, d, recv);
 }
 
 static void put_le(uint8_t *p, uint64_t v, int n) {
@@ -3087,18 +4670,44 @@ static bool const_scalar(Expr *e, Type *t, Val *out) {
     Loop *saved_loop = loop;
     Loc saved_loc = cur_loc;
     memset(&scratch, 0, sizeof scratch);
-    F = &scratch, terminated = true, scope = NULL, loop = NULL;
+    bool saved_body = in_body;
+    F = &scratch, terminated = true, scope = NULL, loop = NULL, in_body = false;
     Val v = coerce(gen_expr(e, t), t, e->loc, "initializer");
+    in_body = saved_body;
     bool emitted = scratch.nblocks > 0; // anything emitted means it was not a constant
     F = saved_f, cur = saved_cur, terminated = saved_term, scope = saved_scope, loop = saved_loop, cur_loc = saved_loc;
     *out = v;
     return !emitted && (v.k == VK_IMM || v.k == VK_FIMM);
 }
 
+// The function a global initializer names: `f`, `Type.f`, `mod.f`, `mod.Type.f`, `f[T]`.
+static Fn *const_fn(Expr *e) {
+    if (e->kind == E_IDENT) return lookup(&fns, e->str, e->loc);
+    if (e->kind == E_INDEX) {
+        Decl *g = generic_fn_named(e->a);
+        return g ? explicit_instance(e, g) : NULL;
+    }
+    if (e->kind != E_FIELD) return NULL;
+    if (alias_unit(e->a)) {
+        Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
+        return d->kind == D_FN && !d->ntparams ? map_get(&fns, d->key) : NULL;
+    }
+    Type *nt = type_named_by(e->a);
+    Decl *tmpl;
+    return nt && nt->kind == TY_STRUCT ? find_method(nt, e->str, e->loc, &tmpl) : NULL;
+}
+
+// Is the literal `e` one of struct type `t` (without reporting anything if not)?
+static bool struct_lit_is(Expr *e, Type *t) {
+    if (e->tex) return resolve(e->tex) == t;
+    if (lookup(&types, e->str, e->loc) == t) return true;
+    return t->env && lookup(&generics, sfmt("%s[]", e->str), e->loc) == t->decl;
+}
+
 static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
     Val cv;
-    if (e->kind == E_IDENT) { // look through named constants
-        Decl *c = map_get(&consts, e->str);
+    if (e->kind == E_IDENT || (e->kind == E_FIELD && alias_unit(e->a))) { // look through named constants
+        Decl *c = const_named(e);
         if (c && (is_agg(t) || is_ptrlike(t))) {
             const_init(c->init, t, sym, buf, off);
             return;
@@ -3133,8 +4742,8 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
             PUSH(g_mod.drelocs, g_mod.ndrelocs, dr);
             return;
         }
-        if (e->kind == E_UNARY && e->op == T_AMP && e->a->kind == E_IDENT) {
-            Var *g = map_get(&globals, e->a->str);
+        if (e->kind == E_UNARY && e->op == T_AMP && (e->a->kind == E_IDENT || qual_var(e->a))) {
+            Var *g = e->a->kind == E_IDENT ? lookup(&globals, e->a->str, e->a->loc) : qual_var(e->a);
             if (g && (type_eq(g->ty, t->elem) || ptr_compatible(ptr_to(g->ty), t))) {
                 dr.target_sym = g->m.sym;
                 PUSH(g_mod.drelocs, g_mod.ndrelocs, dr);
@@ -3146,8 +4755,7 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
         if (e->kind == E_NULL) return;
         if (e->kind == E_IDENT || (e->kind == E_UNARY && e->op == T_AMP && e->a->kind == E_IDENT) ||
             (e->kind == E_FIELD && e->a->kind == E_IDENT)) {
-            Fn *f = map_get(&fns, e->kind == E_IDENT ? e->str
-                                  : e->kind == E_FIELD ? sfmt("%s.%s", e->a->str, e->str) : e->a->str);
+            Fn *f = const_fn(e->kind == E_UNARY ? e->a : e);
             if (f && type_eq(f->ty, t)) {
                 dr.target_fn = f->id;
                 PUSH(g_mod.drelocs, g_mod.ndrelocs, dr);
@@ -3164,7 +4772,7 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
             return;
         }
         Expr *arr = e->kind == E_UNARY && e->op == T_AMP ? e->a : e->kind == E_SLICE ? e->a : NULL;
-        Var *g = arr && arr->kind == E_IDENT ? map_get(&globals, arr->str) : NULL;
+        Var *g = arr && arr->kind == E_IDENT ? lookup(&globals, arr->str, arr->loc) : arr ? qual_var(arr) : NULL;
         if (g && g->ty->kind == TY_ARRAY && type_eq(g->ty->elem, t->elem)) {
             int64_t lo = 0, hi = g->ty->len;
             if (e->kind == E_SLICE) {
@@ -3190,10 +4798,12 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
         }
         break;
     case TY_STRUCT:
-        if (e->kind == E_STRUCT_LIT && map_get(&types, e->str) == t) {
+        if (e->kind == E_STRUCT_LIT && struct_lit_is(e, t)) {
             for (int i = 0; i < e->nargs; i++) {
                 int fi = find_field(t, e->names[i]);
-                if (fi < 0) error_at(e->args[i]->loc, "struct `%s` has no field `%s`", t->name, e->names[i]);
+                if (fi < 0)
+                    unknown_member(e->args[i]->loc, t, NULL, e->names[i],
+                                   sfmt("struct `%s` has no field `%s`", t->name, e->names[i]));
                 const_init(e->args[i], t->fields[fi].ty, sym, buf, off + t->fields[fi].offset);
             }
             return;
@@ -3204,7 +4814,100 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
     error_at(e->loc, "initializer is not a compile-time constant of type `%s`", type_str(t));
 }
 
+// gen_module, step 1 for one declaration: the name of a type, constant or alias.
+static void declare_name(Decl *d) {
+    if (d->ntparams && (d->kind == D_STRUCT || d->kind == D_ALIAS)) { // Name[T]: a template
+        check_tparams(d);
+        check_free_name(decl_key_of(d, d->name), d->name, d->loc,
+                        d->kind == D_STRUCT ? NAME_GENERIC_STRUCT : NAME_OTHER);
+        map_put(&generics, d->key, d);
+    } else if (d->kind == D_STRUCT) {
+        check_free_name(d->key, d->name, d->loc, NAME_STRUCT);
+        Type *t = new_type(TY_STRUCT);
+        t->name = d->name;
+        t->key = d->key;
+        t->decl = d;
+        map_put(&types, d->key, t);
+        PUSH(all_structs, nall_structs, t);
+    } else if (d->kind == D_ENUM) {
+        check_free_name(d->key, d->name, d->loc, NAME_OTHER);
+        map_put(&types, d->key, ty_i32);
+        map_put(&enum_decls, d->key, d);
+    } else if (d->kind == D_CONST) {
+        check_free_name(d->key, d->name, d->loc, NAME_OTHER);
+        map_put(&consts, d->key, d);
+    } else if (d->kind == D_ALIAS) {
+        check_free_name(d->key, d->name, d->loc, NAME_OTHER);
+        map_put(&aliases, d->key, d);
+    }
+}
+
+// Step 2: the values of an enum's members.
+static void declare_members(Decl *d) {
+    int64_t nextv = 0;
+    for (int j = 0; j < d->nmembers; j++) {
+        if (d->member_vals[j]) nextv = const_int(d->member_vals[j], "enum value");
+        const char *key = sfmt("%s.%s", d->key, d->members[j]);
+        if (map_get(&enum_vals, key)) error_at(d->loc, "duplicate enum member `%s.%s`", d->name, d->members[j]);
+        int64_t *box = xalloc(sizeof *box);
+        *box = nextv++;
+        map_put(&enum_vals, key, box);
+    }
+}
+
+// Step 5: a global variable's type and storage ...
+static void declare_global(Decl *d) {
+    check_free_name(d->key, d->name, d->loc, NAME_OTHER);
+    Type *t;
+    CV cv;
+    if (d->tex) t = resolve(d->tex);
+    else if (d->init->kind == E_STR) t = ptr_to(ty_u8);
+    else if (const_eval(d->init, &cv)) t = cv.kind == 0 ? ty_i64 : cv.kind == 1 ? ty_f64 : ty_bool;
+    else error_at(d->loc, "cannot infer the type of global `%s`; add a type annotation", d->name);
+    if (t->kind == TY_VOID) error_at(d->loc, "global `%s` cannot have type `void`", d->name);
+    bool zero = !d->init || d->init->kind == E_UNDEF;
+    int64_t al = type_align(t);
+    if (is_agg(t) && type_size(t) >= 16 && al < 16) al = 16;
+    Var *v = xalloc(sizeof *v);
+    v->name = d->name;
+    v->ty = t;
+    v->mut = true;
+    v->m = NOMEM;
+    v->m.sym = add_sym(d->name, zero ? SEC_BSS : SEC_DATA, type_size(t), al, NULL);
+    g_mod.syms[v->m.sym].local = decl_scoped(d);
+    map_put(&globals, d->key, v);
+}
+
+// ... and its initial value.
+static void init_global(Decl *d) {
+    Var *v = map_get(&globals, d->key);
+    uint8_t *buf = xalloc((size_t)type_size(v->ty) + 8);
+    const_init(d->init, v->ty, v->m.sym, buf, 0);
+    g_mod.syms[v->m.sym].bytes = buf;
+}
+
+static void poison(const char *name) { map_put(&poisoned, name, (void *)1); }
+
+// The notes after an error in the code of a generic instance: where it was instantiated,
+// and so on back to ordinary code (a long chain shows its 5 innermost and 3 outermost steps).
+static const char *inst_notes(void) {
+    if (!cur_inst) return NULL;
+    StrBuf sb = {0};
+    int n = 0;
+    for (Inst *in = cur_inst; in; in = in->parent) n++;
+    int i = 0;
+    for (Inst *in = cur_inst; in; in = in->parent, i++) {
+        if (n > 8 && i == 5) sb_printf(&sb, "      = note: ... %d more ...\n", n - 8);
+        if (n > 8 && i >= 5 && i < n - 3) continue;
+        sb_printf(&sb, "      = note: in `%s`, instantiated at %s:%d:%d\n", in->name, in->at.file, in->at.line, in->at.col);
+    }
+    return sb.s;
+}
+
 void gen_module(Program *prog) {
+    errors_finish(); // after syntax errors the program is not checked any further
+    g_err_same_line = false;
+    g_prog = prog;
     ty_void = prim("void", TY_VOID, 0, false);
     ty_bool = prim("bool", TY_BOOL, 8, false);
     ty_i8 = prim("i8", TY_INT, 8, true);
@@ -3220,86 +4923,69 @@ void gen_module(Program *prog) {
     map_put(&types, "isize", ty_i64);
     map_put(&types, "usize", ty_u64);
     (void)ty_i8, (void)ty_i16, (void)ty_u16, (void)ty_u32, (void)ty_f32;
+    g_error_notes = inst_notes;
 
-    // 1. type names and constants
+    // 0. files and the keys of their names
+    for (int i = 0; i < prog->nunits; i++) map_put(&units_by_file, prog->units[i]->file, prog->units[i]);
+    for (int i = 0; i < prog->nunits; i++) prog->units[i]->scoped = !prog->units[i]->open;
     for (int i = 0; i < prog->n; i++) {
         Decl *d = prog->decls[i];
-        if (d->kind == D_STRUCT) {
-            check_free_name(d->name, d->loc);
-            Type *t = new_type(TY_STRUCT);
-            t->name = d->name;
-            t->decl = d;
-            map_put(&types, d->name, t);
-        } else if (d->kind == D_ENUM) {
-            check_free_name(d->name, d->loc);
-            map_put(&types, d->name, ty_i32);
-            map_put(&enum_decls, d->name, d);
-        } else if (d->kind == D_CONST) {
-            check_free_name(d->name, d->loc);
-            map_put(&consts, d->name, d);
-        } else if (d->kind == D_ALIAS) {
-            check_free_name(d->name, d->loc);
-            map_put(&aliases, d->name, d);
+        if (d->priv && d->unit) d->unit->scoped = true;
+    }
+    for (int i = 0; i < prog->n; i++) {
+        Decl *d = prog->decls[i];
+        bool generic_type = d->ntparams && (d->kind == D_STRUCT || d->kind == D_ALIAS);
+        const char *ename = generic_type ? sfmt("%s[]", d->name) : d->name;
+        d->key = strchr(d->name, '.') ? d->name : decl_key_of(d, ename); // (methods get theirs in step 4)
+        if (d->unit && !strchr(d->name, '.')) map_put(d->priv ? &d->unit->privs : &d->unit->exports, ename, d);
+        const char *bkey = strchr(d->name, '.') ? NULL : decl_key_of(d, d->name);
+        if (bkey && !map_get(&first_decl, bkey)) map_put(&first_decl, bkey, d);
+    }
+    for (int i = 0; i < prog->nunits; i++) { // an alias may not hide a name of its own file
+        Unit *u = prog->units[i];
+        for (int j = 0; j < u->aliases.cap; j++) {
+            const char *a = u->aliases.keys[j];
+            if (!a) continue;
+            Decl *d = map_get(&u->exports, a);
+            if (!d) d = map_get(&u->privs, a);
+            if (d) GUARDED(error_at(*(Loc *)map_get(&u->alias_locs, a), "module name `%s` is already the name of a declaration in this file (line %d)", a, d->loc.line), {});
         }
     }
+
+    // 1. type names and constants
+    for (int i = 0; i < prog->n; i++) GUARDED(declare_name(prog->decls[i]), {});
     // 2. enum members
     for (int i = 0; i < prog->n; i++) {
         Decl *d = prog->decls[i];
-        if (d->kind != D_ENUM) continue;
-        int64_t nextv = 0;
-        for (int j = 0; j < d->nmembers; j++) {
-            if (d->member_vals[j]) nextv = const_int(d->member_vals[j], "enum value");
-            const char *key = sfmt("%s.%s", d->name, d->members[j]);
-            if (map_get(&enum_vals, key)) error_at(d->loc, "duplicate enum member `%s`", key);
-            int64_t *box = xalloc(sizeof *box);
-            *box = nextv++;
-            map_put(&enum_vals, key, box);
-        }
+        if (d->kind == D_ENUM) GUARDED(declare_members(d), poison(d->key));
     }
     // type aliases (after the enums, whose members an alias can take over)
     for (int i = 0; i < prog->n; i++)
-        if (prog->decls[i]->kind == D_ALIAS) resolve_alias(prog->decls[i]);
+        if (prog->decls[i]->kind == D_ALIAS && !prog->decls[i]->ntparams)
+            GUARDED(resolve_alias(prog->decls[i]), poison(prog->decls[i]->key));
     // 3. struct layouts
     for (int i = 0; i < prog->n; i++)
-        if (prog->decls[i]->kind == D_STRUCT) type_size(map_get(&types, prog->decls[i]->name));
+        if (prog->decls[i]->kind == D_STRUCT && !prog->decls[i]->ntparams) {
+            Type *t = map_get(&types, prog->decls[i]->key);
+            if (t && t->kind == TY_STRUCT && t->decl == prog->decls[i] && !t->broken) GUARDED(type_size(t), {});
+        }
     // 4. function signatures
     for (int i = 0; i < prog->n; i++)
-        if (prog->decls[i]->kind == D_FN) declare_fn(prog->decls[i]);
+        if (prog->decls[i]->kind == D_FN) GUARDED(declare_fn(prog->decls[i]), poison(prog->decls[i]->key));
     // 5. globals
+    for (int i = 0; i < prog->n; i++)
+        if (prog->decls[i]->kind == D_VAR) GUARDED(declare_global(prog->decls[i]), poison(prog->decls[i]->key));
     for (int i = 0; i < prog->n; i++) {
         Decl *d = prog->decls[i];
-        if (d->kind != D_VAR) continue;
-        check_free_name(d->name, d->loc);
-        Type *t;
-        CV cv;
-        if (d->tex) t = resolve(d->tex);
-        else if (d->init->kind == E_STR) t = ptr_to(ty_u8);
-        else if (const_eval(d->init, &cv)) t = cv.kind == 0 ? ty_i64 : cv.kind == 1 ? ty_f64 : ty_bool;
-        else error_at(d->loc, "cannot infer the type of global `%s`; add a type annotation", d->name);
-        if (t->kind == TY_VOID) error_at(d->loc, "global `%s` cannot have type `void`", d->name);
-        bool zero = !d->init || d->init->kind == E_UNDEF;
-        int64_t al = type_align(t);
-        if (is_agg(t) && type_size(t) >= 16 && al < 16) al = 16;
-        Var *v = xalloc(sizeof *v);
-        v->name = d->name;
-        v->ty = t;
-        v->mut = true;
-        v->m = NOMEM;
-        v->m.sym = add_sym(d->name, zero ? SEC_BSS : SEC_DATA, type_size(t), al, NULL);
-        map_put(&globals, d->name, v);
+        if (d->kind != D_VAR || !d->init || d->init->kind == E_UNDEF || !map_get(&globals, d->key)) continue;
+        GUARDED(init_global(d), poison(d->key));
     }
     for (int i = 0; i < prog->n; i++) {
         Decl *d = prog->decls[i];
-        if (d->kind != D_VAR || !d->init || d->init->kind == E_UNDEF) continue;
-        Var *v = map_get(&globals, d->name);
-        uint8_t *buf = xalloc((size_t)type_size(v->ty) + 8);
-        const_init(d->init, v->ty, v->m.sym, buf, 0);
-        g_mod.syms[v->m.sym].bytes = buf;
-    }
-    for (int i = 0; i < prog->n; i++) {
-        Decl *d = prog->decls[i];
-        if (d->kind == D_CONST && !is_const_expr(d->init))
-            error_at(d->init->loc, "`const` initializer must be a compile-time constant expression");
+        if (d->kind == D_CONST)
+            GUARDED(if (!is_const_expr(d->init))
+                        error_at(d->init->loc, "`const` initializer must be a compile-time constant expression"),
+                    {});
     }
     // the runtime's handlers for failed checks (std/core); without them a check fails with raw system calls
     static const char *const fail_fn_names[NFAIL] = {"rt_index_fail", "rt_slice_fail", "rt_assert_fail"};
@@ -3315,7 +5001,8 @@ void gen_module(Program *prog) {
         if (!fail_vars[k] || !type_eq(fail_vars[k]->ty, ty_i64)) have_rt = false;
     }
     // 6. function bodies
-    for (int i = 0; i < nfn_list; i++) gen_fn(fn_list[i]);
+    for (int i = 0; i < nfn_list; i++) GUARDED(gen_fn(fn_list[i]), {});
+    errors_finish();
 
     Fn *mainf = map_get(&fns, "main"), *exitf = map_get(&fns, "exit");
     g_mod.main_fn = mainf ? mainf->id : -1;

@@ -4,22 +4,88 @@
 import "std/vec";
 ```
 
-Growable arrays (`lib/std/vec.mg`). The language has no generics, so there are three kinds:
+Growable arrays (`lib/std/vec.mg`). `Vec[T]` is the typed one, for any element type; the three others come from before the language had [generics](../language.md#generics) and stay for existing programs:
 
 | Type | Holds |
 | --- | --- |
+| `Vec[T] { data: *T, count: i64, cap: i64 }` | elements of type `T`, any type |
 | `VecI64 { data: *i64, count: i64, cap: i64 }` | `i64` values |
 | `Bytes { data: *u8, count: i64, cap: i64 }` | bytes: a growable buffer |
 | `Vec { data: *u8, count: i64, cap: i64, size: i64 }` | elements of any fixed size (structs, pointers, floats...), copied in and out through pointers |
 
 Common rules:
 
-- A zero value is an empty container: `var v: VecI64;` and `VecI64.new()` are the same, and nothing is allocated until the first element arrives. (`Vec` needs `Vec.new(size)` so it knows its element size.)
+- A zero value is an empty container: `var v: VecI64;` and `VecI64.new()` are the same (and `var v: Vec[f64];` and `Vec[f64].new()`), and nothing is allocated until the first element arrives. (`Vec` needs `Vec.new(size)` so it knows its element size.)
 - Capacity starts at 8 and doubles, so pushing is amortized O(1).
 - Every index is checked: an index out of range, or `pop`/`last` on an empty `VecI64`/`Bytes`, panics with a message such as `panic: VecI64.get: index out of range` (exit status 1).
 - `free()` releases the memory and leaves an empty, reusable container. Freeing twice is harmless.
 - Anything that adds elements may move the storage, so pointers from `at()` or `data` are valid only until the next push or insert.
 - `data` and `count` may be read directly (for example to pass `v.data, v.len()` to a function taking a pointer and a length).
+
+## Vec[T]: typed, any element type
+
+`Vec[T]` and the older `Vec` below are different types: the brackets tell them apart (`Vec` is the `*void` one).
+
+| Function | Meaning |
+| --- | --- |
+| `Vec[T].new() Vec[T]` | an empty vector |
+| `v.len() i64` | number of elements |
+| `v.reserve(n: i64)` | make room for `n` elements in total |
+| `v.push(x: T)` | add at the end |
+| `v.pop() T` | remove and return the last element (panics when empty) |
+| `v.last() T` | the last element (panics when empty) |
+| `v.get(i: i64) T` | element `i` |
+| `v.at(i: i64) *T` | pointer to element `i`, valid until the vector grows |
+| `v.set(i: i64, x: T)` | replace element `i` |
+| `v.insert(i: i64, x: T)` | insert before element `i` (`0 <= i <= len`), shifting the rest up: O(n) |
+| `v.remove(i: i64) T` | remove element `i` and return it, keeping the order: O(n) |
+| `v.swap_remove(i: i64) T` | remove element `i` by moving the last element into its place: O(1) |
+| `v.items() []T` | the elements as a slice (`for x in v.items()`), valid until the vector grows |
+| `v.sort(less: fn(T, T) bool)` | stable merge sort, O(n log n), with [`sort_slice`](sort.md) (imports std/sort) |
+| `v.clear()` | remove all elements, keeping the memory |
+| `v.free()` | release the memory |
+
+Every method is instantiated for the element types it is used with; a method that is never called costs nothing. The panic messages are those of `Vec` (`panic: Vec.get: index out of range`).
+
+```rust
+import "std/vec";
+
+struct City { name: []u8, people: i64 }
+
+fn bigger(a: City, b: City) bool { return a.people > b.people; }
+
+fn main() {
+    var cities: Vec[City];
+    defer cities.free();
+    cities.push(City { name: "Lyon", people: 522 });
+    cities.push(City { name: "Paris", people: 2103 });
+    cities.insert(0, City { name: "Nice", people: 342 });
+    cities.sort(bigger);
+    for c in cities.items() { println(c.name, " ", c.people); }
+    cities.at(0).people += 1;
+    println(cities.get(0).people, " ", cities.len(), " ", cities.pop().name);
+
+    var grid: Vec[Vec[i64]];        // vectors of vectors
+    defer grid.free();
+    for i in 0..3 {
+        var row: Vec[i64];
+        for j in 0..i + 1 { row.push(i * j); }
+        grid.push(row);
+    }
+    println(grid.at(2).get(2), " ", grid.get(1).len());
+    for r in grid.items() { r.free(); }
+}
+```
+
+```text
+Paris 2103
+Lyon 522
+Nice 342
+2104 3 Nice
+4 2
+```
+
+(The last loop frees each row: `r` is a copy of the row's three words, enough to free its memory.)
 
 ## VecI64
 

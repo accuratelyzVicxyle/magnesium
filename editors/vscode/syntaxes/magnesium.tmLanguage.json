@@ -113,8 +113,8 @@
     "declarations": {
       "patterns": [
         {
-          "comment": "fn name( and fn Type.method(",
-          "match": "\\b(fn)\\s+(?:([A-Za-z_][A-Za-z0-9_]*)(\\.))?([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "comment": "fn name(, fn name[T](, fn Type.method( and fn Type[A, B].method(",
+          "match": "\\b(fn)\\s+(?:([A-Za-z_][A-Za-z0-9_]*)(\\[[^\\]\\n]*\\])?(\\.))?([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[(\\[])",
           "captures": {
             "1": {
               "name": "keyword.declaration.function.magnesium storage.type.function.magnesium"
@@ -123,9 +123,22 @@
               "name": "entity.name.type.magnesium"
             },
             "3": {
-              "name": "punctuation.accessor.magnesium"
+              "patterns": [
+                {
+                  "include": "#types"
+                },
+                {
+                  "include": "#names"
+                },
+                {
+                  "include": "#operators"
+                }
+              ]
             },
             "4": {
+              "name": "punctuation.accessor.magnesium"
+            },
+            "5": {
               "name": "entity.name.function.magnesium"
             }
           }
@@ -142,13 +155,16 @@
           }
         },
         {
-          "comment": "type Name = T;  (`type` is only a keyword at the start of a top-level declaration)",
-          "match": "^\\s*(type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?==)",
+          "comment": "type Name = T; and type Name[T] = ...; (`type` and `priv` are only special at the start of a top-level declaration)",
+          "match": "^\\s*(?:(priv)\\s+)?(type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[=\\[])",
           "captures": {
             "1": {
-              "name": "keyword.declaration.type.magnesium storage.type.magnesium"
+              "name": "storage.modifier.visibility.magnesium"
             },
             "2": {
+              "name": "keyword.declaration.type.magnesium storage.type.magnesium"
+            },
+            "3": {
               "name": "entity.name.type.magnesium"
             }
           }
@@ -170,7 +186,7 @@
       "patterns": [
         {
           "name": "keyword.control.magnesium",
-          "match": "\\b(if|else|while|for|in|loop|break|continue|return|defer|match)\\b"
+          "match": "\\b(if|else|while|for|in|loop|break|continue|return|defer|errdefer|try|match)\\b"
         },
         {
           "name": "keyword.control.import.magnesium",
@@ -179,6 +195,11 @@
         {
           "name": "keyword.declaration.magnesium storage.type.magnesium",
           "match": "\\b(fn|struct|enum)\\b"
+        },
+        {
+          "comment": "`priv` is only special at the start of a top-level declaration",
+          "name": "storage.modifier.visibility.magnesium",
+          "match": "\\bpriv\\b(?=\\s+(?:fn|struct|enum|const|var|type)\\b)"
         },
         {
           "name": "storage.modifier.magnesium",
@@ -202,16 +223,17 @@
         },
         {
           "name": "constant.language.os.magnesium",
-          "match": "\\b(OS_MACOS|OS_LINUX)\\b"
+          "match": "\\b(OS_MACOS|OS_LINUX|ARCH_X86_64|ARCH_AARCH64)\\b"
         }
       ]
     },
     "builtins": {
       "name": "support.function.builtin.magnesium",
-      "match": "\\b(print|println|syscall|sqrt|mem_copy|mem_fill|assert)\\b(?=\\s*\\()"
+      "match": "\\b(print|println|printf|printfln|eprintf|eprintfln|format|syscall|sqrt|mem_copy|mem_fill|assert)\\b(?=\\s*\\()"
     },
     "calls": {
-      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "comment": "f(...) and an explicit instance of a generic function, f[i64](...)",
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\(|\\[[^\\]\\n]*\\]\\s*\\()",
       "captures": {
         "1": {
           "name": "entity.name.function.call.magnesium"

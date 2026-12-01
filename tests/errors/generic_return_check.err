@@ -1,0 +1,4 @@
+tests/errors/generic_return_check.mg:2:32: error: type mismatch in return value: expected `bool`, found `i64`
+    2 | fn same[T](x: T) bool { return x; }
+      |                                ^
+      = note: in `same[i64]`, instantiated at tests/errors/generic_return_check.mg:3:25

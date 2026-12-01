@@ -77,6 +77,11 @@ MEMSIZE_BY_MNEMONIC = {
     "cvtsd2ss": 8, "cvttsd2si": 8,
     "movups": 16, "movaps": 16, "xorps": 16,
 }
+# packed SSE2 instructions of the vectorizer (a spilled vector is read from its 16-byte slot)
+for _m in ("paddb paddw paddd paddq psubb psubw psubd psubq pmullw pmuludq pand pandn por pxor "
+           "pminub pmaxub pminsw pmaxsw pcmpgtb pcmpgtw pcmpgtd pshufd punpckldq punpcklqdq punpcklbw "
+           "addps addpd subps subpd mulps mulpd divps divpd sqrtps sqrtpd").split():
+    MEMSIZE_BY_MNEMONIC[_m] = 16
 
 
 # The alignment padding the compiler emits, as its listing spells it (NASM's
@@ -320,12 +325,24 @@ def parse_listing(path):
 
 
 def sym_name(listing_name, macos):
-    """Symbol-table name for a listing label / plain-listing name."""
+    """Symbol-table name for a listing label / plain-listing name. Generic instances and local
+    symbols are labelled `<name with other characters as _>.<number>` (src/code.c, asm_label):
+    for those this gives the label without the number, which canon_sym() matches."""
     if listing_name == "_start":
         return "start" if macos else "_start"
     if listing_name.startswith("F_"):
         listing_name = listing_name[2:]
+    listing_name = re.sub(r"\.\d+$", "", listing_name)
     return ("_" + listing_name) if macos else listing_name
+
+
+def canon_sym(name):
+    """A symbol reference `name` or `name+0x10` as the listing labels the name (without the
+    number; see sym_name)."""
+    if name is None:
+        return None
+    m = re.match(r"(.*?)(\+0x[0-9a-f]+)?$", name)
+    return re.sub(r"[^A-Za-z0-9_.]", "_", m.group(1)) + (m.group(2) or "")
 
 
 def cmd_listing(strict_path, plain_path, mgdis_path, text_path, target):
@@ -375,7 +392,7 @@ def cmd_listing(strict_path, plain_path, mgdis_path, text_path, target):
     # mgdis must label exactly the function starts, with the symbol-table names
     for k, (labels, _) in enumerate(items):
         want = [sym_name(l, macos) for l in labels if not l.startswith(".L")]
-        if insns[k].labels != want:
+        if [canon_sym(l) for l in insns[k].labels] != want:
             raise Mismatch("at %#x: mgdis labels %r, listing has %r" % (insns[k].addr, insns[k].labels, want))
 
     for k, (labels, text) in enumerate(items):
@@ -402,7 +419,7 @@ def cmd_listing(strict_path, plain_path, mgdis_path, text_path, target):
                     want_len = 2
                 elif m.group(1) == "near":
                     want_len = 5 if mnem == "jmp" else 6
-                if notes.get("target_sym") != expect_symref(target):
+                if canon_sym(notes.get("target_sym")) != expect_symref(target):
                     raise Mismatch("at %#x: branch target %#x shown as <%s>, expected <%s>"
                                    % (ins.addr, target, notes.get("target_sym"), expect_symref(target)))
                 continue
@@ -438,7 +455,7 @@ def cmd_listing(strict_path, plain_path, mgdis_path, text_path, target):
                         want_sym = None  # a literal: no symbol
                     else:
                         want_sym = sym_name(pname, macos) + ("+%#x" % poff if poff else "")
-                    if cm.group(2) != want_sym:
+                    if canon_sym(cm.group(2)) != want_sym:
                         # An address outside its own symbol (one past the end, say) may
                         # legitimately be attributed to a neighbour or to nothing.
                         later = [a for a in data.values() if a > base_addr]

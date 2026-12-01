@@ -9,7 +9,7 @@
 // positions. Local variables and types are not described.
 // A fourth section, .debug_frame (unwind tables), is written for every
 // executable that is not stripped: see dwarf_frame_build at the end.
-#include "magnesium.h"
+#include "target.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -75,9 +75,20 @@ void dwarf_build(int64_t text_addr, Buf *abbrev, Buf *info, Buf *line) {
         2, DW_TAG_subprogram, 0,
         DW_AT_name, DW_FORM_string, DW_AT_decl_file, DW_FORM_data2, DW_AT_decl_line, DW_FORM_data4,
         DW_AT_low_pc, DW_FORM_addr, DW_AT_high_pc, DW_FORM_data8, DW_AT_external, DW_FORM_flag_present, 0, 0,
-        0,
     };
+    // a private (Func.local) function: the same without DW_AT_external, like a C `static` function;
+    // only written when there is one, so other programs keep exactly the same bytes
+    static const uint8_t ab_local[] = {
+        3, DW_TAG_subprogram, 0,
+        DW_AT_name, DW_FORM_string, DW_AT_decl_file, DW_FORM_data2, DW_AT_decl_line, DW_FORM_data4,
+        DW_AT_low_pc, DW_FORM_addr, DW_AT_high_pc, DW_FORM_data8, 0, 0,
+    };
+    bool any_local = false;
+    for (int i = 0; i < M->nfuncs; i++) any_local |= M->funcs[i]->reachable && M->funcs[i]->local;
     for (size_t i = 0; i < sizeof ab; i++) u8(abbrev, ab[i]);
+    if (any_local)
+        for (size_t i = 0; i < sizeof ab_local; i++) u8(abbrev, ab_local[i]);
+    u8(abbrev, 0);
 
     // ---- .debug_info
     char cwd[4096];
@@ -100,7 +111,7 @@ void dwarf_build(int64_t text_addr, Buf *abbrev, Buf *info, Buf *line) {
         int file = 1;
         for (int k = 0; k < g_ndbg_files; k++)
             if (f->file && strcmp(g_dbg_files[k], f->file) == 0) file = k + 1;
-        uleb(info, 2);
+        uleb(info, f->local ? 3 : 2);
         str(info, f->name);
         un(info, (uint64_t)file, 2);
         un(info, (uint64_t)f->line, 4);
@@ -172,7 +183,8 @@ static int64_t fde_begin(Buf *f, int64_t addr, int64_t len) {
 
 void dwarf_frame_build(int64_t text_addr, Buf *f) {
     Module *M = &g_mod;
-    // common information entry: on entry to a function CFA = rsp + 8, return address at CFA - 8
+    // common information entry: on entry to a function CFA = sp + T->entry_cfa_offset, and the return
+    // address is at CFA - 8 (x86-64: CFA = rsp + 8) or in register T->dwarf_ra
     int64_t start = f->n;
     un(f, 0, 4);
     un(f, 0xffffffff, 4); // marks a CIE
@@ -180,9 +192,9 @@ void dwarf_frame_build(int64_t text_addr, Buf *f) {
     u8(f, 0);             // no augmentation
     uleb(f, 1);           // code alignment factor
     sleb(f, -8);          // data alignment factor
-    u8(f, 16);            // return address column
-    u8(f, 0x0c), uleb(f, 7), uleb(f, 8); // DW_CFA_def_cfa: rsp + 8
-    u8(f, 0x80 | 16), uleb(f, 1);        // DW_CFA_offset: return address at CFA - 8
+    u8(f, T->dwarf_ra);   // return address column
+    u8(f, 0x0c), uleb(f, (uint64_t)T->dwarf_sp), uleb(f, (uint64_t)T->entry_cfa_offset); // DW_CFA_def_cfa
+    if (T->ra_on_stack) u8(f, 0x80 | T->dwarf_ra), uleb(f, 1); // DW_CFA_offset: return address at CFA - 8
     cfi_pad(f, start);
 
     // the entry stub is the outermost frame: it has nowhere to return to
@@ -190,7 +202,7 @@ void dwarf_frame_build(int64_t text_addr, Buf *f) {
     for (int i = 0; i < M->nfuncs; i++)
         if (M->funcs[i]->reachable && M->funcs[i]->code_off < stub_len) stub_len = M->funcs[i]->code_off;
     start = fde_begin(f, text_addr, stub_len);
-    u8(f, 0x07), uleb(f, 16); // DW_CFA_undefined: return address
+    u8(f, 0x07), uleb(f, (uint64_t)T->dwarf_ra); // DW_CFA_undefined: return address
     cfi_pad(f, start);
 
     for (int i = 0; i < M->nfuncs; i++) {

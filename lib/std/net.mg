@@ -36,6 +36,21 @@ const NET_SHUT_RDWR = 2;
 const NET_MSG_PEEK = 2;
 const NET_MSG_DONTWAIT = 0x80 * (OS_MACOS as i64) + 0x40 * (OS_LINUX as i64);
 
+// Linux system call numbers: x86-64, or the generic table on aarch64.
+const NET_SYS_SOCKET = 41 * (ARCH_X86_64 as i64) + 198 * (ARCH_AARCH64 as i64);
+const NET_SYS_SETSOCKOPT = 54 * (ARCH_X86_64 as i64) + 208 * (ARCH_AARCH64 as i64);
+const NET_SYS_GETSOCKOPT = 55 * (ARCH_X86_64 as i64) + 209 * (ARCH_AARCH64 as i64);
+const NET_SYS_FCNTL = 72 * (ARCH_X86_64 as i64) + 25 * (ARCH_AARCH64 as i64);
+const NET_SYS_CONNECT = 42 * (ARCH_X86_64 as i64) + 203 * (ARCH_AARCH64 as i64);
+const NET_SYS_BIND = 49 * (ARCH_X86_64 as i64) + 200 * (ARCH_AARCH64 as i64);
+const NET_SYS_LISTEN = 50 * (ARCH_X86_64 as i64) + 201 * (ARCH_AARCH64 as i64);
+const NET_SYS_ACCEPT4 = 288 * (ARCH_X86_64 as i64) + 242 * (ARCH_AARCH64 as i64);
+const NET_SYS_GETSOCKNAME = 51 * (ARCH_X86_64 as i64) + 204 * (ARCH_AARCH64 as i64);
+const NET_SYS_GETPEERNAME = 52 * (ARCH_X86_64 as i64) + 205 * (ARCH_AARCH64 as i64);
+const NET_SYS_SENDTO = 44 * (ARCH_X86_64 as i64) + 206 * (ARCH_AARCH64 as i64);
+const NET_SYS_RECVFROM = 45 * (ARCH_X86_64 as i64) + 207 * (ARCH_AARCH64 as i64);
+const NET_SYS_SHUTDOWN = 48 * (ARCH_X86_64 as i64) + 210 * (ARCH_AARCH64 as i64);
+
 // ---------------------------------------------------------------- byte order
 
 fn net_htons(x: u16) u16 { return (x >> 8) | (x << 8); }
@@ -148,7 +163,7 @@ fn net_sockaddr_decode(sa: *u8, ip: *u32, port: *i64) {
 fn net_setsockopt_int(fd: i64, level: i64, opt: i64, value: i64) i64 {
     var v: i32 = value as i32;
     if OS_MACOS { return syscall(0x2000069, fd, level, opt, &v, 4); }
-    return syscall(54, fd, level, opt, &v, 4);
+    return syscall(NET_SYS_SETSOCKOPT, fd, level, opt, &v, 4);
 }
 
 // Read an integer socket option into `value`.
@@ -157,7 +172,7 @@ fn net_getsockopt_int(fd: i64, level: i64, opt: i64, value: *i64) i64 {
     var len: u32 = 4;
     var r: i64;
     if OS_MACOS { r = syscall(0x2000076, fd, level, opt, &v, &len); }
-    else { r = syscall(55, fd, level, opt, &v, &len); }
+    else { r = syscall(NET_SYS_GETSOCKOPT, fd, level, opt, &v, &len); }
     *value = v as i64;
     return r;
 }
@@ -169,7 +184,7 @@ fn net_socket(domain: i64, kind: i64, protocol: i64) i64 {
         fd = syscall(0x2000061, domain, kind, protocol);
         if fd >= 0 { net_setsockopt_int(fd, NET_SOL_SOCKET, 0x1022, 1); } // SO_NOSIGPIPE
     } else {
-        fd = syscall(41, domain, kind | 0x80000, protocol); // SOCK_CLOEXEC
+        fd = syscall(NET_SYS_SOCKET, domain, kind | 0x80000, protocol); // SOCK_CLOEXEC
     }
     return fd;
 }
@@ -196,8 +211,8 @@ fn net_set_timeout_ms(fd: i64, ms: i64) i64 {
         r = syscall(0x2000069, fd, NET_SOL_SOCKET, NET_SO_RCVTIMEO, &tv, 16);
         if r == 0 { r = syscall(0x2000069, fd, NET_SOL_SOCKET, NET_SO_SNDTIMEO, &tv, 16); }
     } else {
-        r = syscall(54, fd, NET_SOL_SOCKET, NET_SO_RCVTIMEO, &tv, 16);
-        if r == 0 { r = syscall(54, fd, NET_SOL_SOCKET, NET_SO_SNDTIMEO, &tv, 16); }
+        r = syscall(NET_SYS_SETSOCKOPT, fd, NET_SOL_SOCKET, NET_SO_RCVTIMEO, &tv, 16);
+        if r == 0 { r = syscall(NET_SYS_SETSOCKOPT, fd, NET_SOL_SOCKET, NET_SO_SNDTIMEO, &tv, 16); }
     }
     return r;
 }
@@ -206,30 +221,30 @@ fn net_set_timeout_ms(fd: i64, ms: i64) i64 {
 fn net_set_nonblocking(fd: i64, on: bool) i64 {
     var flags: i64;
     let nonblock = 0x4 * (OS_MACOS as i64) + 0x800 * (OS_LINUX as i64);
-    if OS_MACOS { flags = syscall(0x200005c, fd, 3, 0); } else { flags = syscall(72, fd, 3, 0); }
+    if OS_MACOS { flags = syscall(0x200005c, fd, 3, 0); } else { flags = syscall(NET_SYS_FCNTL, fd, 3, 0); }
     if flags < 0 { return flags; }
     if on { flags |= nonblock; } else { flags &= ~nonblock; }
     if OS_MACOS { return syscall(0x200005c, fd, 4, flags); }
-    return syscall(72, fd, 4, flags);
+    return syscall(NET_SYS_FCNTL, fd, 4, flags);
 }
 
 fn net_connect(fd: i64, ip: u32, port: i64) i64 {
     var sa: [16]u8;
     net_sockaddr(&sa[0], ip, port);
     if OS_MACOS { return syscall(0x2000062, fd, &sa, 16); }
-    return syscall(42, fd, &sa, 16);
+    return syscall(NET_SYS_CONNECT, fd, &sa, 16);
 }
 
 fn net_bind(fd: i64, ip: u32, port: i64) i64 {
     var sa: [16]u8;
     net_sockaddr(&sa[0], ip, port);
     if OS_MACOS { return syscall(0x2000068, fd, &sa, 16); }
-    return syscall(49, fd, &sa, 16);
+    return syscall(NET_SYS_BIND, fd, &sa, 16);
 }
 
 fn net_listen(fd: i64, backlog: i64) i64 {
     if OS_MACOS { return syscall(0x200006a, fd, backlog); }
-    return syscall(50, fd, backlog);
+    return syscall(NET_SYS_LISTEN, fd, backlog);
 }
 
 // Wait for a connection on a listening socket. Returns the new connected
@@ -240,7 +255,7 @@ fn net_accept(fd: i64, ip: *u32, port: *i64) i64 {
     var c: i64;
     loop {
         if OS_MACOS { c = syscall(0x200001e, fd, &sa, &len); }
-        else { c = syscall(288, fd, &sa, &len, 0x80000); } // accept4(SOCK_CLOEXEC)
+        else { c = syscall(NET_SYS_ACCEPT4, fd, &sa, &len, 0x80000); } // accept4(SOCK_CLOEXEC)
         if c != -4 { break; } // EINTR
     }
     if c < 0 { return c; }
@@ -254,7 +269,7 @@ fn net_local_addr(fd: i64, ip: *u32, port: *i64) i64 {
     var sa: [16]u8;
     var len: u32 = 16;
     var r: i64;
-    if OS_MACOS { r = syscall(0x2000020, fd, &sa, &len); } else { r = syscall(51, fd, &sa, &len); }
+    if OS_MACOS { r = syscall(0x2000020, fd, &sa, &len); } else { r = syscall(NET_SYS_GETSOCKNAME, fd, &sa, &len); }
     if r == 0 { net_sockaddr_decode(&sa[0], ip, port); }
     return r;
 }
@@ -264,7 +279,7 @@ fn net_peer_addr(fd: i64, ip: *u32, port: *i64) i64 {
     var sa: [16]u8;
     var len: u32 = 16;
     var r: i64;
-    if OS_MACOS { r = syscall(0x200001f, fd, &sa, &len); } else { r = syscall(52, fd, &sa, &len); }
+    if OS_MACOS { r = syscall(0x200001f, fd, &sa, &len); } else { r = syscall(NET_SYS_GETPEERNAME, fd, &sa, &len); }
     if r == 0 { net_sockaddr_decode(&sa[0], ip, port); }
     return r;
 }
@@ -274,7 +289,7 @@ fn net_send_flags(fd: i64, buf: *u8, n: i64, flags: i64) i64 {
     var r: i64;
     loop {
         if OS_MACOS { r = syscall(0x2000085, fd, buf, n, flags, 0, 0); }
-        else { r = syscall(44, fd, buf, n, flags | 0x4000, 0, 0); } // MSG_NOSIGNAL
+        else { r = syscall(NET_SYS_SENDTO, fd, buf, n, flags | 0x4000, 0, 0); } // MSG_NOSIGNAL
         if r != -4 { return r; }
     }
     return r;
@@ -301,7 +316,7 @@ fn net_recv_flags(fd: i64, buf: *u8, n: i64, flags: i64) i64 {
     var r: i64;
     loop {
         if OS_MACOS { r = syscall(0x200001d, fd, buf, n, flags, 0, 0); }
-        else { r = syscall(45, fd, buf, n, flags, 0, 0); }
+        else { r = syscall(NET_SYS_RECVFROM, fd, buf, n, flags, 0, 0); }
         if r != -4 { return r; }
     }
     return r;
@@ -326,7 +341,7 @@ fn net_sendto(fd: i64, buf: *u8, n: i64, ip: u32, port: i64) i64 {
     var sa: [16]u8;
     net_sockaddr(&sa[0], ip, port);
     if OS_MACOS { return syscall(0x2000085, fd, buf, n, 0, &sa, 16); }
-    return syscall(44, fd, buf, n, 0x4000, &sa, 16);
+    return syscall(NET_SYS_SENDTO, fd, buf, n, 0x4000, &sa, 16);
 }
 
 // Receive one datagram and store the sender's address (either pointer may be null).
@@ -336,7 +351,7 @@ fn net_recvfrom(fd: i64, buf: *u8, n: i64, ip: *u32, port: *i64) i64 {
     var r: i64;
     loop {
         if OS_MACOS { r = syscall(0x200001d, fd, buf, n, 0, &sa, &len); }
-        else { r = syscall(45, fd, buf, n, 0, &sa, &len); }
+        else { r = syscall(NET_SYS_RECVFROM, fd, buf, n, 0, &sa, &len); }
         if r != -4 { break; }
     }
     if r >= 0 { net_sockaddr_decode(&sa[0], ip, port); }
@@ -346,7 +361,7 @@ fn net_recvfrom(fd: i64, buf: *u8, n: i64, ip: *u32, port: *i64) i64 {
 // Stop receiving (NET_SHUT_RD), sending (NET_SHUT_WR) or both.
 fn net_shutdown(fd: i64, how: i64) i64 {
     if OS_MACOS { return syscall(0x2000086, fd, how); }
-    return syscall(48, fd, how);
+    return syscall(NET_SYS_SHUTDOWN, fd, how);
 }
 
 fn net_close(fd: i64) i64 { return sys_close(fd); }

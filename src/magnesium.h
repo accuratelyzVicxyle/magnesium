@@ -1,16 +1,17 @@
 // Magnesium compiler - shared definitions.
 //
 // Pipeline:  source -> tokens -> AST -> IR (virtual registers) -> register
-// allocation -> x86-64 machine code -> Mach-O / ELF executable.
+// allocation -> machine code (x86-64; AArch64 in progress) -> Mach-O / ELF executable.
 // Nothing else is involved: no assembler, no linker, no C library.
 #ifndef MAGNESIUM_H
 #define MAGNESIUM_H
 
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define MG_VERSION "0.2.0"
+#define MG_VERSION "0.3.0"
 
 #define NORETURN __attribute__((noreturn))
 #define PRINTF(a, b) __attribute__((format(printf, a, b)))
@@ -24,6 +25,21 @@ typedef struct {
 
 NORETURN void fatal(const char *fmt, ...) PRINTF(1, 2);
 NORETURN void error_at(Loc loc, const char *fmt, ...) PRINTF(2, 3);
+// Several errors per compile: error_at prints and continues at the innermost recovery
+// point *g_recover (a setjmp; NULL = exit). error_report prints and returns (the lexer);
+// error_silent abandons the current construct without a message (it follows from an
+// error already reported); error_help adds a "help:" line to the next error.
+extern jmp_buf *g_recover;
+extern int g_nerrors;
+extern int g_max_errors;    // stop after this many (0 = no limit)
+extern bool g_err_same_line; // drop a second error on the same line (syntax errors)
+void error_report(Loc loc, const char *fmt, ...) PRINTF(2, 3);
+NORETURN void error_silent(void);
+void error_help(const char *fmt, ...) PRINTF(1, 2);
+// Extra "note:" lines printed after every error while it is set (gen.c: the chain of
+// generic instantiations that led to the code being checked). Returns NULL for none.
+extern const char *(*g_error_notes)(void);
+void errors_finish(void); // exit(1) with a summary if any error was reported
 void register_source(const char *file, const char *src);
 void *xalloc(size_t n); // zero-initialised, never freed
 char *xstrndup(const char *s, size_t n);
@@ -64,7 +80,7 @@ typedef enum {
     T_FN, T_LET, T_VAR, T_CONST, T_STRUCT, T_ENUM,
     T_IF, T_ELSE, T_WHILE, T_FOR, T_IN, T_LOOP, T_BREAK, T_CONTINUE,
     T_RETURN, T_DEFER, T_AS, T_SIZEOF, T_TRUE, T_FALSE, T_NULL,
-    T_UNDEFINED, T_IMPORT, T_MATCH,
+    T_UNDEFINED, T_IMPORT, T_MATCH, T_TRY, T_ERRDEFER,
     // punctuation
     T_LPAREN, T_RPAREN, T_LBRACE, T_RBRACE, T_LBRACK, T_RBRACK,
     T_COMMA, T_SEMI, T_COLON, T_DOT, T_DOTDOT, T_DOTDOTEQ, T_ARROW,
@@ -104,6 +120,9 @@ struct TypeExpr {
     TypeExprKind kind;
     Loc loc;
     const char *name;  // TE_NAME
+    const char *mod;   // TE_NAME: `mod.Name`, the import alias (NULL = unqualified)
+    TypeExpr **targs;  // TE_NAME: type arguments, `Name[A, B]`
+    int ntargs;
     TypeExpr *elem;    // TE_PTR, TE_ARRAY, TE_SLICE
     Expr *len;         // TE_ARRAY
     TypeExpr **params; // TE_FN
@@ -116,6 +135,8 @@ typedef enum {
     E_UNARY, E_BINARY, E_CALL, E_INDEX, E_FIELD, E_CAST, E_SIZEOF,
     E_STRUCT_LIT, E_ARRAY_LIT,
     E_SLICE, // a[b..c]; b and c may be NULL
+    E_TRY,   // try a / try a else b
+    E_TYPE,  // a type written among the type arguments `f[[]u8]` (tex); only inside E_INDEX
 } ExprKind;
 
 struct Expr {
@@ -126,14 +147,15 @@ struct Expr {
     double fval;        // E_FLOAT
     const char *str;    // identifier / field name / struct name / string bytes
     int slen;           // E_STR
+    const char *raw;    // E_STR: the literal as written (for positions inside it)
     int op;             // TokKind for E_UNARY / E_BINARY
     Expr *a, *b;        // operands; callee; base
     Expr *c;            // E_SLICE: the end bound
     int depth;          // height of the tree below this node (leaves are 0)
-    Expr **args;        // call args / literal elements
+    Expr **args;        // call args / literal elements / E_INDEX: all items of `a[x, y]` (2 or more)
     int nargs;
     const char **names; // E_STRUCT_LIT field names
-    TypeExpr *tex;      // E_CAST / E_SIZEOF
+    TypeExpr *tex;      // E_CAST / E_SIZEOF / E_TYPE; E_STRUCT_LIT: `mod.Name {` or `Name[A] {` (else NULL)
 };
 
 typedef enum {
@@ -156,6 +178,7 @@ struct Stmt {
     int nstmts;
     Expr **pats;      // S_ARM: the constants it matches (none = `else`)
     int npats;
+    bool on_error;    // S_DEFER: `errdefer` (runs only when a failing `try` leaves the scope)
 };
 
 typedef enum { D_FN, D_STRUCT, D_ENUM, D_CONST, D_VAR, D_ALIAS } DeclKind;
@@ -166,10 +189,20 @@ typedef struct {
     Loc loc;
 } Param;
 
+typedef struct Unit Unit;
+
 typedef struct Decl {
     DeclKind kind;
     Loc loc;
     const char *name;
+    Unit *unit;            // the file it is declared in
+    bool priv;             // `priv`: visible only in its own file
+    const char **tparams;  // generic: type parameter names (a method: the struct's, then its own)
+    int ntparams;
+    int nrecv_tparams;     // a method `fn S[T].m`: how many of tparams belong to the struct
+    bool recv_generic;     // a method declared as `fn S[...].m` (of a generic struct)
+    const char *key;       // gen.c: the key it is registered under
+    void *insts;           // gen.c: its instances (a generic)
     Param *params; // fn parameters / struct fields
     int nparams;
     TypeExpr *tex; // fn return type (NULL = void) / const, var type / alias target
@@ -181,14 +214,34 @@ typedef struct Decl {
     int evaluating; // cycle guard for constants and type aliases
 } Decl;
 
+// A source file. Files imported with a plain `import` (and the main file and std/core) are
+// "open": their public names form the program-wide namespace. `import "x" as m;` adds an alias.
+struct Unit {
+    const char *file; // the path as given (the `file` of every Loc in it)
+    int id;
+    bool open;
+    bool scoped;      // has names outside the shared namespace (private ones, or it is not open)
+    Map aliases;      // alias -> Unit *
+    Map alias_locs;   // alias -> Loc * (where it was declared)
+    Map exports;      // gen.c: public name -> Decl * (a generic struct or alias as "Name[]")
+    Map privs;        // gen.c: private name -> Decl *
+};
+
 typedef struct {
     Decl **decls;
     int n;
+    Unit **units;
+    int nunits;
 } Program;
 
 extern const char *g_lib_dir;
 extern bool g_unchecked; // --unchecked: no run-time bounds checks (gen.c)
 void parse_file(Program *prog, const char *path, const Loc *from);
+TypeExpr *expr_to_type(Expr *e); // the type an expression such as `*Vec[i64]` spells, or NULL
+// `magnesium check --stdin` / `--stdin-for PATH`: the text of the file named g_stdin_name
+// (which need not exist), found by name or by real path wherever it is read
+extern const char *g_stdin_name;
+extern char *g_stdin_text;
 
 // ---------------------------------------------------------------- IR
 //
@@ -198,12 +251,13 @@ void parse_file(Program *prog, const char *path, const Loc *from);
 // Integer vregs always hold a 64-bit value that is the sign- or
 // zero-extension of the source-level value, so widening casts are free.
 
-enum { CLS_GP, CLS_XMM };
+// Register classes: integers and pointers, floating point (CLS_XMM is the older name of CLS_FP).
+enum { CLS_GP, CLS_FP, CLS_XMM = CLS_FP };
 
 // Memory operand: one of
 //   [vreg base + vreg index * scale + disp]
 //   [frame slot + vreg index * scale + disp]
-//   [data symbol + disp]                      (RIP-relative)
+//   [data symbol + disp]                      (pc-relative)
 typedef struct {
     int base, index, scale;
     int32_t disp;
@@ -247,6 +301,18 @@ typedef enum {
     OP_SWITCH,  // goto args[a - imm] when 0 <= a - imm < nargs, else goto t1   (args[] are block ids)
     OP_SELECT,  // dst = (a cc (b | imm)) ? args[0] : args[1]
     OP_RMW,     // [m] = [m] `cc` (a | imm), where `cc` holds OP_ADD/OP_SUB/OP_AND/OP_OR/OP_XOR   (size)
+    // 128-bit vectors (created by the vectorizer, vectorize.c; only for targets with T->vec_ok).
+    // Operands are vregs with VReg.vec; `size` is the lane size in bytes (1, 2, 4, 8; floats 4, 8).
+    OP_VLOAD,   // dst = the 16 bytes at [m] (any alignment)
+    OP_VSTORE,  // [m] = a, 16 bytes (any alignment)
+    OP_VSPLAT,  // dst = a in every lane (a: GP -> its low `size` bytes; FP scalar -> the float)
+    OP_VADD, OP_VSUB, OP_VMUL,       // integer lanes, wrapping
+    OP_VAND, OP_VOR, OP_VXOR,        // bitwise
+    OP_VSHL, OP_VSHR, OP_VSAR,       // lanes shifted by imm (b_imm), 0 <= imm < 8 * size
+    OP_VMIN, OP_VMAX,                // integer lanes; `sign`: signed comparison
+    OP_VFADD, OP_VFSUB, OP_VFMUL, OP_VFDIV, OP_VFSQRT, // float lanes (size 4/8), IEEE as the scalar ops
+    OP_VREDUCE, // dst(GP) = the lanes of a combined with `cc` (OP_ADD/AND/OR/XOR/VMIN/VMAX), then
+                // sign- (`sign`) or zero-extended from `size` bytes
 } Op;
 
 // Condition codes. Float comparisons use CC_EQ..CC_GE with IEEE semantics
@@ -294,13 +360,14 @@ typedef struct {
     int spill_slot;   // frame slot when spilled
     int hint_reg;     // preferred physical register, or -1
     int hint_vreg;    // prefer the register of this vreg, or -1
-    uint32_t forbid;  // physical registers it must not use
+    uint64_t forbid;  // physical registers it must not use (unused; the allocator keeps its own)
     double weight;    // spill cost
+    bool vec;         // a 128-bit vector (CLS_FP; spilled to a 16-byte slot)
 } VReg;
 
 typedef struct {
     int64_t size, align;
-    int64_t off; // from rsp, assigned by the backend
+    int64_t off; // from the stack pointer, assigned by the backend (T->frame_layout)
 } Slot;
 
 // A loop as laid out by the front end: its blocks are contiguous in layout
@@ -332,6 +399,8 @@ typedef struct Func {
     int inline_size;  // its size in IR instructions when that was decided
     bool inline_leaf; // ... and it makes no calls of its own
     bool noreturn;    // control never comes back from a call to it (exit, panic, failure handlers)
+    bool local;       // private to its module (`priv`): a local symbol in the executable, whose name
+                      // may be shared with other local symbols (set by the front end; default false)
     int code_off, code_len;
     int cfi_first, cfi_count; // its unwind notes in g_cfi
 } Func;
@@ -346,6 +415,7 @@ typedef struct {
     uint8_t *bytes; // NULL for SEC_BSS
     bool used;
     int64_t addr;   // virtual address, assigned at link time
+    bool local;     // private to its module: a local symbol (as Func.local; set by the front end)
 } Sym;
 
 // A 64-bit absolute address stored in initialized data.
@@ -372,6 +442,8 @@ extern Module g_mod;
 
 enum { OS_MACOS, OS_LINUX };
 extern int g_target_os;
+enum { ARCH_X86_64, ARCH_AARCH64 };
+extern int g_target_arch; // --arch (back.c; the back end's Target T follows it)
 
 int add_sym(const char *name, int sect, int64_t size, int64_t align, const uint8_t *bytes);
 
@@ -379,15 +451,17 @@ int add_sym(const char *name, int sect, int64_t size, int64_t align, const uint8
 void gen_module(Program *prog);
 
 // back.c: optimize, allocate registers, emit machine code for every
-// reachable function. With `want_asm` it also produces an assembly listing.
+// reachable function, for the target selected by g_target_arch. With
+// `want_asm` it also produces an assembly listing.
 void backend_run(bool want_asm);
 
-// x64.c: machine code buffer and fixups, consumed by exe.c
+// code.c: machine code buffer and fixups, consumed by exe.c
 typedef struct {
-    int off;    // offset of the 32-bit field in the code
+    int off;    // offset of the field in the code
     int sym;    // data symbol, or -1
     int fn;     // function, or -1
     int64_t addend;
+    uint8_t kind; // what kind of field (meaning private to the target; x86-64: always 0, pc-relative 32-bit)
 } CodeReloc;
 
 extern uint8_t *g_code;
@@ -395,6 +469,7 @@ extern int g_code_len;
 extern CodeReloc *g_crelocs;
 extern int g_ncrelocs;
 extern StrBuf g_asm;
+extern bool g_strict_asm; // --strict-asm: a listing that NASM reassembles into the same bytes (x86-64)
 
 // Debug information (-g): which source line each piece of machine code came from.
 typedef struct {
@@ -404,10 +479,11 @@ typedef struct {
 } LineRow;
 
 // Unwind information: how to find the caller's frame at every point of the code.
-// The CFA ("canonical frame address") is rsp before the call instruction pushed
-// the return address; a function starts with CFA = rsp + 8.
+// The CFA ("canonical frame address") is the stack pointer at the call (on x86-64: rsp
+// before the call instruction pushed the return address; a function starts with
+// CFA = rsp + 8). Register numbers in the notes are DWARF register numbers.
 enum {
-    CFI_CFA_OFFSET, // from `off` on, CFA = rsp + val
+    CFI_CFA_OFFSET, // from `off` on, CFA = stack pointer + val
     CFI_SAVE,       // register `reg` of the caller is stored at CFA - val
     CFI_RESTORE,    // register `reg` holds the caller's value again
     CFI_REMEMBER,   // push the current rules (before a return sequence in the middle of a function)
@@ -442,6 +518,7 @@ void dwarf_frame_build(int64_t text_addr, Buf *frame);
 // exe.c: lay out sections, apply relocations, write the executable.
 void write_executable(const char *path);
 extern bool g_no_inline;    // keep every call as a call
+extern bool g_no_vectorize; // --no-vectorize: no SIMD loops (vectorize.c)
 extern int64_t g_text_addr; // virtual address of the first code byte
 extern bool g_strip;         // leave out symbols and section tables
 extern const char *g_source_name;

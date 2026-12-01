@@ -19,7 +19,8 @@ const OS_O_TRUNC = 0x400 * (OS_MACOS as i64) + 0x200 * (OS_LINUX as i64);
 const OS_O_APPEND = 0x8 * (OS_MACOS as i64) + 0x400 * (OS_LINUX as i64);
 const OS_O_EXCL = 0x800 * (OS_MACOS as i64) + 0x80 * (OS_LINUX as i64);
 const OS_O_NONBLOCK = 0x4 * (OS_MACOS as i64) + 0x800 * (OS_LINUX as i64);
-const OS_O_DIRECTORY = 0x100000 * (OS_MACOS as i64) + 0x10000 * (OS_LINUX as i64);
+// (O_DIRECTORY is 0x4000 on Linux aarch64)
+const OS_O_DIRECTORY = 0x100000 * (OS_MACOS as i64) + (0x10000 - 0xc000 * (ARCH_AARCH64 as i64)) * (OS_LINUX as i64);
 const OS_O_CLOEXEC = 0x1000000 * (OS_MACOS as i64) + 0x80000 * (OS_LINUX as i64);
 
 // lseek whence
@@ -226,17 +227,20 @@ fn os_getenv(name: *u8) *u8 {
 
 fn os_getpid() i64 {
     if OS_MACOS { return syscall(0x2000014); }
+    if ARCH_AARCH64 { return syscall(172); }
     return syscall(39);
 }
 
 fn os_getppid() i64 {
     if OS_MACOS { return syscall(0x2000027); }
+    if ARCH_AARCH64 { return syscall(173); }
     return syscall(110);
 }
 
 // Send signal `sig` to process `pid`.
 fn os_kill(pid: i64, sig: i64) i64 {
     if OS_MACOS { return syscall(0x2000025, pid, sig); }
+    if ARCH_AARCH64 { return syscall(129, pid, sig); }
     return syscall(62, pid, sig);
 }
 
@@ -251,6 +255,7 @@ fn os_ignore_signal(sig: i64, ignore: bool) i64 {
     // macOS: struct __sigaction { handler, trampoline, u32 mask, i32 flags }
     if OS_MACOS { return syscall(0x200002e, sig, &act, 0); }
     // Linux: struct kernel_sigaction { handler, u64 flags, restorer, u64 mask }
+    if ARCH_AARCH64 { return syscall(134, sig, &act, 0, 8); }
     return syscall(13, sig, &act, 0, 8);
 }
 
@@ -269,6 +274,7 @@ fn os_fork() i64 {
         if syscall(0x2000014) != before { return 0; }
         return r;
     }
+    if ARCH_AARCH64 { return syscall(220, 17, 0, 0, 0, 0); } // clone(SIGCHLD)
     return syscall(57);
 }
 
@@ -276,6 +282,7 @@ fn os_fork() i64 {
 // Only returns on failure (a negative errno).
 fn os_execve(path: *u8, argv: **u8, envp: **u8) i64 {
     if OS_MACOS { return syscall(0x200003b, path, argv, envp); }
+    if ARCH_AARCH64 { return syscall(221, path, argv, envp); }
     return syscall(59, path, argv, envp);
 }
 
@@ -286,6 +293,7 @@ fn os_waitpid(pid: i64, status: *i32) i64 {
     var r: i64;
     loop {
         if OS_MACOS { r = syscall(0x2000007, pid, &st, 0, 0); }
+        else if ARCH_AARCH64 { r = syscall(260, pid, &st, 0, 0); }
         else { r = syscall(61, pid, &st, 0, 0); }
         if r != -OS_EINTR { break; }
     }
@@ -334,6 +342,7 @@ fn os_open(path: *u8, flags: i64, mode: i64) i64 {
     var r: i64;
     loop {
         if OS_MACOS { r = syscall(0x2000005, path, flags, mode); }
+        else if ARCH_AARCH64 { r = syscall(56, -100, path, flags, mode); } // openat(AT_FDCWD, ...)
         else { r = syscall(2, path, flags, mode); }
         if r != -OS_EINTR { return r; }
     }
@@ -404,27 +413,39 @@ fn os_write_str(fd: i64, s: *u8) i64 { return os_write_all(fd, s, strlen(s)); }
 // Move the file offset; returns the new offset or a negative errno.
 fn os_seek(fd: i64, offset: i64, whence: i64) i64 {
     if OS_MACOS { return syscall(0x20000c7, fd, offset, whence); }
+    if ARCH_AARCH64 { return syscall(62, fd, offset, whence); }
     return syscall(8, fd, offset, whence);
 }
 
 fn os_fsync(fd: i64) i64 {
     if OS_MACOS { return syscall(0x200005f, fd); }
+    if ARCH_AARCH64 { return syscall(82, fd); }
     return syscall(74, fd);
 }
 
 fn os_ftruncate(fd: i64, size: i64) i64 {
     if OS_MACOS { return syscall(0x20000c9, fd, size); }
+    if ARCH_AARCH64 { return syscall(46, fd, size); }
     return syscall(77, fd, size);
 }
 
 fn os_dup(fd: i64) i64 {
     if OS_MACOS { return syscall(0x2000029, fd); }
+    if ARCH_AARCH64 { return syscall(23, fd); }
     return syscall(32, fd);
 }
 
 // Make `newfd` refer to the same file as `oldfd`.
 fn os_dup2(oldfd: i64, newfd: i64) i64 {
     if OS_MACOS { return syscall(0x200005a, oldfd, newfd); }
+    if ARCH_AARCH64 { // dup3, which unlike dup2 refuses oldfd == newfd
+        if oldfd == newfd {
+            let r = syscall(25, oldfd, 1, 0); // fcntl(F_GETFD): is oldfd open?
+            if r < 0 { return r; }
+            return newfd;
+        }
+        return syscall(24, oldfd, newfd, 0);
+    }
     return syscall(33, oldfd, newfd);
 }
 
@@ -434,6 +455,7 @@ fn os_dup2(oldfd: i64, newfd: i64) i64 {
 // used instead: it reads, writes and reaches end of file like a pipe.
 fn os_pipe(fds: *i32) i64 {
     if OS_MACOS { return syscall(0x2000087, 1, 1, 0, fds); }
+    if ARCH_AARCH64 { return syscall(59, fds, 0); } // pipe2
     return syscall(22, fds);
 }
 
@@ -453,8 +475,26 @@ struct OsStat {
     ctime_sec: i64, ctime_nsec: i64,
 }
 
-// Decode the kernel's struct stat (144 bytes on both systems, different layouts).
+// Decode the kernel's struct stat (144 bytes on macOS and x86-64 Linux, 128 on
+// aarch64 Linux (the generic layout); different layouts).
 fn os_stat_decode(raw: *u8, st: *OsStat) {
+    if OS_LINUX && ARCH_AARCH64 {
+        st.dev = *(raw as *i64);
+        st.ino = *((raw + 8) as *u64);
+        st.mode = *((raw + 16) as *u32) as i64;
+        st.nlink = *((raw + 20) as *u32) as i64;
+        st.uid = *((raw + 24) as *u32) as i64;
+        st.gid = *((raw + 28) as *u32) as i64;
+        st.size = *((raw + 48) as *i64);
+        st.blocks = *((raw + 64) as *i64);
+        st.atime_sec = *((raw + 72) as *i64);
+        st.atime_nsec = *((raw + 80) as *i64);
+        st.mtime_sec = *((raw + 88) as *i64);
+        st.mtime_nsec = *((raw + 96) as *i64);
+        st.ctime_sec = *((raw + 104) as *i64);
+        st.ctime_nsec = *((raw + 112) as *i64);
+        return;
+    }
     if OS_MACOS {
         st.dev = *(raw as *i32) as i64;
         st.mode = *((raw + 4) as *u16) as i64;
@@ -492,7 +532,9 @@ fn os_stat_decode(raw: *u8, st: *OsStat) {
 fn os_stat(path: *u8, st: *OsStat) i64 {
     var raw: [144]u8;
     var r: i64;
-    if OS_MACOS { r = syscall(0x2000152, path, &raw); } else { r = syscall(4, path, &raw); }
+    if OS_MACOS { r = syscall(0x2000152, path, &raw); }
+    else if ARCH_AARCH64 { r = syscall(79, -100, path, &raw, 0); } // newfstatat
+    else { r = syscall(4, path, &raw); }
     if r == 0 { os_stat_decode(&raw[0], st); }
     return r;
 }
@@ -501,7 +543,9 @@ fn os_stat(path: *u8, st: *OsStat) i64 {
 fn os_lstat(path: *u8, st: *OsStat) i64 {
     var raw: [144]u8;
     var r: i64;
-    if OS_MACOS { r = syscall(0x2000154, path, &raw); } else { r = syscall(6, path, &raw); }
+    if OS_MACOS { r = syscall(0x2000154, path, &raw); }
+    else if ARCH_AARCH64 { r = syscall(79, -100, path, &raw, 0x100); } // newfstatat(AT_SYMLINK_NOFOLLOW)
+    else { r = syscall(6, path, &raw); }
     if r == 0 { os_stat_decode(&raw[0], st); }
     return r;
 }
@@ -510,7 +554,9 @@ fn os_lstat(path: *u8, st: *OsStat) i64 {
 fn os_fstat(fd: i64, st: *OsStat) i64 {
     var raw: [144]u8;
     var r: i64;
-    if OS_MACOS { r = syscall(0x2000153, fd, &raw); } else { r = syscall(5, fd, &raw); }
+    if OS_MACOS { r = syscall(0x2000153, fd, &raw); }
+    else if ARCH_AARCH64 { r = syscall(80, fd, &raw); }
+    else { r = syscall(5, fd, &raw); }
     if r == 0 { os_stat_decode(&raw[0], st); }
     return r;
 }
@@ -547,32 +593,38 @@ fn os_file_size(path: *u8) i64 {
 
 fn os_unlink(path: *u8) i64 {
     if OS_MACOS { return syscall(0x200000a, path); }
+    if ARCH_AARCH64 { return syscall(35, -100, path, 0); } // unlinkat
     return syscall(87, path);
 }
 
 fn os_mkdir(path: *u8, mode: i64) i64 {
     if OS_MACOS { return syscall(0x2000088, path, mode); }
+    if ARCH_AARCH64 { return syscall(34, -100, path, mode); } // mkdirat
     return syscall(83, path, mode);
 }
 
 fn os_rmdir(path: *u8) i64 {
     if OS_MACOS { return syscall(0x2000089, path); }
+    if ARCH_AARCH64 { return syscall(35, -100, path, 0x200); } // unlinkat(AT_REMOVEDIR)
     return syscall(84, path);
 }
 
 // Rename (or move, within one file system) `from` to `to`, replacing `to`.
 fn os_rename(from: *u8, to: *u8) i64 {
     if OS_MACOS { return syscall(0x2000080, from, to); }
+    if ARCH_AARCH64 { return syscall(38, -100, from, -100, to); } // renameat
     return syscall(82, from, to);
 }
 
 fn os_chmod(path: *u8, mode: i64) i64 {
     if OS_MACOS { return syscall(0x200000f, path, mode); }
+    if ARCH_AARCH64 { return syscall(53, -100, path, mode); } // fchmodat
     return syscall(90, path, mode);
 }
 
 fn os_chdir(path: *u8) i64 {
     if OS_MACOS { return syscall(0x200000c, path); }
+    if ARCH_AARCH64 { return syscall(49, path); }
     return syscall(80, path);
 }
 
@@ -592,6 +644,12 @@ fn os_getcwd(buf: *u8, cap: i64) i64 {
         if n + 1 > cap { return -OS_ENAMETOOLONG; }
         mem_copy(buf, &tmp[0], n + 1);
         return n;
+    }
+    if ARCH_AARCH64 {
+        let r = syscall(17, buf, cap);
+        if r == -34 { return -OS_ENAMETOOLONG; } // ERANGE
+        if r < 0 { return r; }
+        return strlen(buf);
     }
     let r = syscall(79, buf, cap);
     if r == -34 { return -OS_ENAMETOOLONG; } // ERANGE
@@ -636,6 +694,7 @@ fn os_dir_next(d: *OsDir, e: *OsDirEntry) i64 {
     if d.pos >= d.len {
         var n: i64;
         if OS_MACOS { n = syscall(0x2000158, d.fd, d.buf, OS_DIR_BUF, &d.base); }
+        else if ARCH_AARCH64 { n = syscall(61, d.fd, d.buf, OS_DIR_BUF); }
         else { n = syscall(217, d.fd, d.buf, OS_DIR_BUF); }
         if n <= 0 { return n; }
         d.len = n;
@@ -680,7 +739,8 @@ fn os_sleep(sec: i64, nsec: i64) i64 {
     req[0] = sec + nsec / 1000000000;
     req[1] = nsec % 1000000000;
     loop {
-        let r = syscall(35, &req, &rem);
+        var r: i64;
+        if ARCH_AARCH64 { r = syscall(101, &req, &rem); } else { r = syscall(35, &req, &rem); }
         if r != -OS_EINTR { return r; }
         req = rem;
     }

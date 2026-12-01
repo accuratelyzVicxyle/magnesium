@@ -38,9 +38,9 @@ The price is honest too: one architecture (x86-64), two operating systems, and a
 
 ## How fast is the generated code compared with C?
 
-`make bench` builds each of the 14 programs in `bench/` from Magnesium and from equivalent C at `-O0`, `-O1` and `-O2`, checks that all outputs match, and reports the best CPU time of five runs. The current table, with the machine it was measured on, is in the [README](../README.md#benchmarks); it is kept in one place so the numbers do not go out of date here.
+`make bench` builds each of the 20 programs in `bench/` from Magnesium and from equivalent C at `-O0`, `-O1` and `-O2`, checks that all outputs match, and reports the best CPU time of five runs. The current table, with the machine it was measured on, is in the [README](../README.md#benchmarks); it is kept in one place so the numbers do not go out of date here.
 
-In general terms: optimized Magnesium code is several times faster than unoptimized C and close to `clang -O1`, ahead of it on some programs and behind on others; `clang -O2` stays ahead most clearly where it vectorizes or unrolls loops, which Magnesium does not do. Bounds checks cost nothing in the common loop shapes, where the compiler proves them away, and one compare and branch per access elsewhere (`--unchecked` removes them). Run `make bench` to measure on your own machine (it needs clang and python3).
+In general terms: optimized Magnesium code is several times faster than unoptimized C and close to `clang -O1`, ahead of it on some programs and behind on others; `clang -O2` stays ahead most clearly where it unrolls loops or vectorizes what Magnesium's vectorizer leaves alone (floating-point sums, loops mixing element sizes). Bounds checks cost nothing in the common loop shapes, where the compiler proves them away, and one compare and branch per access elsewhere (`--unchecked` removes them). Run `make bench` to measure on your own machine (it needs clang and python3).
 
 ## How fast is the compiler?
 
@@ -78,7 +78,7 @@ No. Magnesium executables are static, with no dynamic loader, and the compiler c
 
 Compared with C, and with what people usually expect from a new systems language:
 
-- **Language:** no generics, no closures, no tagged unions or pattern matching on data (only `match` on constants), no `==` on slices or strings, no operator overloading, no varargs (except the built-in `print`), no `const` pointers, no labeled `break`, no `goto`, no conditional expression, no compile-time code execution beyond constant expressions, no modules with private names: [one global namespace](language.md#one-global-namespace).
+- **Language:** no closures, no tagged unions or pattern matching on data (only `match` on constants), no `==` on slices or strings, no operator overloading, no varargs (except the built-in `print`), no `const` pointers, no labeled `break`, no `goto`, no conditional expression, no compile-time code execution beyond constant expressions, no constraints on [generic](language.md#generics) type parameters (a generic is checked for each use).
 - **Safety:** arrays and slices are bounds-checked, but raw pointers are not; there are no null checks and no lifetime tracking (a slice or pointer can outlive its memory); see [undefined behaviour](language.md#undefined-behaviour-and-traps). Integer overflow wraps silently. A failed check or `assert` ends the program: nothing can catch it.
 - **Code generation:** x86-64 only. No vectorization, no loop unrolling, no live-range splitting, no position-independent executables, no threads or atomics.
 - **Debugging:** DWARF line tables, function names and unwind tables; debuggers cannot show local variables by name.
@@ -101,7 +101,7 @@ lldb -b -o "breakpoint set -F Arena.take" -o run -o bt arena-g
 
 Breakpoints by function (lldb `breakpoint set -F name`, gdb `break name`) and by `file:line`, stepping by line, and backtraces work. For methods, whose names contain a dot, lldb needs `-F` (its `-n` does not find them) and gdb needs quotes (`break 'Arena.take'`). Printing variables by name does not: debug information does not describe variables yet. Read them from registers instead, using `magnesium asm -g` to see which register holds what; arguments arrive in `rdi rsi rdx rcx r8 r9` and `xmm0` to `xmm7`.
 
-Simple print debugging works well too; remember that output is buffered ([see below](#why-did-my-output-disappear-when-the-program-crashed)), so use `eprint` or call `flush()` if the program might crash. A failed bounds check or `assert` already prints the file and line. The [tutorial](tutorial.md#17-debugging-with--g) has a worked example.
+Simple print debugging works well too; remember that output is buffered ([see below](#why-did-my-output-disappear-when-the-program-crashed)), so use `eprint` or call `flush()` if the program might crash. A failed bounds check or `assert` already prints the file and line. The [tutorial](tutorial.md#18-debugging-with--g) has a worked example.
 
 ## How do I inspect an executable?
 
@@ -127,7 +127,7 @@ A character literal is a `u8`, a number, and `print` prints numbers in decimal. 
 
 ## Why can't I name my function `free` (or `flush`, or `out_len`)?
 
-Because every program includes `std/core`, which already defines those names, and the whole program has [one global namespace](language.md#one-global-namespace). The full list is in [std/core](std/core.md#reserved-names). A method can reuse the name (`fn List.free(self: *List)` is fine, because its name is `List.free`), and so can a local variable.
+Because every program includes `std/core`, which already defines those names, and the names of std/core (like those of every file imported without `as`) are in the [one global namespace](language.md#one-global-namespace) of the program. (A file imported with `import "x" as m;`, or a `priv` declaration, could use the name for itself.) The full list is in [std/core](std/core.md#reserved-names). A method can reuse the name (`fn List.free(self: *List)` is fine, because its name is `List.free`), and so can a local variable.
 
 ## Is the macOS system-call interface stable?
 

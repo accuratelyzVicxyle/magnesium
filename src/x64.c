@@ -1,34 +1,20 @@
 // Magnesium compiler - x86-64 instruction encoder.
 //
-// Every function appends the machine code of one instruction to g_code and,
-// when x_listing is set, the matching line of (NASM-syntax) assembly to
+// Every function appends the machine code of one instruction to g_code (code.c) and,
+// when g_listing is set, the matching line of (NASM-syntax) assembly to
 // g_asm. Encodings follow the forms an assembler would pick, so the listing
 // reassembles to the same bytes.
 #include "x64.h"
+#include "target.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-uint8_t *g_code;
-int g_code_len;
-static int code_cap;
-CodeReloc *g_crelocs;
-int g_ncrelocs;
-StrBuf g_asm;
-bool x_listing, x_strict;
-
 // ---------------------------------------------------------------- bytes
 
-static void b1(int v) {
-    if (g_code_len == code_cap) {
-        code_cap = code_cap ? code_cap * 2 : 1 << 16;
-        g_code = realloc(g_code, (size_t)code_cap);
-        if (!g_code) fatal("out of memory");
-    }
-    g_code[g_code_len++] = (uint8_t)v;
-}
+static void b1(int v) { code_byte(v); }
 
 static void b4(int32_t v) {
     for (int i = 0; i < 4; i++) b1((int)((uint32_t)v >> (8 * i)) & 0xff);
@@ -41,8 +27,6 @@ static void b8(int64_t v) {
 static void patch4(int off, int32_t v) {
     for (int i = 0; i < 4; i++) g_code[off + i] = (uint8_t)((uint32_t)v >> (8 * i));
 }
-
-int x_pos(void) { return g_code_len; }
 
 // ---------------------------------------------------------------- listing
 
@@ -66,17 +50,6 @@ static const char *szname(int size) {
     return size == 8 ? "qword" : size == 4 ? "dword" : size == 2 ? "word" : "byte";
 }
 
-// In strict mode names are prefixed so they can never collide with assembler keywords.
-static const char *sym_label(int sym) {
-    Sym *s = &g_mod.syms[sym];
-    if (x_strict) return sfmt("D_%d", sym);
-    return s->name ? s->name : sfmt("L_data%d", sym);
-}
-
-const char *x_fn_name(int fn) {
-    return x_strict ? sfmt("F_%s", g_mod.funcs[fn]->name) : g_mod.funcs[fn]->name;
-}
-
 static XMem norm(XMem m);
 
 static const char *ms(XMem m) {
@@ -84,7 +57,7 @@ static const char *ms(XMem m) {
     m = norm(m);
     sb_puts(&sb, "[");
     if (m.base < 0) {
-        sb_printf(&sb, "rel %s", m.fn >= 0 ? x_fn_name(m.fn) : sym_label(m.sym));
+        sb_printf(&sb, "rel %s", m.fn >= 0 ? asm_fn_name(m.fn) : asm_sym_name(m.sym));
     } else {
         sb_puts(&sb, names64[m.base]);
         if (m.index >= 0) {
@@ -100,7 +73,7 @@ static const char *ms(XMem m) {
 
 #define L(...)                                   \
     do {                                         \
-        if (x_listing) {                         \
+        if (g_listing) {                         \
             sb_puts(&g_asm, "    ");             \
             sb_printf(&g_asm, __VA_ARGS__);      \
             sb_puts(&g_asm, "\n");               \
@@ -108,23 +81,13 @@ static const char *ms(XMem m) {
     } while (0)
 
 void x_comment(const char *fmt, ...) {
-    if (!x_listing) return;
+    if (!g_listing) return;
     va_list ap;
     va_start(ap, fmt);
     char buf[512];
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     sb_printf(&g_asm, "    ; %s\n", buf);
-}
-
-void x_text(const char *fmt, ...) {
-    if (!x_listing) return;
-    va_list ap;
-    va_start(ap, fmt);
-    char buf[512];
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    sb_printf(&g_asm, "%s\n", buf);
 }
 
 // ---------------------------------------------------------------- operand encoding
@@ -169,7 +132,7 @@ static void op_rm(int pfx, int w, int opc, int reg, XMem m, bool force, int tail
     reg &= 7;
     if (m.base < 0) { // RIP-relative
         b1(0x05 | reg << 3);
-        CodeReloc r = {g_code_len, m.sym, m.fn, (int64_t)m.disp - tail};
+        CodeReloc r = {g_code_len, m.sym, m.fn, (int64_t)m.disp - tail, 0};
         PUSH(g_crelocs, g_ncrelocs, r);
         b4(0);
         return;
@@ -222,12 +185,12 @@ void x_bind(int label) {
         else fixes[n++] = fixes[i];
     }
     nfixes = n;
-    if (x_listing) sb_printf(&g_asm, ".L%d:\n", label);
+    if (g_listing) sb_printf(&g_asm, ".L%d:\n", label);
 }
 
 // Drop the listing lines of labels nothing jumps to (text from offset `from` on).
 void x_prune_labels(size_t from) {
-    if (!x_listing || from >= g_asm.len) return;
+    if (!g_listing || from >= g_asm.len) return;
     char *src = g_asm.s + from, *dst = src;
     while (*src) {
         char *eol = strchr(src, '\n');
@@ -253,7 +216,7 @@ static void branch(int short_op, int near_op, const char *name, int label) {
     if (target >= 0 && target - (g_code_len + 2) >= -128) { // backward, in range
         b1(short_op);
         b1((target - (g_code_len + 1)) & 0xff);
-        L("%s %s.L%d", name, x_strict ? "short " : "", label);
+        L("%s %s.L%d", name, g_strict_asm ? "short " : "", label);
         return;
     }
     opcode(near_op);
@@ -264,7 +227,7 @@ static void branch(int short_op, int near_op, const char *name, int label) {
         PUSH(fixes, nfixes, f);
         b4(0);
     }
-    L("%s %s.L%d", name, x_strict ? "near " : "", label);
+    L("%s %s.L%d", name, g_strict_asm ? "near " : "", label);
 }
 
 void x_use_label(int label) { labels[label].used = true; } // keep its line in the listing
@@ -274,10 +237,10 @@ void x_jmp(int label) { branch(0xEB, 0xE9, "jmp", label); }
 // Leave the function for another one (a tail call).
 void x_jmp_fn(int fn) {
     b1(0xE9);
-    CodeReloc r = {g_code_len, -1, fn, 0};
+    CodeReloc r = {g_code_len, -1, fn, 0, 0};
     PUSH(g_crelocs, g_ncrelocs, r);
     b4(0);
-    L("jmp %s%s", x_strict ? "near " : "", x_fn_name(fn));
+    L("jmp %s%s", g_strict_asm ? "near " : "", asm_fn_name(fn));
 }
 void x_jcc(int xcc, int label) { branch(0x70 | xcc, 0x0F80 | xcc, sfmt("j%s", ccnames[xcc]), label); }
 
@@ -494,10 +457,10 @@ void x_movzx8(int d, int s) { x_ext(d, s, 1, false); }
 
 void x_call_fn(int fn) {
     b1(0xE8);
-    CodeReloc r = {g_code_len, -1, fn, 0};
+    CodeReloc r = {g_code_len, -1, fn, 0, 0};
     PUSH(g_crelocs, g_ncrelocs, r);
     b4(0);
-    L("call %s", x_fn_name(fn));
+    L("call %s", asm_fn_name(fn));
 }
 
 void x_jmp_r(int r) {
@@ -634,6 +597,50 @@ void x_movups_load(int d, XMem m) {
 void x_movups_store(XMem m, int s) {
     op_rm(0, 0, 0x0F11, s, m, false, 0);
     L("movups %s, %s", ms(m), xn(s));
+}
+
+// ---------------------------------------------------------------- SSE2 vectors (128-bit, packed)
+//
+// The two-operand forms  [pfx] 0F opc /r  with a register or a memory source (legacy SSE: a
+// memory source must be 16-byte aligned, which spill slots of vectors are), the same with an
+// 8-bit immediate (pshufd, shufps), and the shifts by an immediate  66 0F 71/72/73 /ext ib.
+
+void x_vrr(int pfx, int opc, int d, int s, const char *name) {
+    op_rr(pfx, 0, opc, d, s, false);
+    L("%s %s, %s", name, xn(d), xn(s));
+}
+
+void x_vrm(int pfx, int opc, int d, XMem m, const char *name) {
+    op_rm(pfx, 0, opc, d, m, false, 0);
+    L("%s %s, %s", name, xn(d), ms(m));
+}
+
+void x_vrri(int pfx, int opc, int d, int s, int imm, const char *name) {
+    op_rr(pfx, 0, opc, d, s, false);
+    b1(imm & 0xff);
+    L("%s %s, %s, %d", name, xn(d), xn(s), imm & 0xff);
+}
+
+void x_vrmi(int pfx, int opc, int d, XMem m, int imm, const char *name) {
+    op_rm(pfx, 0, opc, d, m, false, 1);
+    b1(imm & 0xff);
+    L("%s %s, %s, %d", name, xn(d), ms(m), imm & 0xff);
+}
+
+void x_vshift(int opc, int ext, int r, int imm, const char *name) {
+    op_rr(0x66, 0, opc, ext, r, false);
+    b1(imm & 0xff);
+    L("%s %s, %d", name, xn(r), imm & 0xff);
+}
+
+void x_movd_xr(int x, int r) {
+    op_rr(0x66, 0, 0x0F6E, x, r, false);
+    L("movd %s, %s", xn(x), rn(r, 4));
+}
+
+void x_movd_rx(int r, int x) {
+    op_rr(0x66, 0, 0x0F7E, x, r, false);
+    L("movd %s, %s", rn(r, 4), xn(x));
 }
 
 // ---------------------------------------------------------------- more integer forms
