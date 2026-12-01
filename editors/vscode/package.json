@@ -4,6 +4,7 @@
   "description": "Syntax highlighting, comment toggling and bracket matching for the Magnesium language (.mg files)",
   "version": "0.2.0",
   "publisher": "magnesium-lang",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/accuratelyzVicxyle/magnesium.git"

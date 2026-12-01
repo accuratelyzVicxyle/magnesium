@@ -139,7 +139,7 @@ Syntax highlighting, comment toggling and bracket matching for VS Code, and synt
 
 ## What license is it under?
 
-The owner has not chosen a license yet, so there is no license file. Until there is one, the usual default applies: the code is public to read, but you need the owner's permission to reuse it.
+The [MIT License](../LICENSE): you can use, copy, modify and redistribute it, including in commercial work, as long as the copyright notice comes along. `lib/std/math.mg` also carries the permissive notices of the fdlibm code it was ported from, listed at the end of the LICENSE file.
 
 ## How can I help?
 

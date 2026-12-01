@@ -88,7 +88,7 @@ A good report has the smallest program that shows the problem, the command you r
 
 ## License
 
-The project has not chosen a license yet. Until it does, contributions cannot be accepted under any particular terms; please ask the owner before submitting substantial work.
+Magnesium is released under the [MIT License](LICENSE). By contributing, you agree that your contributions are licensed under the same terms.
 
 ## Releases
 

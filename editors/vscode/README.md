@@ -29,8 +29,6 @@ npx @vscode/vsce package
 code --install-extension magnesium-0.2.0.vsix
 ```
 
-`vsce` asks for confirmation because there is no license file (the project has not chosen a license yet).
-
 **Option 3: try it without installing**: open `editors/vscode` in VS Code and press `F5`; a second window opens with the extension loaded.
 
 Open any `.mg` file; the language indicator in the status bar should say **Magnesium**.

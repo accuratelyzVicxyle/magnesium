@@ -477,5 +477,8 @@ make check    # everything below
 - Raw pointers are unchecked, and slices do not own or track the memory they point into. Division by zero and `MIN / -1` trap; a division whose result is unused may be removed.
 - The optimizer does not vectorize, and floats that stay alive across a call are kept in memory.
 - Debug information covers lines, functions and unwinding, but not variables.
-- No license has been chosen yet, so the code is "all rights reserved" by default.
 - On macOS, programs call the kernel directly. Apple does not promise that interface stays stable across OS releases (tested on macOS 12), and a few `std/os` calls use documented workarounds there.
+
+## License
+
+Magnesium is released under the [MIT License](LICENSE). `lib/std/math.mg` also carries the notices of the fdlibm code it was ported from; see the end of [LICENSE](LICENSE).

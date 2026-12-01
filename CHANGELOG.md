@@ -29,6 +29,7 @@ All notable changes to Magnesium are listed here. The format follows [Keep a Cha
 
 ### Project
 
+- The project is now released under the MIT License.
 - Release packaging (`scripts/package.sh`) and a release workflow that publishes prebuilt Linux and macOS compilers for every version tag.
 - `ROADMAP.md`, and the ray tracer's image in the README.
 
