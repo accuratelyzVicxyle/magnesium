@@ -67,10 +67,19 @@ static bool vreg_needs_frame(int v) {
     return r->reg < 0 || (T->callee_saved[r->cls] & RBIT(r->reg));
 }
 
+// The packed mask (target.h) of the callee-saved registers.
+static uint64_t callee_saved_mask(void) {
+    return T->callee_saved[CLS_GP] | (uint64_t)T->callee_saved[CLS_FP] << RMASK_FP_SHIFT;
+}
+
 // Does the block use the stack frame or a callee-saved register?
 static bool block_needs_frame(Block *b) {
     for (int i = 0; i < b->n; i++) {
         Ins *in = &b->ins[i];
+        if (in->op == OP_ASM) { // fixed registers of an asm block that the function must save
+            const AsmBlock *ab = &g_mod.asms[in->imm];
+            if ((ab->fixed_mask & callee_saved_mask()) || ab->clobbers_lr) return true;
+        }
         if ((in->op == OP_CALL || in->op == OP_CALLI) && !in->sign) return true; // (sign: a tail call, see gen_func)
         if (in->m.slot >= 0 || in->m2.slot >= 0) return true;
         int *u, nu = ins_uses(in, &u);
@@ -84,8 +93,60 @@ static bool block_needs_frame(Block *b) {
     return false;
 }
 
+// Inline assembly: every operand whose register the compiler chooses (`reg`, `freg`) gets a vreg
+// of its own, copied from the value just before the block and to the result just after it, so
+// that the allocator can give it a register like any other short-lived value and keep it apart
+// from the block's other registers (regalloc.c, OP_ASM).
+static int asm_temp(int cls) {
+    VReg r = {0};
+    r.cls = (uint8_t)cls;
+    r.reg = r.hint_reg = r.hint_vreg = r.spill_slot = -1;
+    PUSH(F->vregs, F->nvregs, r);
+    return F->nvregs - 1;
+}
+
+static void asm_prepare(void) {
+    for (int k = 0; k < F->norder; k++) {
+        Block *b = &F->blocks[F->order[k]];
+        for (int i = 0; i < b->n; i++) {
+            if (b->ins[i].op != OP_ASM) continue;
+            const AsmBlock *ab = &g_mod.asms[b->ins[i].imm];
+            int *tmp = xalloc(sizeof(int) * (size_t)(ab->nops + 1));
+            int *args = xalloc(sizeof(int) * (size_t)(b->ins[i].nargs + 1)); // (the array may be shared with inlined copies)
+            memcpy(args, b->ins[i].args, sizeof(int) * (size_t)b->ins[i].nargs);
+            b->ins[i].args = args;
+            for (int j = 0; j < ab->nops; j++) {
+                const AsmOp *op = &ab->ops[j];
+                tmp[j] = -1;
+                if (op->fixed != AK_CLASS || op->dir == AD_CONST || op->in_idx < 0) continue;
+                Ins mv = mk_ins(OP_MOV);
+                mv.dst = tmp[j] = asm_temp(op->cls);
+                mv.a = b->ins[i].args[op->in_idx];
+                mv.file = b->ins[i].file, mv.line = b->ins[i].line;
+                ins_insert(b, i, mv);
+                i++;
+                b->ins[i].args[op->in_idx] = tmp[j];
+            }
+            int after = i + 1 + ab->nout;
+            for (int j = 0; j < ab->nops; j++) {
+                const AsmOp *op = &ab->ops[j];
+                if (op->fixed != AK_CLASS || op->dir == AD_CONST || op->out_idx < 0) continue;
+                Ins *out = &b->ins[i + 1 + op->out_idx];
+                Ins mv = mk_ins(OP_MOV);
+                mv.dst = out->dst;
+                mv.a = out->dst = tmp[j] >= 0 ? tmp[j] : asm_temp(op->cls);
+                mv.file = out->file, mv.line = out->line;
+                ins_insert(b, after++, mv);
+            }
+            i = after - 1;
+            free(tmp);
+        }
+    }
+}
+
 static void gen_func(void) {
     optimize();
+    if (g_mod.nasms) asm_prepare();
     for (int round = 0;; round++) {
         liveness();
         dead_code();
@@ -130,11 +191,22 @@ static void gen_func(void) {
             if (!tail) has_calls = true;
         }
     }
+    uint64_t asm_fixed = 0; // registers inline assembly destroys: the callee-saved ones among them are saved
+    for (int k = 0; k < F->norder && g_mod.nasms; k++) {
+        Block *b = &F->blocks[F->order[k]];
+        for (int i = 0; i < b->n; i++)
+            if (b->ins[i].op == OP_ASM) {
+                asm_fixed |= g_mod.asms[b->ins[i].imm].fixed_mask;
+                if (g_mod.asms[b->ins[i].imm].clobbers_lr) has_calls = true; // (the link register is saved then)
+            }
+    }
 
     // the frame, laid out by the target: the registers it has to save, the stack slots
     uint32_t used_regs[2] = {0, 0};
     for (int v = 0; v < F->nvregs; v++)
         if (F->vregs[v].end >= 0 && F->vregs[v].reg >= 0) used_regs[F->vregs[v].cls] |= RBIT(F->vregs[v].reg);
+    used_regs[CLS_GP] |= (uint32_t)asm_fixed & T->callee_saved[CLS_GP];
+    used_regs[CLS_FP] |= (uint32_t)(asm_fixed >> RMASK_FP_SHIFT) & T->callee_saved[CLS_FP];
     bool has_frame = T->frame_layout(used_regs);
 
     // shrink-wrapping: which blocks run with the frame set up?

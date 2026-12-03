@@ -81,6 +81,7 @@ fn ls_decl_kind(d: *Ast) i32 {
         AK.TypeAlias => { return SK.Alias; }
         AK.Const => { return SK.Const; }
         AK.GlobalVar => { return SK.Global; }
+        AK.Trait => { return SK.Struct; } // trait
     }
     return SK.None;
 }
@@ -288,6 +289,7 @@ fn ls_sym_signature(prog: *LsProg, s: *LsSym) *u8 {
         }
         SK.Global => { return ls_cat3("var ", s.name, ls_ty_suffix(prog, s)); }
         SK.Local => {
+            if d.kind == AK.LocalFn { return ls_fn_signature(f, d); } // a local function
             var kw = "let ";
             if d.flags & AF_MUT != 0 { kw = "var "; }
             return ls_cat3(kw, s.name, ls_ty_suffix(prog, s));
@@ -1010,12 +1012,30 @@ fn ls_valid_name(s: *u8) bool {
     return lex_keyword(s, i) == TK.IDENT;
 }
 
+// Does token `tok` of `f` name an asm operand implicitly, as the `x` of `in(reg) x`? The operand is
+// then called `x` in the assembly text (`{x}`), which a rename does not see.
+fn ls_implicit_asm_operand(f: *LsFile, tok: i64) bool {
+    let path = ls_path_to(f, tok);
+    for up in 0..path.n {
+        let n = path.parent(up);
+        if n == null { return false; }
+        if n.kind == AK.AsmOperand { return n.name < 0 && n.a != null && n.a.kind == AK.Ident && n.a.tok == tok; }
+        if n.kind == AK.Fn { return false; }
+    }
+    return false;
+}
+
 // textDocument/rename: a WorkspaceEdit, or an error message (returned) when the rename is refused.
 fn ls_rename(prog: *LsProg, f: *LsFile, off: i64, new_name: *u8) *u8 {
     if !ls_valid_name(new_name) { return "the new name is not a valid identifier"; }
     let s = ls_rename_target(prog, f, off);
     if s == null { return "there is nothing to rename here"; }
     let refs = ls_find_refs(prog, s);
+    for i in 0..refs.n {
+        if ls_implicit_asm_operand(refs.items[i].file, refs.items[i].tok) {
+            return "it is an asm operand that the assembly text refers to by this name; name the operand (`x = in(reg) x`) first";
+        }
+    }
     ls_w.obj();
     ls_w.key("changes");
     ls_w.obj();

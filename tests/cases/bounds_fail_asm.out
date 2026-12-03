@@ -1,0 +1,2 @@
+panic: index 10 out of range for length 8 at bounds_fail_asm.mg:11
+exit code: 1

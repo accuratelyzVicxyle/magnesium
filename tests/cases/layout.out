@@ -1,0 +1,25 @@
+Bits size 8 align 8 f 0 u 0 b 0
+Header size 7 align 1 tag 0 len 1 crc 5
+Vec4 size 16 align 16 w 12
+Mixed size 16 align 8 b 8
+P2 size 12 align 4 b 4 c 8
+P3 size 8 align 4 b 1
+P4 size 19 align 1 b 1 c 9 d 11
+U2 size 8 align 4
+Holder size 24 align 8 u 4 z 16
+InPacked size 9 align 1 h 1 b 8
+Big size 32 align 32
+PU size 4 align 1
+Pair size 8 align 4 / 8 8
+Pad size 32 align 16 b 16 c 17
+arrays: [3]Header 21 [2]P3 16 [2]Mixed 32
+1.5 is 3ff8000000000000, low byte 0, high byte 63
+0x4000000000000000 is 2
+bytes 1..8 are 807060504030201
+i16 -2 in U2: w fffe tag 254
+packed sum 101601006 len1 33819121 crc2 bef1
+P4 1122334455667789 99aa 5
+copied to offset 3: 1122334455667789 5
+ring aligned to 64: true, page to 4096: true
+local aligned to 16: true, Vec4 too: true
+exit code: 0

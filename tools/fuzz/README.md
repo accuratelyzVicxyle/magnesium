@@ -153,3 +153,19 @@ python3 tools/fuzz/vecfuzz.py --count 50 --docker --arch aarch64 # Linux/AArch64
 
 It prints how many loops were vectorized (from `MAGNESIUM_VEC_LOG`), so a change that makes the
 pass refuse everything does not pass silently. `--keep DIR` saves failing programs.
+
+## asmfuzz: inline assembly under register pressure
+
+`tools/fuzz/asmfuzz.py` tests the register constraints of `asm` blocks (`gen_asm()` in `src/gen.c`,
+`asm_prepare()` in `src/back.c`, the `OP_ASM` case of `allocate()` in `src/regalloc.c` and `gen_asm()` in
+both targets). Each program has functions that keep up to 18 values alive across a block with up to
+seven operands, a random mix of `in`, `out` and `inout`, in registers the compiler chooses or in
+fixed registers (scratch registers included), and up to six clobbers that the block really
+overwrites. The block computes its outputs with moves and additions, so the generator knows the
+result; every program is built normally, with `-g` and with `--no-inline`, and must print exactly
+what Python computed. Dropping any one of the allocator's asm constraints makes it fail at once.
+
+```sh
+python3 tools/fuzz/asmfuzz.py --count 300 --seed 1              # x86-64, natively
+python3 tools/fuzz/asmfuzz.py --count 100 --seed 1 --aarch64    # AArch64 blocks, run under Docker
+```

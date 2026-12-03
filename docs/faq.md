@@ -78,7 +78,7 @@ No. Magnesium executables are static, with no dynamic loader, and the compiler c
 
 Compared with C, and with what people usually expect from a new systems language:
 
-- **Language:** no closures, no tagged unions or pattern matching on data (only `match` on constants), no `==` on slices or strings, no operator overloading, no varargs (except the built-in `print`), no `const` pointers, no labeled `break`, no `goto`, no conditional expression, no compile-time code execution beyond constant expressions, no constraints on [generic](language.md#generics) type parameters (a generic is checked for each use).
+- **Language:** no `==` on slices or strings (and on structs and [enums with payloads](language.md#enums-with-payloads) only through an `Eq` [impl](language.md#traits)), no `match` as an expression, operator overloading only through std's [traits](language.md#traits) and only between two values of the same type, no varargs (except the built-in `print`), no `const` pointers, no labeled `break`, no `goto`, no conditional expression, no compile-time code execution beyond constant expressions, no generic traits or associated types ([bounds](language.md#bounds-on-type-parameters) name plain traits).
 - **Safety:** arrays and slices are bounds-checked, but raw pointers are not; there are no null checks and no lifetime tracking (a slice or pointer can outlive its memory); see [undefined behaviour](language.md#undefined-behaviour-and-traps). Integer overflow wraps silently. A failed check or `assert` ends the program: nothing can catch it.
 - **Code generation:** x86-64 only. No vectorization, no loop unrolling, no live-range splitting, no position-independent executables, no threads or atomics.
 - **Debugging:** DWARF line tables, function names and unwind tables; debuggers cannot show local variables by name.
@@ -101,7 +101,7 @@ lldb -b -o "breakpoint set -F Arena.take" -o run -o bt arena-g
 
 Breakpoints by function (lldb `breakpoint set -F name`, gdb `break name`) and by `file:line`, stepping by line, and backtraces work. For methods, whose names contain a dot, lldb needs `-F` (its `-n` does not find them) and gdb needs quotes (`break 'Arena.take'`). Printing variables by name does not: debug information does not describe variables yet. Read them from registers instead, using `magnesium asm -g` to see which register holds what; arguments arrive in `rdi rsi rdx rcx r8 r9` and `xmm0` to `xmm7`.
 
-Simple print debugging works well too; remember that output is buffered ([see below](#why-did-my-output-disappear-when-the-program-crashed)), so use `eprint` or call `flush()` if the program might crash. A failed bounds check or `assert` already prints the file and line. The [tutorial](tutorial.md#18-debugging-with--g) has a worked example.
+Simple print debugging works well too; remember that output is buffered ([see below](#why-did-my-output-disappear-when-the-program-crashed)), so use `eprint` or call `flush()` if the program might crash. A failed bounds check or `assert` already prints the file and line. The [tutorial](tutorial.md#19-debugging-with--g) has a worked example.
 
 ## How do I inspect an executable?
 

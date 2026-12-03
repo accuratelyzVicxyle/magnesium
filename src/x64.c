@@ -788,3 +788,65 @@ void x_align(int boundary, int max) {
         }
     }
 }
+
+// ---------------------------------------------------------------- generic instructions (inline assembly)
+//
+// The inline assembler (x64asm.c) chooses forms the way NASM does and then emits them here:
+// legacy prefixes in the order given, REX (W, R from `reg`, X from the index, B from the r/m
+// register, the memory base or the register in the opcode; forced for spl/bpl/sil/dil), the
+// opcode bytes, ModRM/SIB/displacement for a register (`rm`) or memory (`m`) operand exactly as
+// written (no normalisation: the text is what gets encoded), then `imm_size` immediate bytes.
+// `text` is the listing line.
+
+static void mem_operand(int reg, XMem m) {
+    reg &= 7;
+    if (m.base < 0) { // [index*scale + disp32] (no base)
+        int ss = m.scale == 8 ? 3 : m.scale == 4 ? 2 : m.scale == 2 ? 1 : 0;
+        b1(reg << 3 | 4);
+        b1(ss << 6 | (m.index & 7) << 3 | 5);
+        b4(m.disp);
+        return;
+    }
+    int base = m.base & 7;
+    int mod = m.disp == 0 && base != 5 ? 0 : m.disp >= -128 && m.disp <= 127 ? 1 : 2;
+    if (m.index >= 0 || base == 4) {
+        int ss = m.scale == 8 ? 3 : m.scale == 4 ? 2 : m.scale == 2 ? 1 : 0;
+        b1(mod << 6 | reg << 3 | 4);
+        b1(ss << 6 | (m.index >= 0 ? m.index & 7 : 4) << 3 | base);
+    } else {
+        b1(mod << 6 | reg << 3 | base);
+    }
+    if (mod == 1) b1(m.disp & 0xff);
+    else if (mod == 2) b4(m.disp);
+}
+
+void x_generic(const XGeneric *g, const char *text) {
+    for (int i = 0; i < g->npfx; i++) b1(g->pfx[i]);
+    int base = g->opreg >= 0 ? g->opreg : g->m ? g->m->base : g->rm;
+    int index = g->m ? g->m->index : -1;
+    rex(g->w, g->reg >= 0 ? g->reg : 0, index, base, g->force_rex);
+    for (int i = 0; i < g->nopc; i++) b1(g->opc[i] | (i == g->nopc - 1 && g->opreg >= 0 ? (g->opreg & 7) : 0));
+    if (g->m) mem_operand(g->reg, *g->m);
+    else if (g->rm >= 0) b1(0xC0 | (g->reg & 7) << 3 | (g->rm & 7));
+    for (int i = 0; i < g->imm_size; i++) b1((int)((uint64_t)g->imm >> (8 * i)) & 0xff);
+    L("%s", text);
+}
+
+// A memory operand as written (for the inline assembler's listing): `[base+index*scale+disp]`.
+const char *x_mem_text(XMem m) {
+    StrBuf sb = {0};
+    sb_puts(&sb, "[");
+    bool any = false;
+    if (m.base >= 0) sb_puts(&sb, names64[m.base]), any = true;
+    if (m.index >= 0) {
+        sb_printf(&sb, "%s%s", any ? "+" : "", names64[m.index]);
+        if (m.scale > 1) sb_printf(&sb, "*%d", m.scale);
+        any = true;
+    }
+    if (m.disp > 0 || !any) sb_printf(&sb, "%s%d", any ? "+" : "", m.disp);
+    else if (m.disp < 0) sb_printf(&sb, "-%lld", -(long long)m.disp);
+    sb_puts(&sb, "]");
+    return sb.s;
+}
+
+const char *x_reg_name(int r, int size) { return size == 16 ? xn(r) : rn(r, size); }

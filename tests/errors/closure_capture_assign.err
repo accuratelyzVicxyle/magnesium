@@ -1,0 +1,4 @@
+tests/errors/closure_capture_assign.mg:4:24: error: `total` is captured by value: the closure has its own read-only copy, which cannot be assigned
+    4 |     let add = |x: i64| total += x;
+      |                        ^
+      = help: to change the variable itself, capture a pointer to it: `let p = &total;` before the closure, then `*p` inside

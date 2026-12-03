@@ -609,6 +609,24 @@ def group_rename():
         eq("rename: renamed program runs the same", (out.returncode, out.stdout), (orig.returncode, orig.stdout))
     finally:
         shutil.rmtree(tmp)
+    # a variable that names an asm operand implicitly is `{x}` in the asm text, which rename does not edit
+    d = s.open(rel("tests/cases/asm_basic.mg"))
+    r = s.req("textDocument/rename", d, d.pos("fn popcount(x", "x"), newName="value")
+    eq("rename: refuses an implicitly named asm operand", r.get("error", {}).get("code"), -32803)
+    # an operand with a name of its own (`result = inout(reg) r`) does not stop the rename
+    d = s.open(rel("tests/cases/lowlevel_syntax.mg"))
+    r = s.req("textDocument/rename", d, d.pos("var r: i64 = x;", "r"), newName="acc")
+    edits = r.get("result", r).get("changes", {}).get(d.uri, []) if isinstance(r, dict) else []
+    eq("rename: an explicitly named asm operand's variable", len(edits), 4)  # (declaration, two asm blocks, return)
+    tmp = tempfile.mkdtemp()
+    try:
+        open(os.path.join(tmp, "low.mg"), "w").write(apply_edits(d.text, edits))
+        out = subprocess.run([ARGS.compiler, "run", os.path.join(tmp, "low.mg")], capture_output=True, text=True,
+                             env=dict(os.environ, MAGNESIUM_LIB=rel("lib")))
+        orig = subprocess.run([ARGS.compiler, "run", rel("tests/cases/lowlevel_syntax.mg")], capture_output=True, text=True)
+        eq("rename: renamed asm program runs the same", (out.returncode, out.stdout), (orig.returncode, orig.stdout))
+    finally:
+        shutil.rmtree(tmp)
     s.end()
 
 
@@ -1037,6 +1055,56 @@ def group_memory():
     s.end()
 
 
+def group_clos():
+    """Tuples and closures: closure parameters, local functions, destructured names, tuple patterns."""
+    s = Session()
+    src = ("import \"std/option\";\n"
+           "fn apply(f: |i64| i64, x: i64) i64 { return f(x); }\n"
+           "fn main() {\n"
+           "    let k = 10;\n"
+           "    let add = |x: i64| x + k;\n"
+           "    let (q, (r, _)) = (7, (8, 9));\n"
+           "    var total = q + r;\n"
+           "    for (a, b) in [(1, 2), (3, 4)] { total += a * b; }\n"
+           "    fn walk(i: i64) i64 {\n"
+           "        if i == 0 { return k; }\n"
+           "        return walk(i - 1);\n"
+           "    }\n"
+           "    let sq = fn(y: i64) i64 { return y * y; };\n"
+           "    match (q, Option.Some(r)) {\n"
+           "        (n, Some(m)) => { total += n + m; }\n"
+           "        _ => {}\n"
+           "    }\n"
+           "    println(add(1), apply(|z| z * 2, total), walk(3), sq(4));\n"
+           "}\n")
+    d = s.open("/nonexistent-dir/clos.mg", src)
+
+    def defn(name, pos, want):
+        eq("definition: " + name, s.req("textDocument/definition", d, pos), want)
+
+    defn("closure parameter", d.pos("let add = |x: i64| x + k;", "x", k=1), d.loc("let add = |x: i64|", "x"))
+    defn("variable captured by a closure", d.pos("let add = |x: i64| x + k;", "k"), d.loc("let k = 10;", "k"))
+    defn("name of a destructuring let", d.pos("var total = q + r;", "q"), d.loc("let (q, (r, _))", "q"))
+    defn("nested name of a destructuring let", d.pos("var total = q + r;", "r"), d.loc("let (q, (r, _))", "r"))
+    defn("name of a for tuple pattern", d.pos("total += a * b;", "b"), d.loc("for (a, b) in", "b"))
+    defn("local function from its own body", d.pos("return walk(i - 1);", "walk"), d.loc("fn walk(i: i64)", "walk"))
+    defn("parameter of a local function", d.pos("return walk(i - 1);", "i"), d.loc("fn walk(i: i64)", "i"))
+    defn("capture in a local function", d.pos("if i == 0 { return k; }", "k"), d.loc("let k = 10;", "k"))
+    defn("local function after it", d.pos("walk(3), sq(4)", "walk"), d.loc("fn walk(i: i64)", "walk"))
+    defn("parameter of a fn literal", d.pos("return y * y;", "y"), d.loc("let sq = fn(y: i64)", "y"))
+    defn("binding in a tuple pattern", d.pos("total += n + m;", "n"), d.loc("(n, Some(m)) =>", "n"))
+    defn("binding in a variant inside a tuple pattern", d.pos("total += n + m;", "m"), d.loc("(n, Some(m)) =>", "m"))
+    defn("closure parameter without a type", d.pos("apply(|z| z * 2", "z", k=1), d.loc("apply(|z| z * 2", "z"))
+    r = s.req("textDocument/hover", d, d.pos("walk(3), sq(4)", "walk"))
+    eq("hover: local function", r["contents"]["value"] if r else None, "```magnesium\nfn walk(i: i64) i64\n```")
+    r = s.req("textDocument/hover", d, d.pos("return y * y;", "y"))
+    eq("hover: parameter of a fn literal", r["contents"]["value"] if r else None, "```magnesium\n(parameter) y: i64\n```")
+    r = s.req("textDocument/completion", d, d.pos("if i == 0 { return k; }", "k", end=True))
+    names = [i["label"] for i in r["items"]] if r else []
+    check("completion: captures and the local function's parameter", all(n in names for n in ["k", "i", "walk", "q", "r"]), names)
+    s.end()
+
+
 def build_tools(work):
     """mgfmt, for comparing formatting results."""
     subprocess.run([ARGS.compiler, "build", rel("apps/mgfmt/mgfmt.mg"), "-o", os.path.join(work, "mgfmt")], check=True)
@@ -1046,7 +1114,7 @@ GROUPS = [("parser", group_parser), ("lifecycle", group_lifecycle), ("symbols", 
           ("hover", group_hover), ("completion", group_completion), ("signature", group_signature), ("references", group_references),
           ("rename", group_rename), ("formatting", group_formatting), ("diagnostics", group_diagnostics),
           ("encoding", group_encoding), ("multidoc", group_multidoc), ("recovery", group_recovery), ("memory", group_memory),
-          ("fuzz", group_fuzz)]
+          ("clos", group_clos), ("fuzz", group_fuzz)]
 
 
 def main():

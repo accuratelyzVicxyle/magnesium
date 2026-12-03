@@ -1,0 +1,21 @@
+tests/errors/closure_multi.mg:5:16: error: `n` is captured by value: the closure has its own read-only copy, which cannot be assigned
+    5 |     let a = || n += 1;
+      |                ^
+      = help: to change the variable itself, capture a pointer to it: `let p = &n;` before the closure, then `*p` inside
+tests/errors/closure_multi.mg:6:14: error: cannot infer the type of parameter `x`: write it (`|x: T| ...`), or use the closure where a function type is expected
+    6 |     let b = |x| x;
+      |              ^
+tests/errors/closure_multi.mg:8:17: error: undefined name `undefined_name`
+    8 |         let y = undefined_name;
+      |                 ^
+tests/errors/closure_multi.mg:9:23: error: type mismatch in initializer: expected `bool`, found `i64`
+    9 |         let z: bool = x;
+      |                       ^
+tests/errors/closure_multi.mg:14:23: error: this closure captures `n`, so it cannot be a plain `fn() i64`
+   14 |     let e: fn() i64 = || n;
+      |                       ^
+      = help: a plain function type holds no captured values; where you can, take a closure type `|| i64` instead
+tests/errors/closure_multi.mg:17:17: error: tuple `(i64, i64)` has 2 elements: `.5` is out of range (`.0` to `.1`)
+   17 |         return t.5;
+      |                 ^
+magnesium: 6 errors

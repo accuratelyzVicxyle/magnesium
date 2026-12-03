@@ -8,7 +8,7 @@ Hash maps (`lib/std/map.mg`):
 
 | Type | Keys | Values |
 | --- | --- | --- |
-| `Map[K, V]` | any type with `==`: integers, enums, `bool`, pointers (floats too, see below) | any type `V` |
+| `Map[K, V]` | integers, enums, `bool`, pointers (floats too, see below), and any type that implements [`Eq` and `Hash`](traits.md) | any type `V` |
 | `StrMap[V]` | text (`[]u8`), copied into the map when first inserted | any type `V` |
 | `MapU64` | any `u64` (0 and all-ones included) | `u64` |
 | `MapStr` | C strings, copied into the map when first inserted | `u64` |
@@ -39,16 +39,16 @@ The same operations as `MapU64` and `MapStr`, with typed keys and values. Values
 
 `key` is a `K` for `Map` and a `[]u8` for `StrMap` (a string literal converts; for a C string `s`, pass `s[0..strlen(s)]`). The copy a `StrMap` keeps has a NUL after it, so `key.ptr` is also a C string.
 
-`Map` compares keys with `==`, so `K` must be a type that has it. A struct, array or slice key is refused when the map is used, with an error inside std/map that the instantiation notes trace back to your code (for text use `StrMap`):
+`Map` compares keys with `==` and hashes them. A scalar key (an integer, an enum, `bool`, a pointer, a float) is hashed from its bits with the same finalizer as `MapU64`; float keys work, but `0.0` and `-0.0` are then two keys and a NaN key is never found. Any other key type must implement [`Eq` and `Hash`](traits.md): for a struct or an enum with payloads, `impl Eq for Point {}` and `impl Hash for Point {}` derive both from the fields (equal values must have equal hashes, which the derived pair guarantees). Anything else, an array or a slice, is refused when the map is used, with an error inside std/map that the instantiation notes trace back to your code (for text use `StrMap`):
 
 ```text
-lib/std/map.mg:...: error: operator `==` cannot be applied to `[]u8` and `[]u8`
-  ... |         if self.keys[i] == key { return &self.vals[i]; } // K needs `==` (for text keys use StrMap)
-      = note: in `Map[[]u8, i64].entry`, instantiated at lib/std/map.mg:...
-      = note: in `Map[[]u8, i64].put`, instantiated at prog.mg:5:6
+lib/std/map.mg:...: error: `Point` has no method `hash`: `Point` does not implement `Hash`
+  ... | priv fn map_key_hash[K](key: K) u64 { if K: Scalar {} else { return key.hash(); }
+      = help: add `impl Hash for Point {}` (derived: hashes the fields), or write `fn hash(self: *Point) u64` in it
+      = note: in `map_key_hash[Point]`, instantiated at lib/std/map.mg:...
+      = note: in `Map[Point, i64].entry`, instantiated at lib/std/map.mg:...
+      = note: in `Map[Point, i64].put`, instantiated at prog.mg:7:6
 ```
-
-Keys are hashed from their bits with the same finalizer as `MapU64`. Float keys work, but `0.0` and `-0.0` are then two keys and a NaN key is never found.
 
 ```rust
 import "std/map";

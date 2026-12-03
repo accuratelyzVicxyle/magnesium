@@ -1,0 +1,13 @@
+Shape 24
+ w@8 h@16
+Option[u8] 2 Option[i64] 16 Result[u8, i32] 8
+Mixed 12
+ A.b@6
+ B.x@4 B.y@8
+ C@4
+Option[Holder] 48 Option[[3]u8] 4 Big 8
+tag of B: 1, of C: 2
+tag of V299: 299
+true true
+0
+exit code: 0

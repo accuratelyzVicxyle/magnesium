@@ -240,13 +240,22 @@ void write_macho_dyld(const char *path) {
         Sym *s = &M->syms[i];
         if (IN_DCONST(s, i)) d = align_up(d, s->align), s->addr = BASE + data_off + d, d += s->size;
     }
-    int64_t dconst_end = d, dsect_start = align_up(d, 16);
+    int64_t dal = 16, bal = 16; // section alignment: 16, or more for globals with a larger `align(N)`
+    for (int i = 0; i < M->nsyms; i++) {
+        Sym *s = &M->syms[i];
+        if (s->sect == SEC_DATA && s->align > dal) dal = s->align;
+        if (s->sect == SEC_BSS && s->align > bal) bal = s->align;
+    }
+    int dal_log2 = 0, bal_log2 = 0;
+    while ((1LL << dal_log2) < dal) dal_log2++;
+    while ((1LL << bal_log2) < bal) bal_log2++;
+    int64_t dconst_end = d, dsect_start = align_up(d, dal);
     d = dsect_start;
     for (int i = 0; i < M->nsyms; i++) {
         Sym *s = &M->syms[i];
         if (s->sect == SEC_DATA) d = align_up(d, s->align), s->addr = BASE + data_off + d, d += s->size;
     }
-    int64_t dsect_end = d, bss_start = align_up(d, 16);
+    int64_t dsect_end = d, bss_start = align_up(d, bal);
     d = bss_start;
     for (int i = 0; i < M->nsyms; i++) {
         Sym *s = &M->syms[i];
@@ -402,8 +411,8 @@ void write_macho_dyld(const char *path) {
     if (has_data) {
         segment("__DATA", (uint64_t)data_addr, (uint64_t)data_vmsize, (uint64_t)data_off, (uint64_t)data_filesize, 3, nd);
         if (has_dconst) section("__const", "__DATA", data_addr + dconst_start, dconst_end - dconst_start, data_off + dconst_start, 4, 0);
-        if (has_dsect) section("__data", "__DATA", data_addr + dsect_start, dsect_end - dsect_start, data_off + dsect_start, 4, 0);
-        if (has_bss) section("__bss", "__DATA", data_addr + bss_start, bss_end - bss_start, 0, 4, 0x1); // zero fill
+        if (has_dsect) section("__data", "__DATA", data_addr + dsect_start, dsect_end - dsect_start, data_off + dsect_start, dal_log2, 0);
+        if (has_bss) section("__bss", "__DATA", data_addr + bss_start, bss_end - bss_start, 0, bal_log2, 0x1); // zero fill
     }
     if (ndw) {
         segment("__DWARF", (uint64_t)dwarf_addr, (uint64_t)dwarf_filesize, (uint64_t)file_after_data, (uint64_t)dw_total, 1, ndw);

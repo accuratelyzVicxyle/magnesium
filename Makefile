@@ -6,7 +6,7 @@ override CFLAGS += -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-initializer
            -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 PREFIX  ?= /usr/local
 
-SRC := src/util.c src/lex.c src/parse.c src/gen.c \
+SRC := src/util.c src/lex.c src/parse.c src/gen.c src/asm.c src/x64asm.c src/a64asm.c \
        src/back.c src/opt.c src/vectorize.c src/regalloc.c src/code.c src/x86_64.c src/x64.c src/aarch64.c src/a64.c src/macho_dyld.c \
        src/dwarf.c src/exe.c src/main.c
 OBJ := $(SRC:src/%.c=build/%.o)
@@ -16,7 +16,7 @@ all: magnesium
 magnesium: $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ)
 
-build/%.o: src/%.c src/magnesium.h src/target.h src/backend.h src/x64.h src/a64.h
+build/%.o: src/%.c src/magnesium.h src/target.h src/backend.h src/x64.h src/a64.h src/asm.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -34,6 +34,9 @@ check: test
 	sh tests/check_mgfmt.sh
 	./tests/check_a64_encoder.sh
 	./tests/check_a64_listing.sh
+	sh tests/check_asm_forms.sh
+	sh tests/check_layout.sh
+	sh tests/check_volatile.sh
 	sh tests/check_lsp.sh
 	sh tests/check_heap_pages.sh
 

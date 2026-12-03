@@ -1,0 +1,15 @@
+ticks do not go backwards: true
+popcount: 0 16 64
+leading zeros: 63 0 64
+bswap: 44332211
+add3: 321
+fetch_add: old 40 new 42
+cas: true 7 false 7
+neg32: -5 2147483647
+byte_add: 44
+hypot: 5
+half: 1.5
+shifted: 12288
+raw write
+wrote 10 bytes
+exit code: 0

@@ -1,0 +1,16 @@
+tests/errors/asm_multi.mg:7:10: error: asm: unknown or unsupported instruction `mvo`
+    7 |         "mvo {x}, 2"
+      |          ^
+tests/errors/asm_multi.mg:10:49: error: asm: negative immediate: use `sub` with 1
+   10 |     asm aarch64 (inout(reg) x) { "add {x}, {x}, #-1" }
+      |                                                 ^
+tests/errors/asm_multi.mg:11:48: error: asm: the scale must be 1, 2, 4 or 8
+   11 |     asm x86_64 (inout(reg) x) { "add {x}, [{x}+{x}*3]" }
+      |                                                ^
+tests/errors/asm_multi.mg:12:52: error: asm: expected `]`, found `,`
+   12 |     asm aarch64 (inout(reg) x) { "ldr {x}, [{x}, #1, lsl #2]" }
+      |                                                    ^
+tests/errors/asm_multi.mg:13:44: error: `rbx` is clobbered twice
+   13 |     asm x86_64 (inout(reg) x, clobber(rbx, rbx)) { "nop" }
+      |                                            ^
+magnesium: 5 errors

@@ -28,17 +28,17 @@ The extension is not published on the Marketplace. Install it from this director
 
 ```sh
 # macOS and Linux
-ln -s "$PWD/editors/vscode" ~/.vscode/extensions/magnesium-lang.magnesium-0.3.0
+ln -s "$PWD/editors/vscode" ~/.vscode/extensions/magnesium-lang.magnesium-0.4.0
 ```
 
-On Windows, copy the directory to `%USERPROFILE%\.vscode\extensions\magnesium-lang.magnesium-0.3.0` instead. For VSCodium the folder is `~/.vscode-oss/extensions`. Then run **Developer: Reload Window** from the command palette.
+On Windows, copy the directory to `%USERPROFILE%\.vscode\extensions\magnesium-lang.magnesium-0.4.0` instead. For VSCodium the folder is `~/.vscode-oss/extensions`. Then run **Developer: Reload Window** from the command palette.
 
 **Option 2: build a `.vsix` package** and install that (after `npm install`, so that the client library is packed):
 
 ```sh
 cd editors/vscode
 npx @vscode/vsce package
-code --install-extension magnesium-0.3.0.vsix
+code --install-extension magnesium-0.4.0.vsix
 ```
 
 **Option 3: try it without installing**: open `editors/vscode` in VS Code and press `F5`; a second window opens with the extension loaded.

@@ -225,7 +225,7 @@ bool allocate(bool allow_remat) {
                 }
             }
             if (d >= 0) CLRB(live, d);
-            uint64_t clob = T->clobbers(in);
+            uint64_t clob = in->op == OP_ASM ? g_mod.asms[in->imm].fixed_mask : T->clobbers(in);
             if (clob)
                 for (int w = 0; w < aw; w++)
                     for (uint64_t bits = live[w]; bits; bits &= bits - 1) forbid[w * 64 + CTZ(bits)] |= clob;
@@ -266,6 +266,42 @@ bool allocate(bool allow_remat) {
                 if (!in->sign) ra_affinity(in->dst, in->a, 4 * wt); // (sign marks a deliberate split)
                 break;
             case OP_SELECT: ra_affinity(in->dst, in->args[1], wt); ra_affinity(in->dst, in->args[0], wt / 2); break;
+            case OP_ASMOUT: break; // (OP_ASM, just before it, takes care of its outputs)
+            case OP_ASM: {
+                // Inline assembly (asm_prepare in back.c has given every `reg`/`freg` operand a vreg of
+                // its own): fixed operands would like their register; the others must stay out of the
+                // block's fixed registers, are expensive to spill, and get registers distinct from
+                // every other operand.
+                const AsmBlock *ab = &g_mod.asms[in->imm];
+                for (int j = 0; j < ab->nops; j++) {
+                    const AsmOp *op = &ab->ops[j];
+                    int vi = op->in_idx >= 0 ? in->args[op->in_idx] : -1;
+                    int vo = op->out_idx >= 0 ? b->ins[i + 1 + op->out_idx].dst : -1;
+                    if (op->dir == AD_CONST) continue;
+                    if (op->fixed != AK_CLASS) {
+                        ra_hint(vi, op->fixed, wt);
+                        ra_hint(vo, op->fixed, wt);
+                        continue;
+                    }
+                    for (int side = 0; side < 2; side++) {
+                        int v = side ? vo : vi;
+                        if (v < 0) continue;
+                        ra_forbid(v, ab->fixed_mask);
+                        weight[node[v]] += 1e6;
+                        for (int q = 0; q < ab->nout; q++) { // vs. every output
+                            int o = b->ins[i + 1 + q].dst;
+                            if (o >= 0 && o != v) ra_interfere(v, o), ra_interfere(o, v);
+                        }
+                        if (side == 1)
+                            for (int q = 0; q < ab->nops; q++) { // a register output vs. register inputs
+                                const AsmOp *iq = &ab->ops[q];
+                                int t = iq->in_idx >= 0 && iq->fixed == AK_CLASS ? in->args[iq->in_idx] : -1;
+                                if (t >= 0 && t != v) ra_interfere(v, t), ra_interfere(t, v);
+                            }
+                    }
+                }
+                break;
+            }
             default: T->ra_hints(in, wt); break;
             }
         }

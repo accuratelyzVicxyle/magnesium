@@ -10,6 +10,9 @@
       "include": "#comments"
     },
     {
+      "include": "#asm"
+    },
+    {
       "include": "#strings"
     },
     {
@@ -89,6 +92,11 @@
     "numbers": {
       "patterns": [
         {
+          "comment": "a tuple element: the number after a single `.` (`t.0`, `t.0.1`)",
+          "name": "variable.other.member.tuple-element.magnesium",
+          "match": "(?<=[^.]\\.)[0-9]+"
+        },
+        {
           "name": "constant.numeric.hex.magnesium",
           "match": "\\b0[xX][0-9A-Fa-f_]+\\b"
         },
@@ -152,6 +160,38 @@
             "2": {
               "name": "entity.name.type.magnesium"
             }
+          },
+          "comment": "struct Name, enum Name (also generic: enum Option[T])"
+        },
+        {
+          "comment": "union Name, packed struct|union, align(N) (contextual: only at a declaration)",
+          "match": "\\b(?:(align)\\s*(\\([^)\\n]*\\))\\s*)?(?:(packed)\\s+)?(union)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.alignment.magnesium"
+            },
+            "2": {
+              "patterns": [
+                {
+                  "include": "#numbers"
+                },
+                {
+                  "include": "#names"
+                },
+                {
+                  "include": "#operators"
+                }
+              ]
+            },
+            "3": {
+              "name": "storage.modifier.packed.magnesium"
+            },
+            "4": {
+              "name": "keyword.declaration.magnesium storage.type.magnesium"
+            },
+            "5": {
+              "name": "entity.name.type.magnesium"
+            }
           }
         },
         {
@@ -179,6 +219,51 @@
               "name": "variable.other.constant.magnesium"
             }
           }
+        },
+        {
+          "comment": "trait Name { ... } (`trait` and `impl` are only special at the start of a top-level declaration)",
+          "match": "^\\s*(?:(priv)\\s+)?(trait)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.visibility.magnesium"
+            },
+            "2": {
+              "name": "keyword.declaration.trait.magnesium storage.type.trait.magnesium"
+            },
+            "3": {
+              "name": "entity.name.type.trait.magnesium"
+            }
+          }
+        },
+        {
+          "comment": "impl Trait for Type, impl m.Trait for m.Type, impl Eq for Pair[A: Eq, B]",
+          "match": "^\\s*(impl)\\s+(?:([A-Za-z_][A-Za-z0-9_]*)(\\.))?([A-Za-z_][A-Za-z0-9_]*)\\s+(for)\\s+(?:([A-Za-z_][A-Za-z0-9_]*)(\\.))?([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.impl.magnesium storage.type.impl.magnesium"
+            },
+            "2": {
+              "name": "entity.name.namespace.magnesium"
+            },
+            "3": {
+              "name": "punctuation.accessor.magnesium"
+            },
+            "4": {
+              "name": "entity.name.type.trait.magnesium"
+            },
+            "5": {
+              "name": "keyword.other.for.magnesium"
+            },
+            "6": {
+              "name": "entity.name.namespace.magnesium"
+            },
+            "7": {
+              "name": "punctuation.accessor.magnesium"
+            },
+            "8": {
+              "name": "entity.name.type.magnesium"
+            }
+          }
         }
       ]
     },
@@ -199,7 +284,7 @@
         {
           "comment": "`priv` is only special at the start of a top-level declaration",
           "name": "storage.modifier.visibility.magnesium",
-          "match": "\\bpriv\\b(?=\\s+(?:fn|struct|enum|const|var|type)\\b)"
+          "match": "\\bpriv\\b(?=\\s+(?:fn|struct|enum|const|var|type|trait)\\b)"
         },
         {
           "name": "storage.modifier.magnesium",
@@ -208,6 +293,40 @@
         {
           "name": "keyword.operator.word.magnesium",
           "match": "\\b(as|sizeof)\\b"
+        },
+        {
+          "comment": "`is` tests a value against a pattern (`x is Some(v)`); it is a keyword only after an expression, elsewhere it is a name",
+          "name": "keyword.operator.word.magnesium",
+          "match": "(?<=[A-Za-z0-9_)\\]]\\s)is\\b(?=\\s+[A-Za-z_(&*])"
+        },
+        {
+          "comment": "`_` matches anything in a pattern",
+          "name": "variable.language.wildcard.magnesium",
+          "match": "\\b_\\b"
+        },
+        {
+          "comment": "`packed` before struct/union",
+          "name": "storage.modifier.packed.magnesium",
+          "match": "\\bpacked\\b(?=\\s+(?:struct|union)\\b)"
+        },
+        {
+          "comment": "`align(N)` before a declaration or a field",
+          "name": "storage.modifier.alignment.magnesium",
+          "match": "\\balign\\b(?=\\s*\\([^)\\n]*\\)\\s*(?:struct|union|packed|var|let|align|[A-Za-z_][A-Za-z0-9_]*\\s*:))"
+        },
+        {
+          "comment": "`dyn` in `*dyn Trait` (a trait object); elsewhere it is a name",
+          "match": "(?<=\\*)\\s*(dyn)\\b(?=\\s+[A-Za-z_])",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.dyn.magnesium"
+            }
+          }
+        },
+        {
+          "comment": "`Self`: the implementing type, inside a trait or an impl",
+          "name": "variable.language.self-type.magnesium storage.type.magnesium",
+          "match": "\\bSelf\\b"
         }
       ]
     },
@@ -229,7 +348,7 @@
     },
     "builtins": {
       "name": "support.function.builtin.magnesium",
-      "match": "\\b(print|println|printf|printfln|eprintf|eprintfln|format|syscall|sqrt|mem_copy|mem_fill|assert)\\b(?=\\s*\\()"
+      "match": "\\b(print|println|printf|printfln|eprintf|eprintfln|format|syscall|sqrt|mem_copy|mem_fill|assert|alignof|offsetof|volatile_load|volatile_store)\\b(?=\\s*\\()"
     },
     "calls": {
       "comment": "f(...) and an explicit instance of a generic function, f[i64](...)",
@@ -256,6 +375,15 @@
     },
     "operators": {
       "patterns": [
+        {
+          "comment": "the parameter list of a closure, `|a, b: T|` or `||`, where an expression starts (after `(`, `,`, `=`, `{`, `=>`, `return`)",
+          "match": "(?:(?<=[(,={])|(?<==>)|(?<=\\breturn))\\s*(\\|\\||\\|(?:\\s*[A-Za-z_][A-Za-z0-9_]*\\s*(?::\\s*[^|,]+)?\\s*,?)*\\s*\\|)",
+          "captures": {
+            "1": {
+              "name": "meta.parameters.closure.magnesium punctuation.definition.parameters.closure.magnesium"
+            }
+          }
+        },
         {
           "comment": "the `[]` of a slice type: []u8, [][]i64",
           "name": "storage.modifier.slice.magnesium",
@@ -317,6 +445,137 @@
           "name": "support.variable.property.magnesium"
         }
       }
+    },
+    "asm": {
+      "comment": "asm x86_64|aarch64 (operands) { \"text\" ... }: the strings are assembly (`asm` is only special before an architecture name)",
+      "begin": "\\b(asm)\\s+(x86_64|aarch64)\\b",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.other.asm.magnesium"
+        },
+        "2": {
+          "name": "entity.name.tag.architecture.magnesium"
+        }
+      },
+      "end": "(?<=\\})",
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.block.begin.magnesium"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.block.end.magnesium"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#asm-string"
+            }
+          ]
+        },
+        {
+          "name": "keyword.other.asm-operand.magnesium",
+          "match": "\\b(in|out|inout|const|clobber|nomem)\\b"
+        },
+        {
+          "name": "support.type.register-class.magnesium",
+          "match": "\\b(reg|freg)\\b"
+        },
+        {
+          "name": "variable.language.register.magnesium",
+          "match": "\\b(?:(?:[re]?[abcd]x|[re]?[sd]i|[re]?[sb]p|[abcd]l|[sd]il|[sb]pl|r(?:[89]|1[0-5])[dwb]?|xmm(?:[0-9]|1[0-5]))|(?:[xw](?:[12]?[0-9]|30)|[xw]zr|w?sp|[bhsdqv](?:[12]?[0-9]|3[01])(?:\\.(?:16b|8b|4h|8h|2s|4s|1d|2d|[bhsd]))?)|memory|flags)\\b"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#characters"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#keywords"
+        },
+        {
+          "include": "#types"
+        },
+        {
+          "include": "#constants"
+        },
+        {
+          "include": "#builtins"
+        },
+        {
+          "include": "#calls"
+        },
+        {
+          "include": "#names"
+        },
+        {
+          "include": "#properties"
+        },
+        {
+          "include": "#operators"
+        }
+      ]
+    },
+    "asm-string": {
+      "name": "string.quoted.double.magnesium meta.embedded.assembly.magnesium",
+      "begin": "\"",
+      "end": "\"|$",
+      "patterns": [
+        {
+          "include": "#escapes"
+        },
+        {
+          "name": "comment.line.assembly.magnesium",
+          "match": "(?:;|//)[^\\\"]*"
+        },
+        {
+          "name": "constant.character.escape.brace.magnesium",
+          "match": "\\{\\{|\\}\\}"
+        },
+        {
+          "name": "variable.other.asm-operand.magnesium",
+          "match": "\\{\\s*[A-Za-z_0-9]+\\s*(?::[a-z]+)?\\s*\\}"
+        },
+        {
+          "name": "entity.name.label.magnesium",
+          "match": "[A-Za-z_.$][\\w.$]*:"
+        },
+        {
+          "match": "(?<=\\\"|:)\\s*((?:(?:lock|rep|repe|repz|repne|repnz)\\s+)?[A-Za-z][A-Za-z0-9.]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.mnemonic.magnesium"
+            }
+          }
+        },
+        {
+          "name": "variable.language.register.magnesium",
+          "match": "\\b(?:(?:[re]?[abcd]x|[re]?[sd]i|[re]?[sb]p|[abcd]l|[sd]il|[sb]pl|r(?:[89]|1[0-5])[dwb]?|xmm(?:[0-9]|1[0-5]))|(?:[xw](?:[12]?[0-9]|30)|[xw]zr|w?sp|[bhsdqv](?:[12]?[0-9]|3[01])(?:\\.(?:16b|8b|4h|8h|2s|4s|1d|2d|[bhsd]))?))\\b"
+        },
+        {
+          "name": "storage.type.size.magnesium",
+          "match": "\\b(byte|word|dword|qword|oword|xmmword|lsl|lsr|asr|ror|uxtw|sxtw|sxtx)\\b"
+        },
+        {
+          "name": "constant.numeric.magnesium",
+          "match": "#?-?\\b(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|[0-9][0-9_]*(?:\\.[0-9]+)?)\\b"
+        }
+      ]
     }
   }
 }

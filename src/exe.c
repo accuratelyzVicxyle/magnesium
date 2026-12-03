@@ -149,7 +149,17 @@ void write_executable(const char *path) {
             data_size += s->size;
         }
     }
-    int64_t bss_start = align_up(data_size, 16), mem_data_size = bss_start;
+    // the sections are aligned to 16 bytes, or more for globals declared with a larger `align(N)`
+    int64_t dal = 16, bal = 16;
+    for (int i = 0; i < M->nsyms; i++) {
+        Sym *s = &M->syms[i];
+        if (s->sect == SEC_DATA && s->align > dal) dal = s->align;
+        if (s->sect == SEC_BSS && s->align > bal) bal = s->align;
+    }
+    int dal_log2 = 0, bal_log2 = 0;
+    while ((1LL << dal_log2) < dal) dal_log2++;
+    while ((1LL << bal_log2) < bal) bal_log2++;
+    int64_t bss_start = align_up(data_size, bal), mem_data_size = bss_start;
     for (int i = 0; i < M->nsyms; i++) {
         Sym *s = &M->syms[i];
         if (s->sect == SEC_BSS) {
@@ -284,9 +294,9 @@ void write_executable(const char *path) {
         sh[elf_nsect++] = (Shdr){0};
         sx_text = SECTION(".text", 1, 2 | 4, text_addr, text_off, g_code_len, 16, 0); // PROGBITS, alloc + exec
         if (ro_end > str_off) SECTION(".rodata", 1, 2, base + str_off, str_off, ro_end - str_off, 1, 0);
-        if (has_dsect) sx_data = SECTION(".data", 1, 2 | 1, base + data_off, data_off, data_size, 16, 0);
+        if (has_dsect) sx_data = SECTION(".data", 1, 2 | 1, base + data_off, data_off, data_size, dal, 0);
         if (has_bss) // NOBITS, alloc + write
-            sx_bss = SECTION(".bss", 8, 2 | 1, base + data_off + bss_start, data_off + data_size, mem_data_size - bss_start, 16, 0);
+            sx_bss = SECTION(".bss", 8, 2 | 1, base + data_off + bss_start, data_off + data_size, mem_data_size - bss_start, bal, 0);
         for (int i = 0; i < ndw; i++) SECTION(dw_elf_names[dw_first + i], 1, 0, 0, dw_off[i], dw[i].n, i == ndw - 1 ? 8 : 1, 0);
         int symtab_ix = SECTION(".symtab", 2, 0, 0, symtab_off, 24 * (int64_t)(nosyms + 2), 8, 24);
         sh[symtab_ix].link = (uint32_t)(symtab_ix + 1); // its string table
@@ -339,9 +349,9 @@ void write_executable(const char *path) {
         if (has_data) {
             macho_segment("__DATA", (uint64_t)data_addr, (uint64_t)data_vmsize, (uint64_t)data_off,
                           (uint64_t)align_up(data_size, page), 3, nd);
-            if (has_dsect) macho_section("__data", "__DATA", data_addr, data_size, data_off, 4, 0);
+            if (has_dsect) macho_section("__data", "__DATA", data_addr, data_size, data_off, dal_log2, 0);
             if (has_bss)
-                macho_section("__bss", "__DATA", data_addr + bss_start, mem_data_size - bss_start, 0, 4, 0x1); // zero fill
+                macho_section("__bss", "__DATA", data_addr + bss_start, mem_data_size - bss_start, 0, bal_log2, 0x1); // zero fill
         }
         int64_t next_addr = has_data ? data_addr + data_vmsize : data_addr;
         if (ndw) { // like Go, keep the debug sections in the executable itself, in a __DWARF segment

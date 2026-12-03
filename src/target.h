@@ -123,6 +123,10 @@ const char *asm_fn_name(int fn);                   // names in the listing (pref
 const char *asm_sym_name(int sym);
 void note_line(const char *file, int line);        // the code from here on comes from file:line
 
+// ---- inline assembly (asm.c): encode block ab, operand i in register opreg[i] (constants: ignored),
+//      with listing lines and -g line rows; labels come from the target's label functions
+void asm_emit(const AsmBlock *ab, const int *opreg);
+
 // ---- IR helpers (opt.c)
 bool opt_off(const char *name); // switched off with MAGNESIUM_NO
 Ins mk_ins(int op);

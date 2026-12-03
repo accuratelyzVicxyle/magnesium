@@ -1,6 +1,6 @@
 # Magnesium documentation
 
-Magnesium is a low-level programming language whose compiler turns source code directly into x86-64 or ARM64 (AArch64) machine code and writes a static macOS or Linux executable itself: no LLVM, no assembler, no linker, no C library. These pages describe version 0.3.0 (see the [changelog](../CHANGELOG.md) for what changed since 0.2.0).
+Magnesium is a low-level programming language whose compiler turns source code directly into x86-64 or ARM64 (AArch64) machine code and writes a static macOS or Linux executable itself: no LLVM, no assembler, no linker, no C library. These pages describe version 0.4.0 (see the [changelog](../CHANGELOG.md) for what changed since 0.3.0).
 
 ## Start here
 
@@ -13,7 +13,7 @@ Magnesium is a low-level programming language whose compiler turns source code d
 
 | Page | Contents |
 | --- | --- |
-| [Language reference](language.md) | Every rule of the language: lexical structure, types (including slices and type aliases), operators and their exact semantics, conversions, statements (`for` over ranges and collections, `defer`, `match`), bounds checks, constants, built-ins, program entry and exit, what traps and what is undefined, generics, imports, modules (`import "x" as m;`, `priv`) and the shared namespace, and the grammar in EBNF. |
+| [Language reference](language.md) | Every rule of the language: lexical structure, types (including slices and type aliases), operators and their exact semantics, conversions, statements (`for` over ranges and collections, `defer`, `match`), tuples, closures and local functions, bounds checks, constants, built-ins, program entry and exit, what traps and what is undefined, generics, imports, modules (`import "x" as m;`, `priv`) and the shared namespace, and the grammar in EBNF. |
 | [The heap](heap.md) | Ribbon, the allocator behind `alloc` and `free`: tiers, the 272 size classes, the twelve kinds of bin (versus glibc's five) and what each is for, out-of-line metadata, the hardening and exactly what it catches and misses, fast and strict modes, `heap_stats`/`heap_check`/`heap_dump`, and measured costs. |
 | [AArch64](aarch64.md) | Compiling for 64-bit ARM: Linux (tested under emulation) and Apple silicon (untested on hardware), the conventions, how the code differs from x86-64, what the executables contain and why, and how the back end is tested. |
 | [Standard library](#standard-library) | One page per module, below. |
@@ -26,9 +26,11 @@ Magnesium is a low-level programming language whose compiler turns source code d
 | --- | --- |
 | [std/core](std/core.md) | Buffered output (`print_*`, `flush`, `eprint`; with `std/fmt`, the run time of `printf` and `format`), input (`read_byte`, `read_line`), the heap (`alloc`, `realloc`, `free`), `strlen`, `str_eq`, `parse_int`, `exit`, `panic`, system-call wrappers, and the handlers for failed bounds checks and assertions |
 | [std/str](std/str.md) | C-string helpers and `StrBuf`, a growable string builder |
+| [std/option](std/option.md) | `Option[T]` and `Result[T, E]`: optional values and results, with `try` |
+| [std's traits](std/traits.md) | `Eq`, `Ord`, `Hash`, `Display`, `Add` & co., `Scalar`: the traits in std/core behind operators, printing and map keys |
 | [std/vec](std/vec.md) | Growable arrays |
 | [std/map](std/map.md) | Hash maps with open addressing |
-| [std/sort](std/sort.md) | `sort_i64`, and `sort_by` for any element type |
+| [std/sort](std/sort.md) | `sort_i64`, `sort_slice` and `sort_by` for any element type, `sort_ord` by `Ord` |
 | [std/hash](std/hash.md) | Checksums and hash functions |
 | [std/encode](std/encode.md) | Hex and Base64 encoding and decoding |
 | [std/bits](std/bits.md) | Bit manipulation on unsigned integers |

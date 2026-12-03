@@ -1,0 +1,4 @@
+tests/errors/closure_holds_closure.mg:2:59: error: this closure captures `g` (64 bytes) and `f` (64 bytes): 128 bytes, but a closure holds at most 56 bytes of captured values
+    2 | fn compose(f: |i64| i64, g: |i64| i64) |i64| i64 { return |x| g(f(x)); }
+      |                                                           ^
+      = help: a closure cannot hold another closure (64 bytes): capture a pointer to `f`, to a copy that lives as long as this closure (e.g. one made with `alloc`)

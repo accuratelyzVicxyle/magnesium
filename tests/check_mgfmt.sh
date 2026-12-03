@@ -168,7 +168,7 @@ def scan(path):
     return normalize(toks), Counter(comments)
 
 def normalize(toks):
-    """Drop the commas the grammar makes optional and read `;` between struct fields as `,`."""
+    """Drop the commas the grammar makes optional and read `;` between struct (or union) fields as `,`."""
     out, stack, match_at = [], [], []
     i = 0
     while i < len(toks):
@@ -177,7 +177,7 @@ def normalize(toks):
         if t == "match":
             match_at.append(len(stack))
         if t == "{":
-            if len(out) >= 2 and out[-2] == "struct":
+            if len(out) >= 2 and out[-2] in ("struct", "union"):
                 stack.append("struct")
             elif match_at and match_at[-1] == len(stack):
                 match_at.pop()
@@ -316,6 +316,12 @@ syntax_error() { # is this compiler message one of the lexer's or parser's synta
     *"error: a struct literal in a condition or loop header"*|*"error: a slice excludes its end"*) return 0 ;;
     *"error: code is nested too deeply"*|*"error: expression is too deep or too long"*) return 0 ;;
     *"is not allowed before \`import\`"*|*"error: expected a struct type before"*) return 0 ;;
+    *"error: a \`const\` operand needs a name"*|*"error: \`align\` is given twice"*) return 0 ;;
+    *"error: a tuple type has at least two elements"*|*"error: \`()\` is not a type"*) return 0 ;;
+    *"error: a tuple has at least two elements"*|*"error: a tuple pattern has at least two elements"*) return 0 ;;
+    *"error: a local function cannot be generic"*) return 0 ;;
+    *"error: a trait cannot have type "*|*"is not allowed before \`impl\`"*) return 0 ;;
+    *"error: an \`impl\` is for a named type"*|*"error: a function in a trait "*|*"error: a function in an \`impl\` "*) return 0 ;;
     esac
     return 1
 }
@@ -404,7 +410,7 @@ fn main() { let a = [1, 2; }
 fn main() { let a = [1, 2 }
 fn main() { f(1, 2; }
 fn main() { f(1 2); }
-fn main() { let x = a.1; }
+fn main() { let x = a."f"; }
 fn main() { let x = a.; }
 fn main() { let x = sizeof i64; }
 fn main() { let x = sizeof(1); }
@@ -484,6 +490,91 @@ fn main() { let p = Pair[-x] { a: 1 }; }
 fn main() { let p = Pair[*x, &y] { a: 1 }; }
 fn main() { let p = Pair[a.b.c] { a: 1 }; }
 fn main() { let p = Pair[a[1..2]] { a: 1 }; }
+fn main() { if x is Some(v) == true { } }
+fn main() { if x == y is Some(v) { } }
+fn main() { if x is Some(v) is None { } }
+fn main() { let b = x is; }
+fn main() { match x { V { a: } => { } } }
+fn main() { match x { V { a, 1 } => { } } }
+fn main() { match x { V { a b } => { } } }
+fn main() { match x { V(a if => { } } }
+fn main() { match x { A if => { } } }
+fn main() { match x { Some(V { a: 1 ) => { } } }
+fn main() { let s = E[i64].V { a: 1; }
+enum E { A(i64 }
+enum E { A(,) }
+enum E { A { x i64 } }
+enum E { A { 1: i64 } }
+enum E[ { A }
+enum E[T { A(T) }
+fn main() { asm x86_64 (input(reg) 1) { "nop" } }
+fn main() { asm x86_64 { nop } }
+fn main() { asm x86_64 (in reg) 1) { } }
+fn main() { asm x86_64 (in(1) x) { } }
+fn main() { asm x86_64 (in(reg x) { } }
+fn main() { asm x86_64 (const 1) { } }
+fn main() { asm x86_64 (k = const) { } }
+fn main() { asm x86_64 (clobber(1)) { } }
+fn main() { asm x86_64 (clobber rax) { } }
+fn main() { asm x86_64 (nomem { } }
+fn main() { asm x86_64 () "nop" }
+fn main() { asm x86_64 { "nop" "nop"
+align(8) align(16) struct S { a: u8 }
+align(8) packed fn f() { }
+align(8) fn f() { }
+packed union { a: u8 }
+union U { a: u8, align(4 b: u8 }
+struct S { align(4) }
+fn main() { align(16) let; }
+fn main() { let n = alignof([4]u8 1); }
+fn main() { let x: (i64) = 1; }
+fn main() { let x: (i64,) = 1; }
+fn f() () { }
+fn main() { let t = (1,); }
+fn main() { let t = (1, 2; }
+fn main() { let (a) = t; }
+fn main() { let (a, 1) = t; }
+fn main() { let (a, b); }
+fn main() { var (a, (b, c) = t; }
+fn main() { for (a, b in xs { } }
+fn main() { for (a) in xs { } }
+fn main() { fn f[T](x: T) { } }
+fn main() { fn (x: i64) { } }
+fn main() { let f: |i64 = 1; }
+fn main() { let f = |x i64| x; }
+fn main() { let f = |x: i64 x; }
+fn main() { let f = |1| x; }
+fn main() { let f = || ; }
+fn main() { let f = |x| x += ; }
+fn main() { let f = fn(x) { }; }
+fn main() { let f = fn(x: i64) i64; }
+fn main() { let f = fn x() { }; }
+fn main() { let x = t.1e5; }
+fn main() { let x = t.0.; }
+fn main() { let f = |x| { x; }
+trait T[X] { fn f(self: *Self); }
+trait T { x: i64 }
+trait T { fn f(self: *Self) }
+trait T { fn T.f(self: *Self); }
+trait T { fn f[U](self: *Self); }
+trait T { fn f(self: *Self);
+trait { fn f(self: *Self); }
+impl T P { }
+impl T for *P { }
+impl T for [4]P { }
+impl T[i64] for P { }
+impl for P { }
+impl T for P { fn f(self: *P); }
+impl T for P { fn f(self: *P) { }
+impl T for Pair[A: ] { }
+impl m. for P { }
+priv impl T for P { }
+fn f[T: ](x: T) { }
+fn f[T: Eq +](x: T) { }
+fn f[T: Eq + m.](x: T) { }
+fn main() { if T: { } }
+fn main() { if T: Eq + { } }
+fn main() { var x: *dyn m.; }
 EOF
 syn=0
 nsnip=0
@@ -536,6 +627,13 @@ GEN = {
     "array type": lambda n: "var g: " + "[1]" * n + "i64;\nfn main() { }\n",
     "function type parameters": lambda n: "var g: " + "fn(" * n + "i64" + ")" * n + ";\nfn main() { }\n",
     "function type results": lambda n: "var g: " + "fn() " * n + "i64;\nfn main() { }\n",
+    "nested tuples": lambda n: "fn main() { let t = " + "(1, " * n + "1" + ")" * n + "; }\n",
+    "tuple types": lambda n: "var g: " + "(i64, " * n + "i64" + ")" * n + ";\nfn main() { }\n",
+    "tuple patterns": lambda n: "fn main() { let " + "(a, " * n + "b" + ")" * n + " = t; }\n",
+    "nested closures": lambda n: "fn main() { let f = " + "|x| " * n + "1; }\n",
+    "closure types": lambda n: "var g: " + "|| " * n + "i64;\nfn main() { }\n",
+    "local functions": lambda n: "fn main() { " + "fn f() { " * n + "} " * n + "}\n",
+    "element chain": lambda n: "fn main() { let y = t" + ".0" * n + "; }\n",
 }
 LIMIT = ("error: code is nested too deeply", "error: expression is too deep or too long")
 src, out = os.path.join(tmp, "nest.mg"), os.path.join(tmp, "nest.out.mg")

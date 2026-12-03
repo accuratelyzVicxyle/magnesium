@@ -1,0 +1,15 @@
+circle 2
+rect 1.5 x 2
+empty
+rect 4 x 0
+big circle 20
+circle 4
+rect 2.5 x 2
+48 5 0 1
+circle 1
+is a circle of radius 4
+r is not a circle
+true false false
+2 circles, 24 bytes each
+several
+exit code: 0

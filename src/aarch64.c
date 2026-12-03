@@ -1001,11 +1001,138 @@ static void gen_vec(Ins *in) {
     def_done(in->dst, W);
 }
 
+// ---------------------------------------------------------------- inline assembly
+
+// dst[i] <- src[i] at once, for the moves around an asm block. `tmp` is a free register of the
+// class for cycles, or -1: then a cycle is broken by exchanging the two registers (three eors).
+static void asm_pmove(int n, int *dst, int *src, bool fp, int tmp) {
+    bool *done = xalloc((size_t)n + 1);
+    for (int i = 0; i < n; i++) done[i] = dst[i] == src[i];
+    for (;;) {
+        bool progress = false, pending = false;
+        for (int i = 0; i < n; i++) {
+            if (done[i]) continue;
+            bool blocked = false;
+            for (int j = 0; j < n; j++)
+                if (!done[j] && j != i && src[j] == dst[i]) blocked = true;
+            if (blocked) {
+                pending = true;
+                continue;
+            }
+            if (fp) a_fmov_rr(8, dst[i], src[i]);
+            else a_mov_rr(8, dst[i], src[i]);
+            done[i] = progress = true;
+        }
+        if (!pending) break;
+        if (progress) continue;
+        int i = 0;
+        while (done[i]) i++;
+        if (tmp >= 0) {
+            if (fp) a_fmov_rr(8, tmp, src[i]);
+            else a_mov_rr(8, tmp, src[i]);
+            int old = src[i];
+            for (int j = 0; j < n; j++)
+                if (!done[j] && src[j] == old) src[j] = tmp;
+            continue;
+        }
+        int a = dst[i], b = src[i];
+        if (fp) {
+            a_vop3(A_VEOR, A_16B, a, a, b), a_vop3(A_VEOR, A_16B, b, b, a), a_vop3(A_VEOR, A_16B, a, a, b);
+        } else {
+            a_logic_rr(A_EOR, 8, a, a, b, A_LSL, 0), a_logic_rr(A_EOR, 8, b, b, a, A_LSL, 0), a_logic_rr(A_EOR, 8, a, a, b, A_LSL, 0);
+        }
+        done[i] = true;
+        for (int j = 0; j < n; j++)
+            if (!done[j] && src[j] == a) src[j] = b;
+    }
+    free(done);
+}
+
+static int asm_free_scratch(bool fp, uint64_t busy) {
+    static const int gp[] = {S1, S2, S3}, fpr[] = {V1, V2};
+    const int *c = fp ? fpr : gp;
+    int n = fp ? 2 : 3, sh = fp ? 32 : 0;
+    for (int i = 0; i < n; i++)
+        if (!(busy >> (c[i] + sh) & 1)) return c[i];
+    return -1;
+}
+
+// OP_ASM and the OP_ASMOUTs after it: inputs into place, the block, outputs into place.
+static void gen_asm(Ins *in) {
+    const AsmBlock *ab = &g_mod.asms[in->imm];
+    Ins *outs = in + 1;
+    int n = ab->nops;
+    int *opreg = xalloc(sizeof(int) * (size_t)(n + 1));
+    bool *scratch_used = xalloc((size_t)n + 1);
+    uint64_t busy = ab->fixed_mask; // packed: GP bits 0-31, FP bits 32-63
+    for (int j = 0; j < n; j++) {
+        const AsmOp *op = &ab->ops[j];
+        opreg[j] = op->dir == AD_CONST ? -1 : op->fixed;
+        if (op->dir == AD_CONST || op->fixed != AK_CLASS) continue;
+        int v = op->in_idx >= 0 ? in->args[op->in_idx] : outs[op->out_idx].dst;
+        opreg[j] = reg_of(v);
+        if (opreg[j] >= 0) busy |= (uint64_t)1 << (opreg[j] + (op->cls == CLS_FP ? 32 : 0));
+    }
+    for (int j = 0; j < n; j++) { // spilled register operands work in scratch registers
+        const AsmOp *op = &ab->ops[j];
+        if (op->dir == AD_CONST || op->fixed != AK_CLASS || opreg[j] >= 0) continue;
+        opreg[j] = asm_free_scratch(op->cls == CLS_FP, busy);
+        if (opreg[j] < 0) fatal("inline assembly in `%s` needs more registers than are free", F->name);
+        busy |= (uint64_t)1 << (opreg[j] + (op->cls == CLS_FP ? 32 : 0));
+        scratch_used[j] = true;
+    }
+    for (int fp = 0; fp < 2; fp++) { // fixed inputs: registers in parallel, then spilled ones
+        int *dst = xalloc(sizeof(int) * (size_t)(n + 1)), *src = xalloc(sizeof(int) * (size_t)(n + 1)), m = 0;
+        for (int j = 0; j < n; j++) {
+            const AsmOp *op = &ab->ops[j];
+            if (op->in_idx < 0 || op->fixed == AK_CLASS || (op->cls == CLS_FP) != (bool)fp) continue;
+            int v = in->args[op->in_idx];
+            if (reg_of(v) >= 0) dst[m] = op->fixed, src[m++] = reg_of(v);
+        }
+        asm_pmove(m, dst, src, fp, asm_free_scratch(fp, busy));
+        for (int j = 0; j < n; j++) {
+            const AsmOp *op = &ab->ops[j];
+            if (op->in_idx < 0 || op->fixed == AK_CLASS || (op->cls == CLS_FP) != (bool)fp) continue;
+            int v = in->args[op->in_idx];
+            if (reg_of(v) < 0) a_ldst(A_LD, 8, fp, op->fixed, A_SP, spill_off(v));
+        }
+        free(dst), free(src);
+    }
+    for (int j = 0; j < n; j++) // spilled register inputs
+        if (scratch_used[j] && ab->ops[j].in_idx >= 0)
+            a_ldst(A_LD, 8, ab->ops[j].cls == CLS_FP, opreg[j], A_SP, spill_off(in->args[ab->ops[j].in_idx]));
+    asm_emit(ab, opreg);
+    for (int j = 0; j < n; j++) // spilled register outputs
+        if (scratch_used[j] && ab->ops[j].out_idx >= 0 && live(outs[ab->ops[j].out_idx].dst))
+            def_done(outs[ab->ops[j].out_idx].dst, opreg[j]);
+    for (int j = 0; j < n; j++) { // fixed outputs: the spilled ones first, then the rest in parallel
+        const AsmOp *op = &ab->ops[j];
+        if (op->out_idx < 0 || op->fixed == AK_CLASS) continue;
+        int d = outs[op->out_idx].dst;
+        if (live(d) && reg_of(d) < 0) def_done(d, op->fixed);
+    }
+    for (int fp = 0; fp < 2; fp++) {
+        int *dst = xalloc(sizeof(int) * (size_t)(n + 1)), *src = xalloc(sizeof(int) * (size_t)(n + 1)), m = 0;
+        for (int j = 0; j < n; j++) {
+            const AsmOp *op = &ab->ops[j];
+            if (op->out_idx < 0 || op->fixed == AK_CLASS || (op->cls == CLS_FP) != (bool)fp) continue;
+            int d = outs[op->out_idx].dst;
+            if (live(d) && reg_of(d) >= 0) dst[m] = reg_of(d), src[m++] = op->fixed;
+        }
+        asm_pmove(m, dst, src, fp, asm_free_scratch(fp, ab->fixed_mask));
+        free(dst), free(src);
+    }
+    free(opreg);
+    free(scratch_used);
+}
+
 static void gen_ins(Ins *in, int next) {
     int D = in->dst >= 0 ? reg_of(in->dst) : -1, W, A;
     AM am;
     switch (in->op) {
     case OP_ENTRY: gen_entry(in); break;
+    case OP_ASM: gen_asm(in); break;
+    case OP_ASMOUT: break; // done by the OP_ASM before it
     case OP_VLOAD: case OP_VSTORE: case OP_VSPLAT: case OP_VADD: case OP_VSUB: case OP_VMUL: case OP_VAND: case OP_VOR:
     case OP_VXOR: case OP_VSHL: case OP_VSHR: case OP_VSAR: case OP_VMIN: case OP_VMAX: case OP_VFADD: case OP_VFSUB:
     case OP_VFMUL: case OP_VFDIV: case OP_VFSQRT: case OP_VREDUCE:
@@ -1093,7 +1220,7 @@ static void gen_ins(Ins *in, int next) {
         a_fcvt(in->size, in->size == 8 ? 4 : 8, W, fp_use(in->a, V1));
         def_done(in->dst, W);
         break;
-    case OP_LOAD:
+    case OP_LOAD: case OP_LOADV: // (a volatile load is the same single access)
         am = amem(in->m, in->size, S1, S2);
         if (is_fp(in->dst)) {
             W = def_reg(in->dst, V1);
@@ -1104,7 +1231,7 @@ static void gen_ins(Ins *in, int next) {
         }
         def_done(in->dst, W);
         break;
-    case OP_STORE:
+    case OP_STORE: case OP_STOREV:
         am = amem(in->m, in->size, S1, S2);
         if (in->b_imm) {
             int64_t v = in->size == 8 ? in->imm : (int64_t)((uint64_t)in->imm & ((1ull << (8 * in->size)) - 1));

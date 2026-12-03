@@ -38,6 +38,8 @@ struct Fmt {
     parens: bool, // debugging aid: parenthesize every operator expression
     failed: bool, // the tree and the tokens disagree; `bad_tok` says where
     bad_tok: i64,
+    hang_only: bool, // the next fmt_list may not become a block (`|a, b|`: a comma before a closing `|`
+                     // could not be told from one before an opening `|`, so it never gets a trailing one)
 }
 
 // ---------------------------------------------------------------- tokens and comments
@@ -209,7 +211,8 @@ fn fmt_list(f: *Fmt, n: *Ast, open: i32, close: i32, pad: bool, item: fn(*Fmt, *
         doc_add(d, fmt_tok(f, close));
         return d;
     }
-    let block = f.toks[f.peek()].line > open_line;
+    let block = f.toks[f.peek()].line > open_line && !f.hang_only;
+    f.hang_only = false;
     if block { f.no_blank = f.pos; }
     let fill = doc_fill();
     var sep_line = open_line;
@@ -319,12 +322,103 @@ fn fmt_type(f: *Fmt, n: *Ast) *Doc {
                 doc_add(d, fmt_type(f, n.a));
             }
         }
+        AK.TypeTuple => { doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_type)); }
+        AK.TypeClosure => {
+            doc_add(d, fmt_pipes(f, n, fmt_type));
+            if n.a != null {
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_type(f, n.a));
+            }
+        }
+        AK.TypeDyn => { // *dyn Trait
+            doc_add(d, fmt_tok(f, TK.STAR));
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            if n.flags & AF_QUALIFIED != 0 {
+                doc_add(d, fmt_tok(f, TK.DOT));
+                doc_add(d, fmt_tok(f, TK.IDENT));
+            }
+        }
         else => { f.failed = true; }
     }
     return d;
 }
 
+// The parameter list of a closure or closure type: `|a, b|`, `||`, or `| |` (kept apart: `||` would be
+// one token).
+fn fmt_pipes(f: *Fmt, n: *Ast, item: fn(*Fmt, *Ast) *Doc) *Doc {
+    if f.peek_kind() == TK.OROR { return fmt_tok(f, TK.OROR); }
+    if n.nkids > 0 {
+        f.hang_only = true;
+        return fmt_list(f, n, TK.PIPE, TK.PIPE, false, item);
+    }
+    let d = doc_list();
+    doc_add(d, fmt_tok(f, TK.PIPE));
+    doc_add_lit(d, " ");
+    doc_add(d, fmt_tok(f, TK.PIPE));
+    return d;
+}
+
+// A parameter of a closure literal: `x` or `x: T`.
+fn fmt_closure_param(f: *Fmt, n: *Ast) *Doc {
+    let d = doc_list();
+    doc_add(d, fmt_tok(f, TK.IDENT));
+    if n.a != null {
+        doc_add(d, fmt_tok(f, TK.COLON));
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_type(f, n.a));
+    }
+    return d;
+}
+
+// `A + m.B`: the traits of a bound (the kids of `n`).
+fn fmt_bounds(f: *Fmt, d: *Doc, n: *Ast) {
+    for k in 0..n.nkids {
+        if k > 0 {
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.PLUS));
+            doc_add_lit(d, " ");
+        }
+        doc_add(d, fmt_type(f, n.kids[k]));
+    }
+}
+
+// A type parameter, with its bounds: `T`, `T: Eq + Hash`.
+fn fmt_tparam(f: *Fmt, n: *Ast) *Doc {
+    let d = doc_list();
+    doc_add(d, fmt_tok(f, TK.IDENT));
+    if n.nkids > 0 {
+        doc_add(d, fmt_tok(f, TK.COLON));
+        doc_add_lit(d, " ");
+        fmt_bounds(f, d, n);
+    }
+    return d;
+}
+
+// The condition of `if T: Trait { ... }`.
+fn fmt_type_cond(f: *Fmt, n: *Ast) *Doc {
+    let d = doc_list();
+    doc_add(d, fmt_tok(f, TK.IDENT));
+    doc_add(d, fmt_tok(f, TK.COLON));
+    doc_add_lit(d, " ");
+    fmt_bounds(f, d, n);
+    return d;
+}
+
 // ---------------------------------------------------------------- expressions
+
+// `f` or `f: pattern` in a field pattern `V { f, g: p }`.
+fn fmt_pat_field(f: *Fmt, n: *Ast) *Doc {
+    let d = doc_list();
+    doc_add(d, fmt_tok(f, TK.IDENT));
+    if n.a != null {
+        doc_add(d, fmt_tok(f, TK.COLON));
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_expr(f, n.a));
+    }
+    return d;
+}
 
 fn fmt_field_init(f: *Fmt, n: *Ast) *Doc {
     let d = doc_list();
@@ -376,7 +470,8 @@ fn fmt_expr(f: *Fmt, n: *Ast) *Doc {
 
 fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
     let d = doc_list();
-    let wrap = f.parens && (n.kind == AK.Unary || n.kind == AK.Cast || n.kind == AK.Binary || n.kind == AK.Try);
+    let wrap = f.parens &&
+               (n.kind == AK.Unary || n.kind == AK.Cast || n.kind == AK.Binary || n.kind == AK.Try || n.kind == AK.Is);
     if wrap { doc_add_lit(d, "("); }
     match n.kind {
         AK.Int, AK.Float, AK.Str, AK.Char, AK.Bool, AK.Null, AK.Undefined, AK.Ident => {
@@ -401,7 +496,7 @@ fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
         }
         AK.Call => {
             doc_add(d, fmt_expr(f, n.a));
-            doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_expr));
+            doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_targ)); // (alignof([4]u8): a type)
         }
         AK.Index => {
             doc_add(d, fmt_expr(f, n.a));
@@ -421,7 +516,7 @@ fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
         AK.Field => {
             doc_add(d, fmt_expr(f, n.a));
             doc_add(d, fmt_tok(f, TK.DOT));
-            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add(d, fmt_tok(f, f.toks[n.name].kind)); // a name, or the number of a tuple element
         }
         AK.Unary => {
             let op = f.toks[n.name].kind;
@@ -444,6 +539,18 @@ fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
                 doc_add(d, fmt_expr(f, n.b));
             }
         }
+        AK.Is => {
+            doc_add(d, fmt_expr(f, n.a));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_expr(f, n.b));
+        }
+        AK.FieldPat => {
+            doc_add(d, fmt_expr(f, n.a));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_list(f, n, TK.LBRACE, TK.RBRACE, true, fmt_pat_field));
+        }
         AK.Cast => {
             doc_add(d, fmt_expr(f, n.a));
             doc_add_lit(d, " ");
@@ -458,6 +565,45 @@ fn fmt_expr_body(f: *Fmt, n: *Ast) *Doc {
             doc_add(chain, fmt_binary_chain(f, n, ast_binary_prec(f.toks[n.name].kind), chain));
             f.in_chain = nested;
             if nested { doc_add(d, chain); } else { doc_add(d, doc_align(chain)); }
+        }
+        AK.Tuple => { doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_expr)); }
+        AK.Closure => {
+            doc_add(d, fmt_pipes(f, n, fmt_closure_param));
+            let body = n.a;
+            if body.kind == AK.Block {
+                doc_add_lit(d, " ");
+                doc_add(d, doc_base(fmt_block(f, body, FMT_BLOCK_AUTO))); // its lines start where the statement's do
+            } else {
+                // an expression body stays on the line of the `|...|` unless the author started it on the next
+                let e = doc_list();
+                if f.toks[f.peek()].line > f.toks[f.last].line && !f.trail {
+                    doc_add(e, doc_hard(false));
+                } else if f.trail {
+                    doc_add(e, doc_hard(false));
+                } else {
+                    doc_add_lit(e, " ");
+                }
+                if body.kind == AK.Assign { // |x| total += x
+                    doc_add(e, fmt_expr(f, body.a));
+                    doc_add_lit(e, " ");
+                    doc_add(e, fmt_tok(f, f.toks[body.name].kind));
+                    doc_add_lit(e, " ");
+                    doc_add(e, fmt_expr(f, body.b));
+                } else {
+                    doc_add(e, fmt_expr(f, body));
+                }
+                doc_add(d, doc_indent(e));
+            }
+        }
+        AK.FnLit => {
+            doc_add(d, fmt_tok(f, TK.FN));
+            doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_param));
+            if n.a != null {
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_type(f, n.a));
+            }
+            doc_add_lit(d, " ");
+            doc_add(d, doc_base(fmt_block(f, n.b, FMT_BLOCK_AUTO)));
         }
         else => { f.failed = true; }
     }
@@ -536,9 +682,92 @@ fn fmt_block_body(f: *Fmt, n: *Ast, mode: i64) *Doc {
     return d;
 }
 
+// `align(N) ` in front of a declaration, if it has one (`attr`: the AlignAttr in its `c`).
+fn fmt_align_attr(f: *Fmt, d: *Doc, attr: *Ast) {
+    if attr == null { return; }
+    doc_add(d, fmt_tok(f, TK.IDENT));
+    doc_add(d, fmt_tok(f, TK.LPAREN));
+    doc_add(d, fmt_expr(f, attr.a));
+    doc_add(d, fmt_tok(f, TK.RPAREN));
+    doc_add_lit(d, " ");
+}
+
+fn fmt_asm_operand(f: *Fmt, n: *Ast) *Doc {
+    let d = doc_list();
+    if n.name >= 0 {
+        doc_add(d, fmt_tok(f, TK.IDENT));
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_tok(f, TK.ASSIGN));
+        doc_add_lit(d, " ");
+    }
+    if n.flags & AF_ASM_DIR != 0 {
+        doc_add(d, fmt_tok(f, f.toks[f.peek()].kind)); // `in` (a keyword), `out`, `inout`
+        doc_add(d, fmt_tok(f, TK.LPAREN));
+        doc_add(d, fmt_tok(f, TK.IDENT));
+        doc_add(d, fmt_tok(f, TK.RPAREN));
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_expr(f, n.a));
+    } else if n.flags & AF_ASM_CONST != 0 {
+        doc_add(d, fmt_tok(f, TK.CONST));
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_expr(f, n.a));
+    } else if n.flags & AF_ASM_CLOBBER != 0 {
+        doc_add(d, fmt_tok(f, TK.IDENT));
+        doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_expr));
+    } else {
+        doc_add(d, fmt_tok(f, TK.IDENT)); // nomem
+    }
+    return d;
+}
+
+// The text of an asm block: `{ "rdtsc" }` on one line if it was written so and fits, else one
+// string per line.
+fn fmt_asm_text(f: *Fmt, n: *Ast) *Doc {
+    let d = doc_list();
+    let one_line = fmt_on_one_line(f, n);
+    doc_add(d, fmt_tok(f, TK.LBRACE));
+    if n.nkids == 0 && !f.trail && f.toks[f.pos].kind == TK.RBRACE {
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_tok(f, TK.RBRACE));
+        return d;
+    }
+    let inner = doc_list();
+    f.depth += 1;
+    if one_line {
+        for k in 0..n.nkids {
+            doc_add(inner, doc_line());
+            doc_add(inner, fmt_tok(f, TK.STR));
+        }
+        while lex_is_comment(f.toks[f.pos].kind) {
+            doc_add(inner, doc_line());
+            doc_add(inner, f.comment(f.pos));
+            f.pos += 1;
+        }
+        f.depth -= 1;
+        doc_add(d, doc_indent(inner));
+        doc_add(d, doc_line());
+        doc_add(d, fmt_tok(f, TK.RBRACE));
+        return doc_group(d);
+    }
+    doc_add(d, fmt_rest_of_line(f));
+    f.no_blank = f.pos;
+    for k in 0..n.nkids {
+        fmt_break(f, inner, k > 0);
+        doc_add(inner, fmt_tok(f, TK.STR));
+    }
+    doc_add(inner, fmt_rest_of_line(f));
+    doc_add(inner, fmt_lead(f, true));
+    f.depth -= 1;
+    doc_add(d, doc_indent(inner));
+    doc_add(d, doc_hard_closing());
+    doc_add(d, fmt_tok(f, TK.RBRACE));
+    return d;
+}
+
 // `let`, `var` and `const`, in a function or at top level.
 fn fmt_binding(f: *Fmt, n: *Ast, keyword: i32) *Doc {
     let d = doc_list();
+    fmt_align_attr(f, d, n.c);
     doc_add(d, fmt_tok(f, keyword));
     doc_add_lit(d, " ");
     doc_add(d, fmt_tok(f, TK.IDENT));
@@ -568,7 +797,7 @@ fn fmt_if_build(f: *Fmt, n: *Ast, mode: i64, sep_hard: bool, fits: *bool) *Doc {
     loop {
         doc_add(arm, fmt_tok(f, TK.IF));
         doc_add_lit(arm, " ");
-        doc_add(arm, fmt_expr(f, cur.a));
+        if cur.a.kind == AK.TypeCond { doc_add(arm, fmt_type_cond(f, cur.a)); } else { doc_add(arm, fmt_expr(f, cur.a)); }
         doc_add_lit(arm, " ");
         doc_add(arm, fmt_block(f, cur.b, mode));
         if cur.c == null { break; }
@@ -678,6 +907,12 @@ fn fmt_arm(f: *Fmt, n: *Ast) *Doc {
         }
         doc_add(d, doc_align(pats));
     }
+    if n.b != null { // a guard
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_tok(f, TK.IF));
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_expr(f, n.b));
+    }
     doc_add_lit(d, " ");
     doc_add(d, fmt_tok(f, TK.ARROW));
     doc_add_lit(d, " ");
@@ -735,6 +970,46 @@ fn fmt_stmt_body(f: *Fmt, n: *Ast) *Doc {
             if n.flags & AF_MUT != 0 { return fmt_binding(f, n, TK.VAR); }
             return fmt_binding(f, n, TK.LET);
         }
+        AK.LetTuple => { // let (a, b) = t;
+            fmt_align_attr(f, d, n.c);
+            if n.flags & AF_MUT != 0 { doc_add(d, fmt_tok(f, TK.VAR)); } else { doc_add(d, fmt_tok(f, TK.LET)); }
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_expr(f, n.kids[0]));
+            if n.a != null {
+                doc_add(d, fmt_tok(f, TK.COLON));
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_type(f, n.a));
+            }
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.ASSIGN));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_expr(f, n.b));
+            doc_add(d, fmt_tok(f, TK.SEMI));
+        }
+        AK.LocalFn => { // fn name(...) R { ... }
+            doc_add(d, fmt_tok(f, TK.FN));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_param));
+            if n.a != null {
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_type(f, n.a));
+            }
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_block(f, n.b, FMT_BLOCK_JOINED));
+            return doc_group(d);
+        }
+        AK.Asm => {
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            if n.flags & AF_ASM_ARGS != 0 {
+                doc_add_lit(d, " ");
+                doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_asm_operand));
+            }
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_asm_text(f, n.a));
+        }
         AK.Assign => {
             doc_add(d, fmt_expr(f, n.a));
             doc_add_lit(d, " ");
@@ -759,7 +1034,7 @@ fn fmt_stmt_body(f: *Fmt, n: *Ast) *Doc {
         AK.For => {
             doc_add(d, fmt_tok(f, TK.FOR));
             doc_add_lit(d, " ");
-            doc_add(d, fmt_tok(f, TK.IDENT));
+            if n.name < 0 { doc_add(d, fmt_expr(f, n.kids[0])); } else { doc_add(d, fmt_tok(f, TK.IDENT)); } // for (a, b) in
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.IN));
             doc_add_lit(d, " ");
@@ -809,6 +1084,7 @@ fn fmt_stmt_body(f: *Fmt, n: *Ast) *Doc {
 
 fn fmt_param(f: *Fmt, n: *Ast) *Doc {
     let d = doc_list();
+    if n.kind == AK.StructField { fmt_align_attr(f, d, n.c); }
     doc_add(d, fmt_tok(f, TK.IDENT));
     doc_add(d, fmt_tok(f, TK.COLON));
     doc_add_lit(d, " ");
@@ -819,6 +1095,11 @@ fn fmt_param(f: *Fmt, n: *Ast) *Doc {
 fn fmt_enum_member(f: *Fmt, n: *Ast) *Doc {
     let d = doc_list();
     doc_add(d, fmt_tok(f, TK.IDENT));
+    if n.flags & AF_TUPLE != 0 { doc_add(d, fmt_list(f, n, TK.LPAREN, TK.RPAREN, false, fmt_type)); }
+    if n.flags & AF_FIELDS != 0 {
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_list(f, n, TK.LBRACE, TK.RBRACE, true, fmt_param));
+    }
     if n.a != null {
         doc_add_lit(d, " ");
         doc_add(d, fmt_tok(f, TK.ASSIGN));
@@ -828,9 +1109,54 @@ fn fmt_enum_member(f: *Fmt, n: *Ast) *Doc {
     return d;
 }
 
-// `[T, U]` of a generic declaration, if it has one.
+// `[T, U: Ord]` of a generic declaration, if it has one.
 fn fmt_tparams(f: *Fmt, d: *Doc, tp: *Ast) {
-    if tp != null { doc_add(d, fmt_list(f, tp, TK.LBRACK, TK.RBRACK, false, fmt_expr)); }
+    if tp != null { doc_add(d, fmt_list(f, tp, TK.LBRACK, TK.RBRACK, false, fmt_tparam)); }
+}
+
+// The `{ fn ...; fn ... { ... } }` of a trait or an impl: one function per line, or all on one
+// line if the declaration was written so and fits (as a block of statements).
+fn fmt_items(f: *Fmt, n: *Ast) *Doc {
+    let d = doc_list();
+    let one_line = fmt_on_one_line(f, n);
+    doc_add(d, fmt_tok(f, TK.LBRACE));
+    if n.nkids == 0 && !f.trail && f.toks[f.pos].kind == TK.RBRACE {
+        doc_add_lit(d, " ");
+        doc_add(d, fmt_tok(f, TK.RBRACE));
+        return d;
+    }
+    let inner = doc_list();
+    f.depth += 1;
+    if one_line {
+        for k in 0..n.nkids {
+            doc_add(inner, doc_line());
+            doc_add(inner, fmt_decl(f, n.kids[k]));
+        }
+        while lex_is_comment(f.toks[f.pos].kind) {
+            doc_add(inner, doc_line());
+            doc_add(inner, f.comment(f.pos));
+            f.pos += 1;
+        }
+        f.depth -= 1;
+        doc_add(d, doc_indent(inner));
+        doc_add(d, doc_line());
+        doc_add(d, fmt_tok(f, TK.RBRACE));
+        return d;
+    }
+    doc_add(d, fmt_rest_of_line(f));
+    f.no_blank = f.pos;
+    for k in 0..n.nkids {
+        fmt_break(f, inner, k > 0);
+        doc_add(inner, fmt_lead(f, false));
+        doc_add(inner, fmt_decl(f, n.kids[k]));
+    }
+    doc_add(inner, fmt_rest_of_line(f));
+    doc_add(inner, fmt_lead(f, true));
+    f.depth -= 1;
+    doc_add(d, doc_indent(inner));
+    doc_add(d, doc_hard_closing());
+    doc_add(d, fmt_tok(f, TK.RBRACE));
+    return d;
 }
 
 fn fmt_decl(f: *Fmt, n: *Ast) *Doc {
@@ -874,12 +1200,42 @@ fn fmt_decl_inner(f: *Fmt, n: *Ast) *Doc {
                 doc_add_lit(d, " ");
                 doc_add(d, fmt_type(f, n.a));
             }
+            if n.b == null { // a required function of a trait
+                doc_add(d, fmt_tok(f, TK.SEMI));
+                return doc_group(d);
+            }
             doc_add_lit(d, " ");
             doc_add(d, fmt_block(f, n.b, FMT_BLOCK_JOINED));
             return doc_group(d);
         }
+        AK.Trait => {
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_items(f, n));
+            return doc_group(d);
+        }
+        AK.Impl => {
+            doc_add(d, fmt_tok(f, TK.IDENT));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_type(f, n.b));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_tok(f, TK.FOR));
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_type(f, n.a));
+            fmt_tparams(f, d, n.tp);
+            doc_add_lit(d, " ");
+            doc_add(d, fmt_items(f, n));
+            return doc_group(d);
+        }
         AK.Struct => {
-            doc_add(d, fmt_tok(f, TK.STRUCT));
+            fmt_align_attr(f, d, n.c);
+            if n.flags & AF_PACKED != 0 {
+                doc_add(d, fmt_tok(f, TK.IDENT));
+                doc_add_lit(d, " ");
+            }
+            if n.flags & AF_UNION != 0 { doc_add(d, fmt_tok(f, TK.IDENT)); } else { doc_add(d, fmt_tok(f, TK.STRUCT)); }
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.IDENT));
             fmt_tparams(f, d, n.tp);
@@ -890,6 +1246,7 @@ fn fmt_decl_inner(f: *Fmt, n: *Ast) *Doc {
             doc_add(d, fmt_tok(f, TK.ENUM));
             doc_add_lit(d, " ");
             doc_add(d, fmt_tok(f, TK.IDENT));
+            fmt_tparams(f, d, n.tp);
             doc_add_lit(d, " ");
             doc_add(d, fmt_list(f, n, TK.LBRACE, TK.RBRACE, true, fmt_enum_member));
         }

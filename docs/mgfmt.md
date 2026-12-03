@@ -98,11 +98,40 @@ if got < 0 {                                    // anything else
 ```
 
 `match` always has one arm per line. An arm's block follows the rule for blocks; the comma some
-people write after an arm is dropped.
+people write after an arm is dropped. Patterns are written like the expressions they look like
+(`Shape.Circle(r)`, `Some(Shape.Rect { w, h: _ })`), with a space around `is` and around the
+`if` of a guard: `Some(x) if x > 0 => { ... }`.
+
+The text of an `asm` block is treated like a block whose statements are its strings: written on
+one line, it stays on one line if it fits; otherwise every string gets a line of its own. The
+operand list in parentheses is a list like any other (see below). `align(N)` and `packed` stay in
+front of what they apply to, on the same line:
+
+```rust
+asm x86_64 (out(rax) lo, out(rdx) hi) { "rdtsc" }
+asm aarch64 (inout(reg) r, in(reg) b) {
+    "add {r}, {r}, {b}"
+    "lsl {r}, {r}, #1"
+}
+align(16) packed struct Header { tag: u8, align(4) len: u32 }
+```
+
+Tuples are lists in parentheses (`(a, b)`, `(i64, *u8)`, `let (q, r) = ...`). A closure keeps its
+parameter list on one line (`|a, b|` is never broken into a block list, so it never gets a trailing
+comma) and its body where it was written: an expression on the same line stays there, one started on
+the next line is indented, and a block body is laid out like any block, its lines starting where the
+statement's lines start (so `v.sort(|a, b| {` ends with `});` under the `v`). `fn(...) R { ... }`
+literals and local `fn` declarations are laid out like top-level functions.
+
+A trait or an impl is laid out like a block of functions: on one line if it was written on one
+line and fits (`trait Eq { fn eq(self: *Self, other: *Self) bool; }`), otherwise one function per
+line, indented, with the author's blank lines between them; an empty one is `impl Eq for Point { }`.
+Bounds are written `T: Eq + Hash`, the type test `if T: Display { ... }`, a trait object `*dyn Shape`.
 
 ### Lists
 
-Arguments, parameters, array and struct literals, struct fields and enum members are all lists, and
+Arguments, parameters, array and struct literals, struct fields, enum members and the payloads of
+enum variants (`Circle(f64)`, `Rect { w: f64, h: f64 }`), field patterns, tuples and tuple types are all lists, and
 a list has two shapes. Which one is used is decided by where the first item was written:
 
 ```rust

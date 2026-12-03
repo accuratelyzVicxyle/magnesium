@@ -4,30 +4,35 @@ Where Magnesium is going, roughly in order. Nothing here is promised or schedule
 statement of direction, and a list of good places to help. If you want to work on something,
 open an issue first so the design can be discussed.
 
-## Recently shipped (0.3.0)
+## Recently shipped
 
-An ARM64 back end, automatic vectorization (SSE2 and NEON), generics, modules with private
-names, compile-time-checked formatting, `try` and `errdefer`, several errors per compile with
-suggestions, the mglsp language server, the browser playground, the Ribbon heap, and DNS with
-`mgcurl`. The [changelog](CHANGELOG.md) has the details.
+**0.4.0:** enums with payloads and exhaustive `match` with nested patterns, `Option` and
+`Result` with `try`; tuples, destructuring and closures; traits with bounds checked at the
+definition, trait objects (`*dyn Trait`), operator overloading and derived `Eq`/`Ord`/`Hash`/
+`Display`; inline assembly for x86-64 and ARM64, unions, packed structs, explicit alignment and
+volatile accesses. **0.3.0:** the ARM64 back end, automatic vectorization, generics and modules,
+formatted output and `try`, several errors per compile, the mglsp language server, the browser
+playground and the Ribbon heap. The [changelog](CHANGELOG.md) has the details.
 
 ## Next
 
 - **ARM64 on real hardware**: run the test suite on Apple silicon and on ARM Linux machines,
   including kernels with 16 KiB and 64 KiB pages; branch relaxation, so that a single function
   may be larger than 1 MiB of code.
-- **The language server learns generics and modules**: hover, go to definition and completion
-  through `m.x` and generic instances (its parser already reads them).
+- **The language server learns the new language**: hover, go to definition and completion
+  through modules, generic instances, trait methods and closures (its parser already reads all
+  of them).
 
 ## Language
 
-- **Generics**: done (`Vec[T]`, `Map[K, V]`). Next: constraints on type parameters, inference from
-  the expected type, generic methods called with explicit type arguments.
-- **Richer error values**: `try` passes on negative codes, `false` and `null`; with tagged
-  unions, a function could return a value *or* a typed error.
-- **Modules with private names**: done (`import "x" as m;`, `priv`). Next: moving lib/std to
-  module-style imports with short names.
-- **Tagged unions** (sum types) and exhaustive `match` on them.
+- **`match` as an expression**, and `if` as an expression.
+- **Generics**: inference from the expected type, generic methods called with explicit type
+  arguments.
+- **Traits**: generic traits and associated types (`Index` for `a[i]`, `Iterator[T]` for
+  `for x in`), operators between different types (`Vec2 * f64`), format specs on `Display` values.
+- **Closures and tuples**: by-reference captures for closures that provably do not escape;
+  ordering and printing for tuples.
+- **Modules**: moving lib/std to module-style imports with short names.
 - **SIMD vector types** for the loops the automatic vectorizer must refuse (floating-point sums,
   mixed element sizes, data-dependent control flow): 16-byte values such as `f32x4` and `u8x16`,
   lane-wise operators, comparison masks and `select`, shuffles, and reductions in a stated order,
@@ -44,6 +49,8 @@ suggestions, the mglsp language server, the browser playground, the Ribbon heap,
 ## Platforms
 
 - **Calling C libraries**, for when a program needs something the standard library lacks.
+- **Inline assembly**: AVX/VEX and SVE instructions, top-level `asm`, and unwind information for
+  pushes and pops inside a block.
 - Windows is not planned.
 
 ## Tooling

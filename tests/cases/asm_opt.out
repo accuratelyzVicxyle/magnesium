@@ -1,0 +1,7 @@
+after the asm store: 7
+asm read 1, now 2
+sum of g: 60 g: 15
+nomem count: 1000
+vector sum: 2016 g: 17
+after doubling: 4032 g: 63
+exit code: 0

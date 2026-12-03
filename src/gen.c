@@ -24,7 +24,7 @@ __attribute__((weak)) int g_target_arch;
 
 // ---------------------------------------------------------------- types
 
-typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_STRUCT, TY_FN, TY_SLICE } TypeKind;
+typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_STRUCT, TY_FN, TY_SLICE, TY_TUPLE, TY_CLOSURE } TypeKind;
 
 typedef struct Type Type;
 
@@ -33,6 +33,15 @@ typedef struct {
     Type *ty;
     int64_t offset;
 } Field;
+
+// A variant of a sum type (an enum with payloads): its payload fields, with offsets from the
+// start of the whole value (see sum_layout).
+typedef struct {
+    const char *name;
+    int form; // VF_UNIT, VF_TUPLE, VF_STRUCT
+    Field *fields;
+    int nfields;
+} Variant;
 
 // The type arguments of a generic instance: parameter names and the types they stand for
 // (NULL while a call's arguments are still being matched).
@@ -49,6 +58,7 @@ typedef struct Inst {
     Loc at;
     struct Inst *parent;
     int depth;
+    const char *def_check; // trait: a generic checked at its definition (the bounds, for the note)
 } Inst;
 
 struct Type {
@@ -67,13 +77,25 @@ struct Type {
     int nfields;
     bool fields_done, fields_busy, laid_out, computing;
     bool broken; // its declaration has an error: uses of it are not reported again
+    // a sum type (an enum with payloads) is a TY_STRUCT with `sum` set: no fields, but variants;
+    // its value is a tag (tag_size bytes at offset 0, the variant's index) and a payload
+    bool sum;
+    Variant *variants;
+    int nvariants;
+    int tag_size;
     Loc loc; // where an array type was written (for diagnostics)
     int64_t size, align;
-    // TY_FN
+    // TY_FN, TY_CLOSURE (a TY_CLOSURE's `elem` is the TY_FN of the same signature);
+    // TY_TUPLE: its elements are `fields` ("0", "1", ...), laid out like a struct's
     Type *ret;
     Type **params;
     int nparams;
     Type *ptr_cache, *slice_cache;
+    // ---- trait: two kinds of TY_STRUCT without a declaration
+    struct Trait *dyn;       // `*dyn Trait`: two words, the data pointer and the vtable's address
+    bool param;              // an opaque type parameter (definition checks of generics with bounds)
+    struct Trait **pbounds;  // param: the traits it implements
+    int npbounds;
 };
 
 typedef struct {
@@ -98,6 +120,7 @@ typedef struct Var {
     int sl_ptr, sl_len;
     bool poisoned; // its `let` failed: statements that use it are skipped silently
     struct Var *next;
+    bool captured; // a closure's copy of a variable of an enclosing function (read-only)
 } Var;
 
 typedef struct DeferRec {
@@ -159,6 +182,33 @@ static TEnv *tenv;     // the type arguments in force (inside a generic instance
 static Inst *cur_inst; // the instance whose code is being checked
 #define MAX_INST_DEPTH 64
 
+// ---- trait: what the hooks in the code below call (the code is in the section "traits")
+typedef struct Trait Trait;
+static TEnv *env_with_self(TEnv *env, Type *self);
+static void check_impl_sig(Decl *g, Type *ft, Type *recv);
+static bool def_checking; // a definition check is running: nothing is registered, no vtable is made
+static Fn *def_instance(Decl *g, Type **ta, Type *recv);
+static void trait_no_field(Type *st, const char *name, Loc loc);
+static Type *dyn_type_of(TypeExpr *te);
+static void check_bounds(Decl *g, Type **ta, Loc at);
+static Fn *trait_find_method(Type *st, const char *name, Loc loc);
+static bool op_overloaded(Type *t);
+static Val gen_op_trait(int op, Val l, Val r, Loc loc);
+static Val gen_neg_trait(Val v, Loc loc);
+static Val coerce_dyn(Val v, Type *to, Loc loc, const char *what);
+static void trait_print(Val a, Loc loc);
+static void trait_check_spec(bool has_spec, Type *t, Loc at, Loc arg_loc);
+static void trait_fmt_value(int out, Val a, Loc loc);
+static bool trait_builtin(Expr *e, const char *name, Val *out);
+static void gen_static_if(Stmt *s);
+static void declare_impl_fn(Decl *d);
+static void declare_impl_generic_fn(Decl *d);
+static bool trait_decl_key(Decl *d);
+static void trait_steps(int step);
+static bool trait_method_recv(Val bv, Type *st, Expr *c, Fn **direct, Type **fty, int *callee, Val *self);
+static Fn *trait_static_fn(Type *t, const char *name, Loc loc);
+static void trait_no_method(Type *st, const char *name, Loc loc);
+
 // ---------------------------------------------------------------- modules
 //
 // Names of open files' public declarations are stored under their plain names; private
@@ -196,6 +246,11 @@ static const char *decl_key_of(Decl *d, const char *base) {
 }
 
 static Var *local_var(const char *name);
+// clos (tuples and closures, see "clos: tuples and closures" below)
+struct ClosCtx;
+static struct ClosCtx *clos_cur; // the closure whose body is being compiled, if any
+static Type *ty_infer;           // fn_ret of a closure whose result type is that of its first `return`
+static Var *clos_capture(const char *name);
 
 // Is `e` the name of a module imported with `import "..." as name;` in its file?
 static Unit *alias_unit(Expr *e) {
@@ -273,6 +328,7 @@ static Type *prim(const char *name, TypeKind k, int bits, bool sign) {
     Type *t = new_type(k);
     t->bits = bits;
     t->sign = sign;
+    t->name = t->key = name; // trait: methods of built-in types are registered as `i64.m`
     map_put(&types, name, t);
     return t;
 }
@@ -301,7 +357,9 @@ static Type *slice_of(Type *t) {
     return t->slice_cache;
 }
 
-static bool is_agg(Type *t) { return t->kind == TY_STRUCT || t->kind == TY_ARRAY || t->kind == TY_SLICE; }
+static bool is_agg(Type *t) {
+    return t->kind == TY_STRUCT || t->kind == TY_ARRAY || t->kind == TY_SLICE || t->kind == TY_TUPLE || t->kind == TY_CLOSURE;
+}
 static bool is_byte(Type *t) { return t->kind == TY_INT && t->bits == 8; }
 static bool is_ptrlike(Type *t) { return t->kind == TY_PTR || t->kind == TY_FN; }
 static int cls_of(Type *t) { return t->kind == TY_FLOAT ? CLS_XMM : CLS_GP; }
@@ -316,7 +374,13 @@ static bool type_eq(Type *a, Type *b) {
     case TY_PTR:
     case TY_SLICE: return type_eq(a->elem, b->elem);
     case TY_ARRAY: return a->len == b->len && type_eq(a->elem, b->elem);
+    case TY_TUPLE:
+        if (a->nfields != b->nfields) return false;
+        for (int i = 0; i < a->nfields; i++)
+            if (!type_eq(a->fields[i].ty, b->fields[i].ty)) return false;
+        return true;
     case TY_FN:
+    case TY_CLOSURE:
         if (a->nparams != b->nparams || !type_eq(a->ret, b->ret)) return false;
         for (int i = 0; i < a->nparams; i++)
             if (!type_eq(a->params[i], b->params[i])) return false;
@@ -346,16 +410,25 @@ static void type_str_sb(StrBuf *sb, Type *t) {
         type_str_sb(sb, t->elem);
         break;
     case TY_FN:
-        sb_puts(sb, "fn(");
+    case TY_CLOSURE:
+        sb_puts(sb, t->kind == TY_FN ? "fn(" : "|");
         for (int i = 0; i < t->nparams; i++) {
             if (i) sb_puts(sb, ", ");
             type_str_sb(sb, t->params[i]);
         }
-        sb_puts(sb, ")");
+        sb_puts(sb, t->kind == TY_FN ? ")" : "|");
         if (t->ret->kind != TY_VOID) {
             sb_puts(sb, " ");
             type_str_sb(sb, t->ret);
         }
+        break;
+    case TY_TUPLE:
+        sb_puts(sb, "(");
+        for (int i = 0; i < t->nfields; i++) {
+            if (i) sb_puts(sb, ", ");
+            type_str_sb(sb, t->fields[i].ty);
+        }
+        sb_puts(sb, ")");
         break;
     }
 }
@@ -375,14 +448,16 @@ static void type_key_sb(StrBuf *sb, Type *t) {
     case TY_SLICE: sb_puts(sb, "[]"); type_key_sb(sb, t->elem); break;
     case TY_ARRAY: sb_printf(sb, "[%lld]", (long long)t->len); type_key_sb(sb, t->elem); break;
     case TY_FN:
-        sb_puts(sb, "fn(");
+    case TY_CLOSURE:
+        sb_puts(sb, t->kind == TY_FN ? "fn(" : "|");
         for (int i = 0; i < t->nparams; i++) {
             if (i) sb_puts(sb, ",");
             type_key_sb(sb, t->params[i]);
         }
-        sb_puts(sb, ")");
+        sb_puts(sb, t->kind == TY_FN ? ")" : "|");
         type_key_sb(sb, t->ret);
         break;
+    case TY_TUPLE: sb_puts(sb, t->key); break;
     default: type_str_sb(sb, t);
     }
 }
@@ -425,6 +500,8 @@ static Type *resolve_alias(Decl *d);
 static bool const_eval(Expr *e, CV *out);
 static double int_to_fconst(Type *t, int64_t v, bool is_unsigned);
 
+static void sum_variants(Type *t);
+
 static void ensure_fields(Type *t) {
     if (t->broken) error_silent();
     if (t->fields_done) {
@@ -434,6 +511,11 @@ static void ensure_fields(Type *t) {
     }
     t->fields_done = t->fields_busy = true;
     Decl *d = t->decl;
+    if (t->sum) {
+        sum_variants(t);
+        t->fields_busy = false;
+        return;
+    }
     t->nfields = d->nparams;
     t->fields = xalloc(sizeof(Field) * (size_t)d->nparams);
     TEnv *saved_env = tenv;
@@ -454,13 +536,64 @@ static void ensure_fields(Type *t) {
     t->fields_busy = false;
 }
 
+// The variants of sum type `t`, with their payload types resolved (in t's type arguments).
+static void sum_variants(Type *t) {
+    Decl *d = t->decl;
+    t->nvariants = d->nmembers;
+    t->variants = xalloc(sizeof(Variant) * (size_t)(d->nmembers + 1));
+    TEnv *saved_env = tenv;
+    Inst *saved_inst = cur_inst;
+    tenv = t->env;
+    if (t->env) cur_inst = t->inst;
+    for (int i = 0; i < d->nmembers; i++) {
+        VariantDecl *vd = &d->variants[i];
+        Variant *v = &t->variants[i];
+        for (int j = 0; j < i; j++)
+            if (strcmp(d->variants[j].name, vd->name) == 0)
+                error_at(vd->loc, "duplicate variant `%s` in enum `%s`", vd->name, d->name);
+        if (d->member_vals[i])
+            error_at(d->member_vals[i]->loc, "a variant of an enum with payloads cannot have a value (`= ...`)");
+        if (vd->form != VF_UNIT && !vd->nfields)
+            error_at(vd->loc, "variant `%s` has an empty payload; write `%s` for a variant without one", vd->name, vd->name);
+        v->name = vd->name;
+        v->form = vd->form;
+        v->nfields = vd->nfields;
+        v->fields = xalloc(sizeof(Field) * (size_t)(vd->nfields + 1));
+        for (int k = 0; k < vd->nfields; k++) {
+            for (int j = 0; j < k; j++)
+                if (strcmp(vd->fields[j].name, vd->fields[k].name) == 0)
+                    error_at(vd->fields[k].loc, "duplicate field `%s` in variant `%s.%s`", vd->fields[k].name, d->name,
+                             vd->name);
+            v->fields[k].name = vd->fields[k].name;
+            v->fields[k].ty = resolve(vd->fields[k].tex);
+            if (v->fields[k].ty->kind == TY_VOID)
+                error_at(vd->fields[k].loc, "a payload cannot have type `void`");
+        }
+    }
+    tenv = saved_env;
+    cur_inst = saved_inst;
+}
+
 #define MAX_OBJECT 0x7fffffffLL // displacements are 32-bit, so no object may be larger
 static int64_t type_size(Type *t);
+static void sum_layout(Type *t);
+// A closure value: the code pointer, then CLOSURE_ENV_BYTES for the values it captured (see
+// "clos: tuples and closures" below), 64 bytes in all, a cache line. 56 bytes hold seven words:
+// enough for the few small values (numbers, pointers, slices, small structs) that closures
+// capture in practice; bigger state is captured through a pointer. Not enough for another
+// closure (64 bytes): a closure that calls other closures captures pointers to them. The size
+// is part of the layout and calling convention of every closure type.
+#define CLOSURE_ENV_BYTES 56
+#define CLOSURE_BYTES (8 + CLOSURE_ENV_BYTES)
+static void tuple_layout(Type *t);
+static int64_t align_value(Expr *e);
 
 static int64_t type_align(Type *t) {
     switch (t->kind) {
     case TY_ARRAY: return type_align(t->elem);
-    case TY_SLICE: return 8;
+    case TY_SLICE:
+    case TY_CLOSURE: return 8;
+    case TY_TUPLE:
     case TY_STRUCT:
         type_size(t);
         return t->align;
@@ -477,6 +610,10 @@ static int64_t type_size(Type *t) {
     case TY_PTR:
     case TY_FN: return 8;
     case TY_SLICE: return 16; // { ptr, len }
+    case TY_CLOSURE: return CLOSURE_BYTES; // { code, captured values }
+    case TY_TUPLE:
+        if (!t->laid_out) tuple_layout(t);
+        return t->size;
     case TY_ARRAY: {
         int64_t es = type_size(t->elem);
         if (es && t->len > MAX_OBJECT / es) {
@@ -490,17 +627,45 @@ static int64_t type_size(Type *t) {
         if (!t->laid_out) {
             ensure_fields(t);
             if (t->computing)
-                error_at(t->decl->loc, "struct `%s` contains itself by value (use a pointer)", t->name);
+                error_at(t->decl->loc, "%s `%s` contains itself by value (use a pointer)", t->sum ? "enum" : "struct",
+                         t->name);
             t->computing = true;
+            if (t->sum) {
+                sum_layout(t);
+                t->computing = false;
+                t->laid_out = true;
+                return t->size;
+            }
+            // C's layout; a union puts every field at 0, `packed` drops the padding, `align(N)` raises
+            // the alignment of a field or of the whole struct (docs/language.md, "Unions, packed structs")
+            Decl *sd = t->decl;
+            bool packed = sd && sd->packed, uni = sd && sd->is_union;
             int64_t off = 0, al = 1;
             for (int i = 0; i < t->nfields; i++) {
-                int64_t a = type_align(t->fields[i].ty);
-                off = (off + a - 1) / a * a;
-                t->fields[i].offset = off;
-                off += type_size(t->fields[i].ty);
+                int64_t a = packed ? 1 : type_align(t->fields[i].ty);
+                Expr *fa = sd && i < sd->nparams ? sd->params[i].align_e : NULL;
+                if (fa) {
+                    int64_t req = align_value(fa);
+                    if (!packed && req < a)
+                        error_at(fa->loc, "`align(%lld)` would lower the alignment of field `%s` below its natural %lld (a `packed` struct can do that)",
+                                 (long long)req, t->fields[i].name, (long long)a);
+                    a = req;
+                }
+                if (!uni) off = (off + a - 1) / a * a;
+                t->fields[i].offset = uni ? 0 : off;
+                int64_t fs = type_size(t->fields[i].ty);
+                if (!uni) off += fs;
+                else if (fs > off) off = fs;
                 if (a > al) al = a;
             }
-            if (off > MAX_OBJECT) error_at(t->decl->loc, "struct `%s` is too large: objects are limited to 2 GiB", t->name);
+            if (sd && sd->align_e) {
+                int64_t req = align_value(sd->align_e);
+                if (!packed && req < al)
+                    error_at(sd->align_e->loc, "`align(%lld)` is less than the natural alignment of `%s` (%lld)", (long long)req,
+                             t->name, (long long)al);
+                if (req > al) al = req;
+            }
+            if (off > MAX_OBJECT) error_at(t->decl->loc, "%s `%s` is too large: objects are limited to 2 GiB", uni ? "union" : "struct", t->name);
             t->size = (off + al - 1) / al * al;
             t->align = al;
             t->computing = false;
@@ -509,6 +674,48 @@ static int64_t type_size(Type *t) {
         return t->size;
     }
     return 0;
+}
+
+// The layout of a sum type: the tag (u8, or u16/u32 for very many variants) at offset 0; the
+// payload area after it, aligned for the most aligned payload field; each variant's payload
+// laid out there like a C struct of its fields. The C equivalent is
+// `struct { uint8_t tag; union { struct { ... } V1; ... } payload; }`.
+static void sum_layout(Type *t) {
+    int n = t->nvariants;
+    t->tag_size = n <= 256 ? 1 : n <= 65536 ? 2 : 4;
+    int64_t al = 1;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < t->variants[i].nfields; k++) {
+            int64_t a = type_align(t->variants[i].fields[k].ty);
+            if (a > al) al = a;
+        }
+    int64_t start = (t->tag_size + al - 1) / al * al, most = 0;
+    for (int i = 0; i < n; i++) {
+        Variant *v = &t->variants[i];
+        int64_t off = 0, val = 1;
+        for (int k = 0; k < v->nfields; k++) {
+            int64_t a = type_align(v->fields[k].ty);
+            off = (off + a - 1) / a * a;
+            v->fields[k].offset = start + off;
+            off += type_size(v->fields[k].ty);
+            if (off > MAX_OBJECT) error_at(t->decl->loc, "enum `%s` is too large: objects are limited to 2 GiB", t->name);
+            if (a > val) val = a;
+        }
+        off = (off + val - 1) / val * val;
+        if (off > most) most = off;
+    }
+    if (al < t->tag_size) al = t->tag_size;
+    if (start + most > MAX_OBJECT) error_at(t->decl->loc, "enum `%s` is too large: objects are limited to 2 GiB", t->name);
+    t->size = (start + most + al - 1) / al * al;
+    t->align = al;
+}
+
+// The index of the variant `name` of sum type `t`, or -1.
+static int variant_index(Type *t, const char *name) {
+    ensure_fields(t);
+    for (int i = 0; i < t->nvariants; i++)
+        if (strcmp(t->variants[i].name, name) == 0) return i;
+    return -1;
 }
 
 static int find_field(Type *st, const char *name) {
@@ -526,6 +733,17 @@ struct CV {
     int64_t i;
     double f;
 };
+
+static bool layout_builtin(Expr *e, int64_t *out);
+
+// The N of `align(N)`: a compile-time power of two from 1 to 4096.
+static int64_t align_value(Expr *e) {
+    CV cv;
+    if (!const_eval(e, &cv) || cv.kind != 0) error_at(e->loc, "`align(...)` needs a compile-time integer");
+    if (cv.i < 1 || cv.i > 4096 || (cv.i & (cv.i - 1)))
+        error_at(e->loc, "an alignment must be a power of two from 1 to 4096, not %lld", (long long)cv.i);
+    return cv.i;
+}
 
 static void check_fits(Loc loc, Type *t, uint64_t mag, bool neg) {
     bool ok;
@@ -570,6 +788,12 @@ static bool const_eval(Expr *e, CV *out) {
         Type *t = resolve(e->tex);
         if (t->kind == TY_VOID) error_at(e->loc, "`void` has no size");
         *out = (CV){0, type_size(t), 0};
+        return true;
+    }
+    case E_CALL: { // alignof(T), offsetof(T, f)
+        int64_t v;
+        if (!layout_builtin(e, &v)) return false;
+        *out = (CV){0, v, 0};
         return true;
     }
     case E_IDENT:
@@ -698,8 +922,10 @@ static int64_t const_int(Expr *e, const char *what) {
 // Is `e` usable as the body of a `const`? (No calls, no variables.)
 static bool is_const_expr(Expr *e) {
     bool bc;
+    int64_t lv;
     switch (e->kind) {
     case E_INT: case E_FLOAT: case E_STR: case E_BOOL: case E_NULL: case E_SIZEOF: return true;
+    case E_CALL: return layout_builtin(e, &lv);
     case E_IDENT:
         return lookup(&consts, e->str, e->loc) || lookup(&fns, e->str, e->loc) || builtin_const(e->str, &bc);
     case E_FIELD: {
@@ -713,6 +939,7 @@ static bool is_const_expr(Expr *e) {
     case E_BINARY: return is_const_expr(e->a) && is_const_expr(e->b);
     case E_STRUCT_LIT:
     case E_ARRAY_LIT:
+    case E_TUPLE:
         for (int i = 0; i < e->nargs; i++)
             if (!is_const_expr(e->args[i])) return false;
         return true;
@@ -770,6 +997,7 @@ static TEnv *make_env(Decl *g, Type **ta) {
 
 // Generic struct `g` with type arguments `ta`: one type per distinct list of arguments.
 static Type *instantiate_struct(Decl *g, Type **ta, Loc at) {
+    if (g->tbounds) check_bounds(g, ta, at); // trait
     if (!g->insts) g->insts = xalloc(sizeof(Map));
     const char *k = targs_key(ta, g->ntparams);
     Type *t = map_get(g->insts, k);
@@ -782,6 +1010,7 @@ static Type *instantiate_struct(Decl *g, Type **ta, Loc at) {
     t->inst = new_inst(t->name, at);
     t->key = sfmt("%s%s", g->key, k);
     t->decl = g;
+    t->sum = g->kind == D_ENUM;
     t->env = make_env(g, ta);
     map_put(g->insts, k, t);
     PUSH(all_structs, nall_structs, t);
@@ -809,8 +1038,9 @@ static Decl *generic_type_decl(TypeExpr *te) {
 }
 
 static Type *resolve_generic(Decl *g, Type **ta, Loc at) {
-    if (g->kind == D_STRUCT) return instantiate_struct(g, ta, at);
+    if (g->kind == D_STRUCT || g->kind == D_ENUM) return instantiate_struct(g, ta, at);
     if (g->evaluating) error_at(g->loc, "type alias `%s` is defined in terms of itself", g->name); // a generic alias
+    if (g->tbounds) check_bounds(g, ta, at); // trait
     g->evaluating++;
     TEnv *saved_env = tenv;
     tenv = make_env(g, ta);
@@ -819,6 +1049,8 @@ static Type *resolve_generic(Decl *g, Type **ta, Loc at) {
     g->evaluating--;
     return t;
 }
+
+static Type *resolve_clos_type(TypeExpr *te);
 
 static Type *resolve(TypeExpr *te) {
     switch (te->kind) {
@@ -883,6 +1115,9 @@ static Type *resolve(TypeExpr *te) {
         t->ret = te->ret ? resolve(te->ret) : ty_void;
         return t;
     }
+    case TE_TUPLE:
+    case TE_CLOSURE: return resolve_clos_type(te);
+    case TE_DYN: return dyn_type_of(te); // trait: `*dyn Trait`
     }
     return NULL;
 }
@@ -902,6 +1137,7 @@ int add_sym(const char *name, int sect, int64_t size, int64_t align, const uint8
 // The read-only symbol holding a string literal; identical literals share one copy.
 static int str_sym(const char *str, int len) {
     static Map pool;
+    if (def_checking) return add_sym(NULL, SEC_RODATA, len + 1, 1, (const uint8_t *)str); // trait: IR that is dropped
     StrBuf key = {0};
     sb_printf(&key, "%d:", len);
     for (int i = 0; i < len; i++) sb_printf(&key, "%02x", (unsigned char)str[i]);
@@ -922,6 +1158,9 @@ static int new_vreg(int cls) {
 }
 
 static int new_slot(int64_t size, int64_t align) {
+    if (align > 16) // (frames keep the stack pointer 16-byte aligned, no more)
+        error_at(cur_loc, "a value aligned to %lld bytes cannot be on the stack, which is aligned to 16; make it a global "
+                          "or allocate it", (long long)align);
     Slot s = {size ? size : 1, align < 1 ? 1 : align, 0};
     PUSH(F->slots, F->nslots, s);
     return F->nslots - 1;
@@ -1174,7 +1413,7 @@ static Var *local_var(const char *name) {
                 if (v->poisoned) error_silent();
                 return v;
             }
-    return NULL;
+    return clos_cur ? clos_capture(name) : NULL; // a variable of an enclosing function: captured
 }
 
 // Was the declaration that `name` (written at `loc`) refers to abandoned after an error?
@@ -1254,7 +1493,8 @@ static void suggest_map(Suggest *sg, Map *m, const char *prefix) {
 }
 
 static const char *const builtin_fns[] = {"print", "println", "printf", "printfln", "eprintf", "eprintfln",
-                                          "format", "syscall", "sqrt", "mem_copy", "mem_fill", "assert"};
+                                          "format", "syscall", "sqrt", "mem_copy", "mem_fill", "assert",
+                                          "alignof", "offsetof", "volatile_load", "volatile_store"};
 static const char *const builtin_consts[] = {"OS_MACOS", "OS_LINUX", "ARCH_X86_64", "ARCH_AARCH64"};
 
 static void suggest_help(Suggest *sg) {
@@ -1303,6 +1543,7 @@ NORETURN static void unknown_member(Loc loc, Type *st, const char *tkey, const c
     sg_unit = NULL;
     if (st && st->kind == TY_STRUCT) {
         for (int i = 0; i < st->nfields; i++) suggest_try(&sg, st->fields[i].name, NULL);
+        for (int i = 0; i < st->nvariants; i++) suggest_try(&sg, st->variants[i].name, NULL);
         suggest_map(&sg, &fns, sfmt("%s.", st->key));
         if (st->env) suggest_map(&sg, &gmethods, sfmt("%s.", st->decl->key));
     }
@@ -1353,6 +1594,8 @@ static Decl *const_named(Expr *e) {
 static Decl *enum_named(Expr *e) {
     if (e->kind == E_IDENT) return lookup(&enum_decls, e->str, e->loc);
     if (e->kind != E_FIELD || !alias_unit(e->a)) return NULL;
+    Unit *u = alias_unit(e->a);
+    if (!map_get(&u->exports, e->str) && map_get(&u->exports, sfmt("%s[]", e->str))) return NULL; // m.Option
     Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
     return d->kind == D_ENUM || d->kind == D_ALIAS ? map_get(&enum_decls, d->key) : NULL;
 }
@@ -1436,6 +1679,42 @@ static Val gen_slice(Expr *e);
 static Expr *addr_of_index; // the `a[i]` whose address is being taken by the enclosing `&`
 static void gen_stmt(Stmt *s);
 static void gen_branch(Expr *e, int bt, int bf);
+static void gen_block(Stmt *b);
+static bool gen_variant(Expr *e, Type *hint, Val *out);
+static void gen_is_branch(Expr *e, int bt, int bf);
+static bool const_variant(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off);
+static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off);
+static void put_le(uint8_t *p, uint64_t v, int n);
+static bool sum_prefix(Expr *p, Type **t, Decl **g);
+NORETURN static void no_variant(Type *t, const char *name, Loc loc);
+static bool is_bind_ok; // an `is` here may bind names (the condition of `if` or `while`, through `&&`)
+// clos
+static Val gen_tuple(Expr *e, Type *hint);
+static Val gen_closure(Expr *e, Type *hint);
+static Place tuple_elem_place(Expr *e, Type *st, Mem m, bool mut);
+static bool is_digits(const char *s);
+static bool clos_coerce(Val v, Type *to, Val *out);
+static void clos_null_cmp(int tok, Val *l, Val *r, Loc loc);
+static Val tuple_compare(int op, Val l, Val r, Loc loc);
+static void tuple_cmp_branch(int op, Val l, Val r, int bt, int bf, Loc loc);
+static bool clos_special_call(Expr *e, Val *out);
+static Val call_closure(Expr *e, Expr *c, Val cv);
+static Type *clos_partial_hint(TypeExpr *te, TEnv *env);
+static void clos_check_self_value(Expr *e);
+static void clos_check_addr(Expr *x);
+static void clos_check_assign(Expr *t);
+static void clos_check_try(Expr *e);
+static void clos_return_infer(Stmt *s);
+static void gen_let_tuple(Stmt *s);
+static void poison_tuple_pat(Expr *p, bool mut);
+static void bind_for_tuple(Stmt *s, Var *xv);
+static void gen_assign_tuple(Stmt *s);
+static bool clos_const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off);
+static Fn *const_fn(Expr *e);
+static void scan_nonneg(Stmt *s);
+static void scan_stmt(Stmt *s);
+static Map nonneg;
+static bool is_clos_fn(int id);
 
 static bool ptr_compatible(Type *from, Type *to) {
     if (from->kind != TY_PTR || to->kind != TY_PTR) return false;
@@ -1464,6 +1743,8 @@ static Val make_slice(Type *st, Val ptr, Val len) {
 
 static Val coerce(Val v, Type *to, Loc loc, const char *what) {
     if (type_eq(v.ty, to)) return v;
+    if (to->kind == TY_CLOSURE && clos_coerce(v, to, &v)) return v; // `fn` -> closure
+    if (to->dyn) return coerce_dyn(v, to, loc, what); // trait: *T -> *dyn Trait
     if (ptr_compatible(v.ty, to)) {
         v.ty = to;
         return v;
@@ -1480,6 +1761,8 @@ static Val coerce(Val v, Type *to, Loc loc, const char *what) {
         note = " (use `.ptr` to get the pointer of a slice)";
     else if (to->kind == TY_ARRAY && from->kind == TY_SLICE)
         note = " (a slice does not convert to an array)";
+    else if (to->kind == TY_FN && from->kind == TY_CLOSURE)
+        note = " (a closure does not convert to a plain `fn`: it may carry captured values)";
     error_at(loc, "type mismatch in %s: expected `%s`, found `%s`%s", what, type_str(to), type_str(from), note);
 }
 
@@ -2012,6 +2295,7 @@ static bool eval_fcc(int cc, double x, double y) {
 
 // Type-check a comparison and reduce it to (cc, l, r). Returns true for floats.
 static bool prep_cmp(int tok, Val *l, Val *r, int *cc, Loc loc) {
+    if (l->ty->kind == TY_CLOSURE || r->ty->kind == TY_CLOSURE) clos_null_cmp(tok, l, r, loc); // f == null
     if (is_agg(l->ty) || is_agg(r->ty) || l->ty->kind == TY_VOID || r->ty->kind == TY_VOID)
         error_at(loc, "operator `%s` cannot be applied to `%s` and `%s`", op_str(tok), type_str(l->ty), type_str(r->ty));
     if (is_ptrlike(l->ty) && ptr_compatible(r->ty, l->ty)) *r = coerce(*r, l->ty, loc, "comparison");
@@ -2042,8 +2326,10 @@ static bool prep_cmp(int tok, Val *l, Val *r, int *cc, Loc loc) {
 
 static Val gen_binop(int op, Val l, Val r, Loc loc) {
     bool is_cmp = op >= T_EQ && op <= T_GE;
+    if (op_overloaded(l.ty) || op_overloaded(r.ty)) return gen_op_trait(op, l, r, loc); // trait: Eq, Ord, Add, ...
 
     if (is_cmp) {
+        if (l.ty->kind == TY_TUPLE || r.ty->kind == TY_TUPLE) return tuple_compare(op, l, r, loc); // elementwise
         int cc;
         bool is_float = prep_cmp(op, &l, &r, &cc, loc);
         int d;
@@ -2145,8 +2431,24 @@ static void binary_operands(Expr *e, Type *hint, Val *l, Val *r) {
     }
 }
 
+static void gen_branch_inner(Expr *e, int bt, int bf);
+
 // Compile a condition as control flow: jump to `bt` when true, `bf` when false.
 static void gen_branch(Expr *e, int bt, int bf) {
+    if (e->kind == E_IS) {
+        gen_is_branch(e, bt, bf);
+        return;
+    }
+    if (!is_bind_ok || (e->kind == E_BINARY && e->op == T_ANDAND)) {
+        gen_branch_inner(e, bt, bf);
+        return;
+    }
+    is_bind_ok = false; // `x is P` binds names only through `&&`
+    gen_branch_inner(e, bt, bf);
+    is_bind_ok = true;
+}
+
+static void gen_branch_inner(Expr *e, int bt, int bf) {
     if (e->kind == E_UNARY && e->op == T_BANG) {
         gen_branch(e->a, bf, bt);
         return;
@@ -2163,6 +2465,17 @@ static void gen_branch(Expr *e, int bt, int bf) {
         Val l, r;
         int cc;
         binary_operands(e, NULL, &l, &r);
+        if (op_overloaded(l.ty) || op_overloaded(r.ty)) { // trait: Eq, Ord
+            Val c = gen_op_trait(e->op, l, r, e->loc);
+            if (c.k == VK_IMM) jump(c.imm ? bt : bf);
+            else INS(.op = OP_BR, .cc = CC_NE, .a = val_reg(c), .b_imm = true, .imm = 0, .t1 = bt, .t2 = bf);
+            terminated = true;
+            return;
+        }
+        if (l.ty->kind == TY_TUPLE || r.ty->kind == TY_TUPLE) { // elementwise
+            tuple_cmp_branch(e->op, l, r, bt, bf, e->loc);
+            return;
+        }
         if (prep_cmp(e->op, &l, &r, &cc, e->loc)) {
             if (l.k == VK_FIMM && r.k == VK_FIMM) {
                 jump(eval_fcc(cc, l.fimm, r.fimm) ? bt : bf);
@@ -2251,6 +2564,8 @@ static Fn failed_inst; // marks an instance whose signature had an error
 // Generic function (or method) `g` with all its type arguments `ta`; `recv` is the struct
 // instance for a method of a generic struct. One function per distinct list of arguments.
 static Fn *instantiate_fn(Decl *g, Type **ta, Type *recv, Loc at) {
+    if (g->tbounds) check_bounds(g, ta, at); // trait
+    if (def_checking) return def_instance(g, ta, recv); // trait: only the signature during a definition check
     if (!g->insts) g->insts = xalloc(sizeof(Map));
     const char *k = targs_key(ta, g->ntparams);
     Fn *f = map_get(g->insts, k);
@@ -2265,8 +2580,10 @@ static Fn *instantiate_fn(Decl *g, Type **ta, Type *recv, Loc at) {
     TEnv *saved = tenv;
     Inst *saved_inst = cur_inst;
     tenv = make_env(g, ta);
+    if (g->owner) tenv = env_with_self(tenv, recv); // trait: `Self` in a method of an impl of a generic type
     cur_inst = in;
     Type *ft = fn_signature(g);
+    if (g->owner) check_impl_sig(g, ft, recv); // trait: as the trait declares it
     f = xalloc(sizeof *f);
     *f = (Fn){name, ft, g, nfn_list, tenv, in};
     tenv = saved;
@@ -2286,8 +2603,8 @@ static Fn *find_method(Type *st, const char *name, Loc loc, Decl **tmpl) {
         check_access(f->d, sfmt("method `%s.%s`", st->name, name), loc);
         return f;
     }
-    Decl *g = map_get(&gmethods, sfmt("%s.%s", st->env ? st->decl->key : st->key, name));
-    if (!g) return NULL;
+    Decl *g = st->dyn || st->param ? NULL : map_get(&gmethods, sfmt("%s.%s", st->env ? st->decl->key : st->key, name));
+    if (!g) return trait_find_method(st, name, loc); // trait: defaults and derived methods of impls
     check_access(g, sfmt("method `%s.%s`", st->name, name), loc);
     if (map_get(&poisoned, g->key)) error_silent();
     if (g->ntparams > g->nrecv_tparams) {
@@ -2312,9 +2629,12 @@ static bool mentions_unbound(TypeExpr *te, TEnv *env) {
     case TE_SLICE:
     case TE_ARRAY: return mentions_unbound(te->elem, env);
     case TE_FN:
+    case TE_CLOSURE:
+    case TE_TUPLE:
         for (int i = 0; i < te->nparams; i++)
             if (mentions_unbound(te->params[i], env)) return true;
         return mentions_unbound(te->ret, env);
+    case TE_DYN: return false; // trait
     }
     return false;
 }
@@ -2361,10 +2681,16 @@ static void unify(TypeExpr *te, Type *t, TEnv *env) {
         if (t->kind == TY_ARRAY) unify(te->elem, t->elem, env);
         return;
     case TE_FN:
-        if (t->kind != TY_FN || t->nparams != te->nparams) return;
+    case TE_CLOSURE: // (a closure parameter also takes a plain function)
+        if ((t->kind != TY_FN && !(te->kind == TE_CLOSURE && t->kind == TY_CLOSURE)) || t->nparams != te->nparams) return;
         for (int i = 0; i < te->nparams; i++) unify(te->params[i], t->params[i], env);
         if (te->ret) unify(te->ret, t->ret, env);
         return;
+    case TE_TUPLE:
+        if (t->kind != TY_TUPLE || t->nfields != te->nparams) return;
+        for (int i = 0; i < te->nparams; i++) unify(te->params[i], t->fields[i].ty, env);
+        return;
+    case TE_DYN: return; // trait
     }
 }
 
@@ -2382,7 +2708,7 @@ static Fn *infer_call(Expr *e, Decl *g, Type **ta, Type *recv, int has_self, int
         error_at(e->loc, "wrong number of arguments: expected %d, found %d", g->nparams - has_self, n);
     Val *vals = xalloc(sizeof(Val) * (size_t)(n + 1));
     bool *done = xalloc((size_t)n + 1), *evaluated = xalloc((size_t)n + 1);
-    for (int pass = 0; pass < 2; pass++)
+    for (int pass = 0; pass < 3; pass++) // (pass 2: closure literals that waited for the literals)
         for (int i = 0; i < n; i++) {
             if (evaluated[i]) continue;
             Expr *ax = e->args[i];
@@ -2390,6 +2716,8 @@ static Fn *infer_call(Expr *e, Decl *g, Type **ta, Type *recv, int has_self, int
             bool open = mentions_unbound(pte, &env);
             if (pass == 0 && open && (ax->kind == E_NULL || is_literalish(ax, 0))) continue;
             Type *pt = open ? NULL : resolve_in(pte, &env);
+            // clos: a closure literal gets its parameter types as soon as they are known
+            if (open && ax->kind == E_CLOSURE && !(pt = clos_partial_hint(pte, &env)) && pass < 2) continue;
             vals[i] = gen_expr(ax, pt);
             evaluated[i] = true;
             if (open) {
@@ -2445,14 +2773,17 @@ static Decl *generic_struct_method(Expr *c) {
     Decl *sd;
     if (c->a->kind == E_IDENT) sd = lookup(&generics, sfmt("%s[]", c->a->str), c->a->loc);
     else sd = map_get(&alias_unit(c->a->a)->exports, sfmt("%s[]", c->a->str));
-    if (!sd || sd->kind != D_STRUCT) return NULL;
+    if (!sd || (sd->kind != D_STRUCT && sd->kind != D_ENUM)) return NULL;
     Decl *g = map_get(&gmethods, sfmt("%s.%s", sd->key, c->str));
     if (!g) {
         Suggest sg = {c->str, NULL, 99};
         sg_unit = NULL;
         suggest_map(&sg, &gmethods, sfmt("%s.", sd->key));
+        if (sd->kind == D_ENUM)
+            for (int i = 0; i < sd->nmembers; i++) suggest_try(&sg, sd->members[i], NULL);
         suggest_help(&sg);
-        error_at(c->loc, "generic struct `%s` has no function `%s`", sd->name, c->str);
+        error_at(c->loc, "generic %s `%s` has no %s `%s`", sd->kind == D_ENUM ? "enum" : "struct", sd->name,
+                 sd->kind == D_ENUM ? "variant or function" : "function", c->str);
     }
     check_access(g, sfmt("method `%s.%s`", sd->name, c->str), c->loc);
     if (map_get(&poisoned, g->key)) error_silent();
@@ -2556,6 +2887,8 @@ static void print_val(Val a, Loc loc) {
     } else if (t->kind == TY_SLICE) {
         error_at(loc, "cannot print a value of type `%s` (only `[]u8` prints as text; print the elements in a loop)",
                  type_str(t));
+    } else if (t->kind == TY_STRUCT) {
+        trait_print(a, loc); // trait: Display (or the error)
     } else error_at(loc, "cannot print a value of type `%s`", type_str(t));
 }
 
@@ -2565,6 +2898,33 @@ static Val gen_format(Expr *e, const char *name, int kind);
 // Compiler-provided functions. Returns false if `name` is not one of them.
 static bool gen_builtin(Expr *e, const char *name, Val *out) {
     *out = v_void();
+    int64_t lv;
+    if (layout_builtin(e, &lv)) { // alignof, offsetof
+        *out = v_imm(ty_i64, lv);
+        return true;
+    }
+    if (strcmp(name, "volatile_load") == 0 || strcmp(name, "volatile_store") == 0) {
+        bool load = name[9] == 'l';
+        if (e->nargs != (load ? 1 : 2))
+            error_at(e->loc, load ? "`volatile_load` takes one argument, the pointer" : "`volatile_store` takes two arguments, the pointer and the value");
+        Val p = gen_expr(e->args[0], NULL);
+        if (p.ty->kind != TY_PTR) error_at(e->args[0]->loc, "`%s` needs a pointer, found `%s`", name, type_str(p.ty));
+        Type *t = p.ty->elem;
+        if (t->kind != TY_INT && t->kind != TY_BOOL && t->kind != TY_FLOAT && !is_ptrlike(t))
+            error_at(e->args[0]->loc, "volatile accesses are for integers, bools, floats and pointers, not `%s`", type_str(t));
+        Mem m = NOMEM;
+        m.base = val_reg(p);
+        if (load) {
+            int r = new_vreg(cls_of(t));
+            INS(.op = OP_LOADV, .dst = r, .m = m, .size = (uint8_t)type_size(t), .sign = tsign(t));
+            *out = v_reg(t, r);
+        } else {
+            Val v = coerce(gen_expr(e->args[1], t), t, e->args[1]->loc, "volatile_store");
+            if (v.k == VK_IMM && fits32(v.imm)) INS(.op = OP_STOREV, .m = m, .b_imm = true, .imm = v.imm, .size = (uint8_t)type_size(t));
+            else INS(.op = OP_STOREV, .m = m, .a = val_reg(v), .size = (uint8_t)type_size(t));
+        }
+        return true;
+    }
     if (strcmp(name, "syscall") == 0) {
         if (e->nargs < 1 || e->nargs > 7) error_at(e->loc, "`syscall` takes a number and up to 6 arguments");
         int *args = xalloc(sizeof(int) * (size_t)e->nargs);
@@ -2622,6 +2982,7 @@ static bool gen_builtin(Expr *e, const char *name, Val *out) {
         start_block(ok);
         return true;
     }
+    if (name[0] == '#') return trait_builtin(e, name, out); // trait: used by methods the compiler writes
     return false;
 }
 
@@ -2639,6 +3000,8 @@ static Val gen_call(Expr *e) {
     Mem self_m = NOMEM;
     Type *nt;
     Decl *g;
+    Val sr;
+    if (clos_special_call(e, &sr)) return sr; // a local function calling itself; `t.0(x)`
 
     if (c->kind == E_IDENT && !find_var(c->str, c->loc) && !lookup(&consts, c->str, c->loc)) {
         direct = lookup(&fns, c->str, c->loc);
@@ -2658,6 +3021,7 @@ static Val gen_call(Expr *e) {
         else if (d->kind == D_FN) direct = map_get(&fns, d->key);
         else {
             Val cv = gen_expr(c, NULL); // a variable or constant holding a function
+            if (cv.ty->kind == TY_CLOSURE) return call_closure(e, c, cv);
             if (cv.ty->kind != TY_FN) error_at(c->loc, "cannot call a value of type `%s`", type_str(cv.ty));
             fty = cv.ty;
             callee = val_reg(stable(cv));
@@ -2667,6 +3031,7 @@ static Val gen_call(Expr *e) {
         if (!direct && !tmpl) {
             const char *tk = type_key_of(nt, c->a);
             direct = tk && nt->kind != TY_STRUCT ? map_get(&fns, sfmt("%s.%s", tk, c->str)) : NULL;
+            if (!direct) direct = trait_static_fn(nt, c->str, c->loc); // trait: built-in types' trait functions
             if (!direct) {
                 const char *written = c->a->kind == E_IDENT ? c->a->str : type_str(nt);
                 unknown_member(c->loc, nt, tk, c->str, sfmt("type `%s` has no function `%s`", written, c->str));
@@ -2682,6 +3047,10 @@ static Val gen_call(Expr *e) {
     } else if (c->kind == E_FIELD) {
         Val bv = gen_expr(c->a, NULL);
         Type *st = bv.ty->kind == TY_PTR ? bv.ty->elem : bv.ty;
+        if (trait_method_recv(bv, st, c, &direct, &fty, &callee, &self)) { // trait: built-in types, `*dyn`
+            has_self = 1;
+            goto args;
+        }
         if (st->kind != TY_STRUCT) error_at(c->loc, "type `%s` has no method `%s`", type_str(bv.ty), c->str);
         Mem sm = NOMEM;
         if (bv.ty->kind == TY_PTR) sm.base = val_reg(bv);
@@ -2690,13 +3059,17 @@ static Val gen_call(Expr *e) {
         if (fi >= 0) { // function pointer stored in a field
             sm.disp += (int32_t)st->fields[fi].offset;
             Val fv = place_val((Place){.ty = st->fields[fi].ty, .m = sm, .mut = true}, c->loc);
+            if (fv.ty->kind == TY_CLOSURE) return call_closure(e, c, fv);
             if (fv.ty->kind != TY_FN) error_at(c->loc, "field `%s` is not a function", c->str);
             fty = fv.ty;
             callee = fv.reg;
         } else {
             direct = find_method(st, c->str, c->loc, &tmpl);
+            if (!direct && !tmpl) trait_no_method(st, c->str, c->loc); // trait: a function of a trait it does not implement
             if (!direct && !tmpl)
-                unknown_member(c->loc, st, NULL, c->str, sfmt("struct `%s` has no field or method `%s`", st->name, c->str));
+                unknown_member(c->loc, st, NULL, c->str,
+                               st->sum ? sfmt("enum `%s` has no method `%s`", st->name, c->str)
+                                       : sfmt("struct `%s` has no field or method `%s`", st->name, c->str));
             if (tmpl) { // v.m(...) with type parameters of m's own: the receiver is checked below
                 recv = st->env ? st : NULL;
                 targs = xalloc(sizeof(Type *) * (size_t)tmpl->ntparams);
@@ -2714,11 +3087,13 @@ static Val gen_call(Expr *e) {
         }
     } else {
         Val cv = gen_expr(c, NULL);
+        if (cv.ty->kind == TY_CLOSURE) return call_closure(e, c, cv);
         if (cv.ty->kind != TY_FN) error_at(c->loc, "cannot call a value of type `%s`", type_str(cv.ty));
         fty = cv.ty;
         callee = val_reg(stable(cv));
     }
 
+args:; // trait
     int *pre = NULL; // a generic call: the arguments, evaluated while inferring
     if (tmpl) {
         if (!targs) targs = xalloc(sizeof(Type *) * (size_t)tmpl->ntparams);
@@ -2971,9 +3346,16 @@ static int fmt_class(Type *t) {
 static void check_spec(FmtPiece *p, Type *t, Expr *s, Loc arg_loc) {
     int k = fmt_class(t);
     Loc at = str_loc(s, p->off);
+    if (t->kind == TY_STRUCT) { // trait: Display (or the error)
+        trait_check_spec(p->has_spec, t, at, arg_loc);
+        return;
+    }
     if (k == FA_BAD) {
         if (t->kind == TY_SLICE)
             error_at(arg_loc, "cannot format a value of type `%s` (only `[]u8` formats as text; format the elements in a loop)",
+                     type_str(t));
+        if (t->kind == TY_STRUCT && t->sum)
+            error_at(arg_loc, "cannot format a value of type `%s` (an enum with payloads: `match` on it and format the payload)",
                      type_str(t));
         error_at(arg_loc, "cannot format a value of type `%s`", type_str(t));
     }
@@ -3039,6 +3421,10 @@ static int new_fmtout(const char *sink, Loc loc, Mem *slot_out) {
 
 // One value through the runtime: rt_fmt_int and friends.
 static void fmt_value(int out, Val a, FmtPiece *p, Loc loc) {
+    if (a.ty->kind == TY_STRUCT) { // trait: Display
+        trait_fmt_value(out, a, loc);
+        return;
+    }
     int k = fmt_class(a.ty);
     int64_t spec = pack_spec(p, k);
     int sp = val_reg(v_imm(ty_i64, spec));
@@ -3242,7 +3628,10 @@ static Type *struct_lit_type(Expr *e, Type *hint) {
             error_at(e->loc, "generic struct `%s` needs type arguments: `%s[...] { ... }`", e->str, e->str);
         st = hint;
     }
-    if (st->kind != TY_STRUCT) error_at(e->loc, "`%s` is not a struct type", e->str);
+    if (st->kind != TY_STRUCT || st->dyn || st->param) error_at(e->loc, "`%s` is not a struct type", e->str); // trait
+    if (st->sum)
+        error_at(e->loc, "`%s` is an enum with payloads, not a struct: construct a variant, `%s.Variant(...)` or `%s.Variant { ... }`",
+                 type_str(st), e->str, e->str);
     return st;
 }
 
@@ -3267,6 +3656,7 @@ static Val gen_expr(Expr *e, Type *hint) {
         return int_literal(e->loc, hint, (uint64_t)type_size(ty), false, false);
     }
     case E_IDENT: {
+        if (clos_cur) clos_check_self_value(e);
         Var *v = find_var(e->str, e->loc);
         if (v) {
             Val r = place_val((Place){.ty = v->ty, .is_reg = v->in_reg, .reg = v->reg, .m = v->m, .mut = v->mut}, e->loc);
@@ -3290,6 +3680,7 @@ static Val gen_expr(Expr *e, Type *hint) {
         case T_MINUS: {
             if (e->a->kind == E_INT) return int_literal(e->loc, hint, e->a->ival, true, false);
             Val v = gen_expr(e->a, hint);
+            if (op_overloaded(v.ty)) return gen_neg_trait(v, e->loc); // trait: Neg
             if (v.ty->kind == TY_INT) {
                 if (v.k == VK_IMM) return v_imm(v.ty, (int64_t)(0 - (uint64_t)v.imm));
                 int d = new_vreg(CLS_GP);
@@ -3328,6 +3719,7 @@ static Val gen_expr(Expr *e, Type *hint) {
                 Val fv = gen_expr(e->a, NULL); // &mod.f, &f[T]: a function's address
                 if (fv.ty->kind == TY_FN && (e->a->kind == E_INDEX || !qual_var(e->a))) return fv;
             }
+            if (clos_cur) clos_check_addr(e->a); // not the address of a closure's copy
             if (e->a->kind == E_INDEX) addr_of_index = e->a; // `&a[i]` may point one past the end
             Place p = gen_place(e->a);
             if (p.is_reg) fatal("internal error: address of a register variable");
@@ -3337,7 +3729,28 @@ static Val gen_expr(Expr *e, Type *hint) {
         }
     case E_BINARY: return gen_binary(e, hint);
     case E_TRY: return gen_try(e, hint);
-    case E_CALL: return gen_call(e);
+    case E_CALL: {
+        Val vv;
+        if (e->a->kind == E_FIELD && gen_variant(e, hint, &vv)) return vv; // E.V(...)
+        return gen_call(e);
+    }
+    case E_IS: { // a plain bool (it binds no names here)
+        int t = new_vreg(CLS_GP), bt = new_block(), bf = new_block(), bend = new_block();
+        bool saved = is_bind_ok;
+        is_bind_ok = false;
+        gen_is_branch(e, bt, bf);
+        is_bind_ok = saved;
+        start_block(bt);
+        INS(.op = OP_IMM, .dst = t, .imm = 1);
+        jump(bend);
+        start_block(bf);
+        INS(.op = OP_IMM, .dst = t, .imm = 0);
+        start_block(bend);
+        Val v = v_reg(ty_bool, t);
+        v.is_var = true;
+        return v;
+    }
+    case E_PATFIELDS: error_at(e->loc, "a field pattern `V { ... }` can only match a value of an enum with payloads");
     case E_FIELD: {
         if (alias_unit(e->a)) { // mod.name
             Decl *d = qual_decl(e->a->str, e->str, false, e->loc);
@@ -3358,11 +3771,14 @@ static Val gen_expr(Expr *e, Type *hint) {
             (e->a->kind == E_FIELD && alias_unit(e->a->a))) {
             int64_t *ev = enum_member(e);
             if (ev) return v_imm(ty_i32, *ev);
+            Val vv;
+            if (gen_variant(e, hint, &vv)) return vv; // E.V
             nt = type_named_by(e->a);
         }
         if (nt) {
             Decl *tmpl;
-            Fn *f = nt->kind == TY_STRUCT ? find_method(nt, e->str, e->loc, &tmpl) : NULL; // Type.function as a value
+            Fn *f = nt->kind == TY_STRUCT ? find_method(nt, e->str, e->loc, &tmpl)
+                                          : trait_static_fn(nt, e->str, e->loc); // Type.function as a value (trait: `i64.less`)
             if (f) return fn_value(f);
             if (nt->kind == TY_STRUCT && tmpl)
                 error_at(e->loc, "generic method `%s.%s` cannot be used as a value", nt->name, e->str);
@@ -3396,15 +3812,33 @@ static Val gen_expr(Expr *e, Type *hint) {
         return gen_cast(v, to, e->loc);
     }
     case E_STRUCT_LIT: {
+        Val vv;
+        if (gen_variant(e, hint, &vv)) return vv; // E.V { ... }
+        if (e->a || (e->tex && e->tex->mod && !alias_named(e->tex->mod, e->tex->loc))) {
+            Type *pt = NULL;
+            Decl *pg = NULL;
+            Expr *p = e->a;
+            if (!p) {
+                p = xalloc(sizeof *p);
+                p->kind = E_IDENT, p->loc = e->tex->loc, p->str = e->tex->mod;
+            }
+            if (sum_prefix(p, &pt, &pg)) {
+                if (pt) no_variant(pt, e->a ? e->str : e->tex->name, e->loc);
+                error_at(e->loc, "enum `%s` has no variant `%s`", pg->name, e->a ? e->str : e->tex->name);
+            }
+            if (e->a) error_at(e->loc, "expected a struct type or an enum variant before `{`");
+        }
         Type *st = struct_lit_type(e, hint);
         Mem tmp = NOMEM;
         tmp.slot = new_slot(type_size(st), type_align(st));
-        if (e->nargs < st->nfields) emit_memzero(tmp, st);
+        bool uni = st->decl && st->decl->is_union;
+        if (uni && e->nargs > 1) error_at(e->args[1]->loc, "a union literal sets at most one field");
+        if (e->nargs < st->nfields || uni) emit_memzero(tmp, st); // (a union: the bytes its field leaves are zero)
         for (int i = 0; i < e->nargs; i++) {
             int fi = find_field(st, e->names[i]);
             if (fi < 0)
                 unknown_member(e->args[i]->loc, st, NULL, e->names[i],
-                               sfmt("struct `%s` has no field `%s`", st->name, e->names[i]));
+                               sfmt("%s `%s` has no field `%s`", uni ? "union" : "struct", st->name, e->names[i]));
             for (int j = 0; j < i; j++)
                 if (strcmp(e->names[j], e->names[i]) == 0)
                     error_at(e->args[i]->loc, "field `%s` initialized twice", e->names[i]);
@@ -3433,6 +3867,8 @@ static Val gen_expr(Expr *e, Type *hint) {
         }
         return v_mem(at, tmp, false, false);
     }
+    case E_TUPLE: return gen_tuple(e, hint);
+    case E_CLOSURE: return gen_closure(e, hint);
     }
     error_at(e->loc, "internal error: unhandled expression");
 }
@@ -3485,9 +3921,19 @@ static bool gen_field(Expr *e, Place *p, Val *v) {
         *p = (Place){.ty = is_len ? ty_i64 : ptr_to(st->elem), .m = m, .mut = false, .slice_part = true};
         return true;
     }
+    if (st->kind == TY_TUPLE || is_digits(e->str)) { // t.0
+        *p = tuple_elem_place(e, st, m, mut);
+        return true;
+    }
     if (st->kind != TY_STRUCT) error_at(e->loc, "type `%s` has no field `%s`", type_str(b.ty), e->str);
+    if (st->param || st->dyn) trait_no_field(st, e->str, e->loc); // trait
+    if (st->sum)
+        error_at(e->loc, "`%s` is an enum with payloads: it has no field `%s` (reach its payload with `match` or `is`)",
+                 type_str(st), e->str);
     int fi = find_field(st, e->str);
-    if (fi < 0) unknown_member(e->loc, st, NULL, e->str, sfmt("struct `%s` has no field `%s`", st->name, e->str));
+    if (fi < 0)
+        unknown_member(e->loc, st, NULL, e->str,
+                       sfmt("%s `%s` has no field `%s`", st->decl && st->decl->is_union ? "union" : "struct", st->name, e->str));
     m.disp += (int32_t)st->fields[fi].offset;
     *p = (Place){.ty = st->fields[fi].ty, .m = m, .mut = mut};
     return true;
@@ -3721,11 +4167,931 @@ static void gen_return(Val v, bool failing) {
     terminated = true;
 }
 
+// ---------------------------------------------------------------- sum types
+//
+// An enum with payloads is a TY_STRUCT with `sum` set (so it is an aggregate: it lives in
+// memory, is passed as a pointer to a private copy and returned through the hidden result
+// pointer, and has methods like a struct). Its value is a tag, the index of the variant, at
+// offset 0 and the variant's payload after it (see sum_layout).
+
+static bool is_sum(Type *t) { return t->kind == TY_STRUCT && t->sum; }
+
+// Where the text of `e` starts (`Shape.Circle(r)`: at `Shape`), for messages about patterns
+// and variants.
+static Loc start_loc(Expr *e) {
+    while ((e->kind == E_CALL || e->kind == E_FIELD || e->kind == E_INDEX || e->kind == E_PATFIELDS ||
+            (e->kind == E_STRUCT_LIT && e->a)) && e->a)
+        e = e->a;
+    if (e->kind == E_STRUCT_LIT && e->tex) return e->tex->loc;
+    return e->loc;
+}
+
+// The generic enum named by `e` without type arguments (`Option`, `m.Option`), or NULL.
+static Decl *generic_enum_named(Expr *e) {
+    Decl *g = NULL;
+    if (e->kind == E_IDENT) {
+        if (find_var(e->str, e->loc)) return NULL;
+        g = lookup(&generics, sfmt("%s[]", e->str), e->loc);
+    } else if (e->kind == E_FIELD && alias_unit(e->a)) {
+        g = map_get(&alias_unit(e->a)->exports, sfmt("%s[]", e->str));
+    }
+    if (!g || g->kind != D_ENUM) return NULL;
+    if (map_get(&poisoned, g->key)) error_silent();
+    return g;
+}
+
+// What the expression `p` in front of `.Variant` names: a sum type (*t), or a generic enum
+// written without its type arguments (*g). False if it names neither.
+static bool sum_prefix(Expr *p, Type **t, Decl **g) {
+    *t = NULL;
+    *g = NULL;
+    if (p->kind != E_IDENT && p->kind != E_INDEX && !(p->kind == E_FIELD && alias_unit(p->a))) return false;
+    Type *nt = NULL;
+    if (p->kind == E_FIELD) {
+        Decl *d = map_get(&alias_unit(p->a)->exports, p->str);
+        if (d && (d->kind == D_ENUM || d->kind == D_ALIAS)) nt = type_named_by(p);
+    } else {
+        nt = type_named_by(p);
+    }
+    if (nt) {
+        if (!is_sum(nt)) return false;
+        *t = nt;
+        return true;
+    }
+    if (p->kind == E_INDEX) return false;
+    *g = generic_enum_named(p);
+    return *g != NULL;
+}
+
+static int decl_variant(Decl *d, const char *name) {
+    for (int i = 0; i < d->nmembers; i++)
+        if (strcmp(d->members[i], name) == 0) return i;
+    return -1;
+}
+
+// `E.V`, `E.V(...)`, `E.V { ... }`: the sum type and the variant that `e` constructs; false if
+// `e` is not that. For a generic enum written without type arguments, *t is the expected type
+// `hint` when that is an instance of it, and NULL otherwise (*g is the generic enum).
+static bool variant_target(Expr *e, Type *hint, Type **t, Decl **g, int *vi) {
+    Expr *p;
+    const char *v;
+    switch (e->kind) {
+    case E_FIELD: p = e->a, v = e->str; break;
+    case E_CALL:
+        if (e->a->kind != E_FIELD) return false;
+        p = e->a->a, v = e->a->str;
+        break;
+    case E_STRUCT_LIT:
+        if (e->a) {
+            p = e->a, v = e->str;
+            break;
+        }
+        if (!e->tex || !e->tex->mod || e->tex->ntargs || alias_named(e->tex->mod, e->tex->loc)) return false;
+        p = xalloc(sizeof *p); // `Shape.Rect { ... }`, read by the parser like `mod.Name { ... }`
+        p->kind = E_IDENT;
+        p->loc = e->tex->loc;
+        p->str = e->tex->mod;
+        v = e->tex->name;
+        break;
+    default: return false;
+    }
+    if (!sum_prefix(p, t, g)) return false;
+    if (*t) {
+        *vi = variant_index(*t, v);
+        return *vi >= 0;
+    }
+    *vi = decl_variant(*g, v);
+    if (*vi < 0) return false;
+    if (hint && hint->kind == TY_STRUCT && hint->env && hint->decl == *g) *t = hint;
+    return true;
+}
+
+// The values written for variant `vd` of enum `d` in `e`, checked against its form: how
+// many there are, and which payload field each one is for (*fi).
+static int variant_args(Expr *e, Decl *d, VariantDecl *vd, int **fi) {
+    const char *en = d->name, *vn = vd->name;
+    if (e->kind == E_FIELD && vd->form != VF_UNIT)
+        error_at(start_loc(e), "variant `%s.%s` needs its payload: `%s.%s%s`", en, vn, en, vn,
+                 vd->form == VF_TUPLE ? "(...)" : " { ... }");
+    if (e->kind == E_CALL && vd->form == VF_UNIT)
+        error_at(start_loc(e), "variant `%s.%s` has no payload: write `%s.%s` without parentheses", en, vn, en, vn);
+    if (e->kind == E_CALL && vd->form == VF_STRUCT)
+        error_at(start_loc(e), "variant `%s.%s` has named fields: write `%s.%s { ... }`", en, vn, en, vn);
+    if (e->kind == E_STRUCT_LIT && vd->form != VF_STRUCT)
+        error_at(start_loc(e), vd->form == VF_UNIT ? "variant `%s.%s` has no payload: write `%s.%s`"
+                                             : "variant `%s.%s` has no named fields: write `%s.%s(...)`",
+                 en, vn, en, vn);
+    int n = e->kind == E_FIELD ? 0 : e->nargs;
+    if (e->kind == E_CALL && n != vd->nfields)
+        error_at(start_loc(e), "variant `%s.%s` takes %d value%s, found %d", en, vn, vd->nfields, vd->nfields == 1 ? "" : "s", n);
+    *fi = xalloc(sizeof(int) * (size_t)(n + 1));
+    for (int k = 0; k < n; k++) {
+        if (e->kind == E_CALL) {
+            (*fi)[k] = k;
+            continue;
+        }
+        (*fi)[k] = -1;
+        for (int j = 0; j < vd->nfields; j++)
+            if (strcmp(vd->fields[j].name, e->names[k]) == 0) (*fi)[k] = j;
+        if ((*fi)[k] < 0) {
+            Suggest sg = {e->names[k], NULL, 99};
+            sg_unit = NULL;
+            for (int j = 0; j < vd->nfields; j++) suggest_try(&sg, vd->fields[j].name, NULL);
+            suggest_help(&sg);
+            error_at(e->args[k]->loc, "variant `%s.%s` has no field `%s`", en, vn, e->names[k]);
+        }
+        for (int j = 0; j < k; j++)
+            if ((*fi)[j] == (*fi)[k]) error_at(e->args[k]->loc, "field `%s` initialized twice", e->names[k]);
+    }
+    return n;
+}
+
+// Construct a variant: `E.V`, `E.V(a, b)`, `E.V { f: a }`. False if `e` is none.
+static bool gen_variant(Expr *e, Type *hint, Val *out) {
+    Type *t;
+    Decl *g;
+    int vi;
+    if (!variant_target(e, hint, &t, &g, &vi)) return false;
+    Decl *d = t ? t->decl : g;
+    VariantDecl *vd = &d->variants[vi];
+    int *fi;
+    int n = variant_args(e, d, vd, &fi);
+    Val *vals = xalloc(sizeof(Val) * (size_t)(n + 1));
+    bool *done = xalloc((size_t)n + 1);
+    if (!t) { // the type arguments come from the payload, as in a call of a generic function
+        Type **ta = xalloc(sizeof(Type *) * (size_t)g->ntparams);
+        TEnv env = {g->tparams, ta, g->ntparams};
+        for (int pass = 0; pass < 2; pass++)
+            for (int k = 0; k < n; k++) {
+                if (done[k]) continue;
+                Expr *ax = e->args[k];
+                TypeExpr *te = vd->fields[fi[k]].tex;
+                bool open = mentions_unbound(te, &env);
+                if (pass == 0 && open && (ax->kind == E_NULL || is_literalish(ax, 0))) continue;
+                vals[k] = gen_expr(ax, open ? NULL : resolve_in(te, &env));
+                if (vals[k].k == VK_MEM && vals[k].lvalue) { // fix the value now: later arguments may change it
+                    Mem tmp = NOMEM;
+                    tmp.slot = new_slot(type_size(vals[k].ty), type_align(vals[k].ty));
+                    emit_memcpy(tmp, vals[k].m, vals[k].ty);
+                    vals[k] = v_mem(vals[k].ty, tmp, false, false);
+                }
+                done[k] = true;
+                if (open) {
+                    if (vals[k].ty->kind == TY_VOID) error_at(ax->loc, "cannot bind a `void` value");
+                    unify(te, vals[k].ty, &env);
+                }
+            }
+        for (int i = 0; i < g->ntparams; i++)
+            if (!ta[i])
+                error_at(start_loc(e), "cannot infer the type parameter `%s` of `%s` for `%s.%s`; write `%s[...].%s` or give the expected type (`let x: %s[...] = ...`)",
+                         g->tparams[i], g->name, g->name, vd->name, g->name, vd->name, g->name);
+        t = instantiate_struct(g, ta, e->loc);
+    }
+    type_size(t);
+    Variant *var = &t->variants[vi];
+    Mem tmp = NOMEM;
+    tmp.slot = new_slot(type_size(t), type_align(t));
+    if (vd->form == VF_STRUCT && n < var->nfields) emit_memzero(tmp, t); // fields not given are zero
+    for (int k = 0; k < n; k++) {
+        Field *f = &var->fields[fi[k]];
+        Val v = done[k] ? vals[k] : gen_expr(e->args[k], f->ty);
+        v = coerce(v, f->ty, e->args[k]->loc, "payload");
+        Mem fm = tmp;
+        fm.disp += (int32_t)f->offset;
+        store((Place){.ty = f->ty, .m = fm, .mut = true}, v);
+    }
+    INS(.op = OP_STORE, .m = tmp, .b_imm = true, .imm = vi, .size = (uint8_t)t->tag_size);
+    *out = v_mem(t, tmp, false, false);
+    return true;
+}
+
+// A value of sum type `t`: variant `vi` with the one payload value `payload` (or none).
+static Val make_variant(Type *t, int vi, Val *payload, Loc loc) {
+    type_size(t);
+    Mem tmp = NOMEM;
+    tmp.slot = new_slot(type_size(t), type_align(t));
+    if (payload) {
+        Field *f = &t->variants[vi].fields[0];
+        Mem fm = tmp;
+        fm.disp += (int32_t)f->offset;
+        store((Place){.ty = f->ty, .m = fm, .mut = true}, coerce(*payload, f->ty, loc, "payload"));
+    }
+    INS(.op = OP_STORE, .m = tmp, .b_imm = true, .imm = vi, .size = (uint8_t)t->tag_size);
+    return v_mem(t, tmp, false, false);
+}
+
+// A variant with constant payload values in a global initializer.
+static bool const_variant(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
+    Type *vt;
+    Decl *g;
+    int vi;
+    if (!variant_target(e, t, &vt, &g, &vi) || vt != t) return false;
+    VariantDecl *vd = &t->decl->variants[vi];
+    int *fi;
+    int n = variant_args(e, t->decl, vd, &fi);
+    type_size(t);
+    put_le(buf + off, (uint64_t)vi, t->tag_size);
+    for (int k = 0; k < n; k++) {
+        Field *f = &t->variants[vi].fields[fi[k]];
+        const_init(e->args[k], f->ty, sym, buf, off + f->offset);
+    }
+    return true;
+}
+
+// Option-like: two variants `Some(T)` and `None`. Result-like: `Ok(T)` and `Err(E)`. *good is
+// the index of Some/Ok, *bad of None/Err.
+enum { SK_NONE, SK_OPTION, SK_RESULT };
+static int sum_kind(Type *t, int *good, int *bad) {
+    if (!is_sum(t)) return SK_NONE;
+    type_size(t);
+    if (t->nvariants != 2) return SK_NONE;
+    for (int i = 0; i < 2; i++) {
+        Variant *x = &t->variants[i], *y = &t->variants[1 - i];
+        if (x->form != VF_TUPLE || x->nfields != 1) continue;
+        *good = i, *bad = 1 - i;
+        if (strcmp(x->name, "Some") == 0 && strcmp(y->name, "None") == 0 && y->form == VF_UNIT) return SK_OPTION;
+        if (strcmp(x->name, "Ok") == 0 && strcmp(y->name, "Err") == 0 && y->form == VF_TUPLE && y->nfields == 1)
+            return SK_RESULT;
+    }
+    return SK_NONE;
+}
+
+// The address of an aggregate value as a memory operand that stays valid while code runs
+// (its base is not a variable's vreg that could be assigned).
+static Mem stable_mem(Mem m) {
+    if (m.base < 0 && m.index < 0) return m;
+    int r = new_vreg(CLS_GP);
+    INS(.op = OP_LEA, .dst = r, .m = m);
+    Mem s = NOMEM;
+    s.base = r;
+    return s;
+}
+
+// ---- patterns
+
+enum { CP_WILD, CP_BIND, CP_VARIANT, CP_CONST, CP_TUPLE };
+typedef struct CPat CPat;
+struct CPat {
+    int kind;
+    Loc loc;
+    const char *name; // CP_BIND
+    Type *ty;         // the type of the value matched here
+    int64_t vi;       // CP_VARIANT: the variant; CP_CONST: the value (an integer or bool); CP_TUPLE: 0
+    CPat **subs;      // CP_VARIANT: one per payload field (CP_WILD for those not named); CP_TUPLE: one per element
+    int nsubs;
+};
+
+typedef struct {
+    const char *name;
+    Type *ty; // its type: the field's, or a pointer to it
+    Loc loc;
+    Var *var;
+} PatBind;
+
+typedef struct {
+    bool by_ptr; // the matched value is behind a pointer: bindings are pointers into it
+    PatBind *binds;
+    int nbinds;
+} PatCtx;
+
+static CPat *new_cpat(int kind, Type *t, Loc loc) {
+    CPat *c = xalloc(sizeof *c);
+    c->kind = kind;
+    c->ty = t;
+    c->loc = loc;
+    return c;
+}
+
+static bool is_wild_expr(Expr *p) { return p->kind == E_IDENT && strcmp(p->str, "_") == 0; }
+
+NORETURN static void no_variant(Type *t, const char *name, Loc loc) {
+    Suggest sg = {name, NULL, 99};
+    sg_unit = NULL;
+    for (int i = 0; i < t->nvariants; i++) suggest_try(&sg, t->variants[i].name, NULL);
+    suggest_help(&sg);
+    error_at(loc, "enum `%s` has no variant `%s`", t->decl->name, name);
+}
+
+// The variant of `t` that the head of a pattern names: `V` alone or `E.V`.
+static int pat_variant(Expr *h, Type *t) {
+    if (h->kind == E_FIELD) {
+        Type *pt;
+        Decl *pg;
+        if (!sum_prefix(h->a, &pt, &pg)) {
+            int64_t *ev = enum_member(h);
+            if (ev) error_at(start_loc(h), "`%s` is a member of a plain enum; it cannot match a value of type `%s`",
+                             h->str, type_str(t));
+            error_at(h->a->loc, "expected a pattern of `%s`: `%s.Variant`, `%s.Variant(...)`, `%s.Variant { ... }` or `_`",
+                     type_str(t), t->decl->name, t->decl->name, t->decl->name);
+        }
+        if (pt ? pt != t : !(t->env && t->decl == pg))
+            error_at(start_loc(h), "this pattern is of type `%s`, but the matched value has type `%s`", pt ? type_str(pt) : pg->name,
+                     type_str(t));
+    } else if (h->kind != E_IDENT) {
+        error_at(start_loc(h), "expected a pattern of `%s`: `%s.Variant`, `%s.Variant(...)`, `%s.Variant { ... }` or `_`",
+                 type_str(t), t->decl->name, t->decl->name, t->decl->name);
+    }
+    int vi = variant_index(t, h->str);
+    if (vi < 0) no_variant(t, h->str, start_loc(h));
+    return vi;
+}
+
+static void pat_bind(PatCtx *pc, const char *name, Type *t, Loc loc) {
+    for (int i = 0; i < pc->nbinds; i++)
+        if (strcmp(pc->binds[i].name, name) == 0) error_at(loc, "`%s` is bound twice in this pattern", name);
+    PatBind b = {name, pc->by_ptr ? ptr_to(t) : t, loc, NULL};
+    PUSH(pc->binds, pc->nbinds, b);
+}
+
+// Check pattern `p` against a value of type `t` (`top`: the whole value of a `match` or `is`).
+static CPat *resolve_tuple_pat(Expr *p, Type *t, bool top, PatCtx *pc);
+
+static CPat *resolve_pat(Expr *p, Type *t, bool top, PatCtx *pc) {
+    if (is_wild_expr(p)) return new_cpat(CP_WILD, t, p->loc);
+    if (t->kind == TY_TUPLE || p->kind == E_TUPLE) return resolve_tuple_pat(p, t, top, pc); // clos
+    if (!is_sum(t)) {
+        if (p->kind == E_IDENT && !top) { // a name is a new binding (also where a constant has that name)
+            CPat *c = new_cpat(CP_BIND, t, p->loc);
+            c->name = p->str;
+            pat_bind(pc, p->str, t, p->loc);
+            return c;
+        }
+        if (t->kind != TY_INT && t->kind != TY_BOOL)
+            error_at(start_loc(p), "only a name or `_` can match a value of type `%s` here (to test its value, add a guard: `if ...`)",
+                     type_str(t));
+        Val cv = coerce(gen_expr(p, t), t, p->loc, "pattern"); // a constant: 'a', -1, Color.Red, true
+        if (cv.k != VK_IMM)
+            error_at(start_loc(p), "a pattern must be a name, `_`, a variant or a compile-time constant (to match a named constant, use a guard: `if x == NAME`)");
+        CPat *c = new_cpat(CP_CONST, t, p->loc);
+        c->vi = cv.imm;
+        return c;
+    }
+    type_size(t);
+    if (p->kind == E_IDENT && !top && variant_index(t, p->str) < 0) { // a name: a binding
+        CPat *c = new_cpat(CP_BIND, t, p->loc);
+        c->name = p->str;
+        pat_bind(pc, p->str, t, p->loc);
+        return c;
+    }
+    Expr *h = p->kind == E_CALL || p->kind == E_PATFIELDS ? p->a : p;
+    if (p->kind != E_IDENT && p->kind != E_FIELD && p->kind != E_CALL && p->kind != E_PATFIELDS)
+        error_at(start_loc(p), "expected a pattern of `%s`: `%s.Variant`, `%s.Variant(...)`, `%s.Variant { ... }` or `_`",
+                 type_str(t), t->decl->name, t->decl->name, t->decl->name);
+    int vi = pat_variant(h, t);
+    Variant *v = &t->variants[vi];
+    const char *en = t->decl->name;
+    CPat *c = new_cpat(CP_VARIANT, t, p->loc);
+    c->vi = vi;
+    c->nsubs = v->nfields;
+    c->subs = xalloc(sizeof(CPat *) * (size_t)(v->nfields + 1));
+    for (int k = 0; k < v->nfields; k++) c->subs[k] = new_cpat(CP_WILD, v->fields[k].ty, p->loc);
+    if (p->kind == E_CALL) {
+        if (v->form == VF_UNIT) error_at(start_loc(p), "variant `%s.%s` has no payload: match it as `%s.%s`", en, v->name, en, v->name);
+        if (v->form == VF_STRUCT)
+            error_at(start_loc(p), "variant `%s.%s` has named fields: match them as `%s.%s { %s, ... }`", en, v->name, en, v->name,
+                     v->fields[0].name);
+        if (p->nargs != v->nfields)
+            error_at(start_loc(p), "variant `%s.%s` has %d payload value%s, the pattern has %d", en, v->name, v->nfields,
+                     v->nfields == 1 ? "" : "s", p->nargs);
+        for (int k = 0; k < p->nargs; k++) c->subs[k] = resolve_pat(p->args[k], v->fields[k].ty, false, pc);
+    } else if (p->kind == E_PATFIELDS) {
+        if (v->form != VF_STRUCT)
+            error_at(start_loc(p), v->form == VF_UNIT ? "variant `%s.%s` has no payload: match it as `%s.%s`"
+                                                : "variant `%s.%s` has no named fields: match it as `%s.%s(...)`",
+                     en, v->name, en, v->name);
+        bool *seen = xalloc((size_t)v->nfields + 1);
+        for (int k = 0; k < p->nargs; k++) {
+            int fi = -1;
+            for (int j = 0; j < v->nfields; j++)
+                if (strcmp(v->fields[j].name, p->names[k]) == 0) fi = j;
+            if (fi < 0) {
+                Suggest sg = {p->names[k], NULL, 99};
+                sg_unit = NULL;
+                for (int j = 0; j < v->nfields; j++) suggest_try(&sg, v->fields[j].name, NULL);
+                suggest_help(&sg);
+                error_at(p->args[k]->loc, "variant `%s.%s` has no field `%s`", en, v->name, p->names[k]);
+            }
+            if (seen[fi]) error_at(p->args[k]->loc, "field `%s` appears twice in this pattern", p->names[k]);
+            seen[fi] = true;
+            c->subs[fi] = resolve_pat(p->args[k], v->fields[fi].ty, false, pc);
+        }
+    }
+    return c;
+}
+
+// Jump to `fail` unless the value at `m` matches `c`. `tag`: a vreg holding the value's tag
+// already, or -1.
+static void gen_pat_test(CPat *c, Mem m, int tag, int fail) {
+    if (c->kind == CP_TUPLE) { // each element in turn
+        for (int k = 0; k < c->nsubs; k++) {
+            Mem fm = m;
+            fm.disp += (int32_t)c->ty->fields[k].offset;
+            gen_pat_test(c->subs[k], fm, -1, fail);
+        }
+        return;
+    }
+    if (c->kind == CP_CONST) {
+        int r = new_vreg(CLS_GP), ok = new_block();
+        INS(.op = OP_LOAD, .dst = r, .m = m, .size = (uint8_t)type_size(c->ty), .sign = tsign(c->ty));
+        if (fits32(c->vi)) INS(.op = OP_BR, .cc = CC_EQ, .a = r, .b_imm = true, .imm = c->vi, .t1 = ok, .t2 = fail);
+        else INS(.op = OP_BR, .cc = CC_EQ, .a = r, .b = val_reg(v_imm(c->ty, c->vi)), .t1 = ok, .t2 = fail);
+        terminated = true;
+        start_block(ok);
+        return;
+    }
+    if (c->kind != CP_VARIANT) return;
+    Type *t = c->ty;
+    if (t->nvariants > 1) {
+        if (tag < 0) {
+            tag = new_vreg(CLS_GP);
+            INS(.op = OP_LOAD, .dst = tag, .m = m, .size = (uint8_t)t->tag_size);
+        }
+        int ok = new_block();
+        INS(.op = OP_BR, .cc = CC_EQ, .a = tag, .b_imm = true, .imm = c->vi, .t1 = ok, .t2 = fail);
+        terminated = true;
+        start_block(ok);
+    }
+    for (int k = 0; k < c->nsubs; k++) {
+        Mem fm = m;
+        fm.disp += (int32_t)t->variants[c->vi].fields[k].offset;
+        gen_pat_test(c->subs[k], fm, -1, fail);
+    }
+}
+
+// Give the names that `c` binds their values (the value at `m` has matched `c`).
+static void gen_pat_bind(CPat *c, Mem m, PatCtx *pc) {
+    if (c->kind == CP_VARIANT || c->kind == CP_TUPLE) {
+        for (int k = 0; k < c->nsubs; k++) {
+            Mem fm = m;
+            fm.disp += (int32_t)(c->kind == CP_TUPLE ? c->ty->fields[k].offset : c->ty->variants[c->vi].fields[k].offset);
+            gen_pat_bind(c->subs[k], fm, pc);
+        }
+        return;
+    }
+    if (c->kind != CP_BIND) return;
+    Var *v = NULL;
+    for (int i = 0; i < pc->nbinds; i++)
+        if (strcmp(pc->binds[i].name, c->name) == 0) v = pc->binds[i].var;
+    Place p = {.ty = v->ty, .is_reg = v->in_reg, .reg = v->reg, .m = v->m, .mut = true};
+    Val val;
+    if (pc->by_ptr) {
+        val = v_reg(v->ty, mem_addr(m));
+        val.is_var = true; // may be the matched pointer itself: copy it, never retarget its definition
+    } else {
+        val = place_val((Place){.ty = c->ty, .m = m}, c->loc);
+    }
+    store(p, val);
+    slice_written(v, NULL);
+}
+
+// Create the variables for the names a pattern binds (in the current scope).
+static void declare_binds(PatCtx *pc) {
+    for (int i = 0; i < pc->nbinds; i++) {
+        PatBind *b = &pc->binds[i];
+        Var *v = declare_var(b->name, b->ty, false);
+        if (needs_memory(b->name, b->ty)) {
+            v->m.slot = new_slot(type_size(b->ty), type_align(b->ty));
+        } else {
+            v->in_reg = true;
+            v->reg = new_vreg(cls_of(b->ty));
+        }
+        b->var = v;
+    }
+}
+
+// ---- exhaustiveness
+//
+// The usual pattern-matrix algorithm: rows of patterns, one column per value still to be
+// examined. pat_missing finds a value that no row matches (a "witness"), pat_useful whether a
+// new row matches a value that the others do not.
+
+typedef struct {
+    CPat ***rows;
+    int n;
+} PatRows;
+
+static CPat *cpat_wild_of(Type *t) { return new_cpat(CP_WILD, t, (Loc){0}); }
+
+// Patterns that test something (variants and constants) are "constructors": a variant of a
+// sum type with its payload as sub-patterns, or a value of an integer or bool without any.
+static bool is_ctor(CPat *c) { return c->kind == CP_VARIANT || c->kind == CP_CONST || c->kind == CP_TUPLE; }
+static int ctor_arity(Type *t, int64_t key) { return is_sum(t) ? t->variants[key].nfields : t->kind == TY_TUPLE ? t->nfields : 0; }
+// The type of field k of constructor `key` of t (a variant's payload field, a tuple's element).
+static Type *ctor_field_ty(Type *t, int64_t key, int k) {
+    return t->kind == TY_TUPLE ? t->fields[k].ty : t->variants[key].fields[k].ty;
+}
+
+// The rows of `in` whose first pattern can match constructor `key` of type t (a variant's
+// index, or a constant's value), with that pattern replaced by its sub-patterns.
+static PatRows pat_specialize(PatRows in, int ncols, Type *t, int64_t key) {
+    PatRows out = {0};
+    int a = ctor_arity(t, key);
+    for (int r = 0; r < in.n; r++) {
+        CPat *c = in.rows[r][0];
+        if (is_ctor(c) && c->vi != key) continue;
+        CPat **row = xalloc(sizeof(CPat *) * (size_t)(a + ncols));
+        for (int k = 0; k < a; k++) row[k] = c->kind == CP_VARIANT || c->kind == CP_TUPLE ? c->subs[k] : cpat_wild_of(ctor_field_ty(t, key, k));
+        for (int k = 1; k < ncols; k++) row[a + k - 1] = in.rows[r][k];
+        PUSH(out.rows, out.n, row);
+    }
+    return out;
+}
+
+// The rows of `in` whose first pattern matches anything, without it.
+static PatRows pat_default(PatRows in) {
+    PatRows out = {0};
+    for (int r = 0; r < in.n; r++)
+        if (!is_ctor(in.rows[r][0])) {
+            CPat **row = in.rows[r] + 1;
+            PUSH(out.rows, out.n, row);
+        }
+    return out;
+}
+
+static Type **field_types(Type *t, int64_t key, Type **rest, int nrest) {
+    int a = ctor_arity(t, key);
+    Type **ts = xalloc(sizeof(Type *) * (size_t)(a + nrest + 1));
+    for (int k = 0; k < a; k++) ts[k] = ctor_field_ty(t, key, k);
+    for (int k = 0; k < nrest; k++) ts[a + k] = rest[k];
+    return ts;
+}
+
+// How many constructors type t has when they can all be listed (variants; false and true),
+// else 0 (integers: a match must then have a wildcard for the rest).
+static int ctor_count(Type *t) { return is_sum(t) ? t->nvariants : t->kind == TY_BOOL ? 2 : t->kind == TY_TUPLE ? 1 : 0; }
+
+static bool ctor_used(PatRows rows, int64_t key) {
+    for (int r = 0; r < rows.n; r++)
+        if (is_ctor(rows.rows[r][0]) && rows.rows[r][0]->vi == key) return true;
+    return false;
+}
+
+// Do the constructors in the first column of `rows` cover all of t's?
+static bool pat_complete(PatRows rows, Type *t) {
+    int n = ctor_count(t);
+    for (int k = 0; k < n; k++)
+        if (!ctor_used(rows, k)) return false;
+    return n > 0;
+}
+
+static CPat *ctor_pat(Type *t, int64_t key, CPat **subs) {
+    CPat *c = new_cpat(is_sum(t) ? CP_VARIANT : t->kind == TY_TUPLE ? CP_TUPLE : CP_CONST, t, (Loc){0});
+    c->vi = key;
+    c->nsubs = ctor_arity(t, key);
+    c->subs = subs;
+    if (!subs) {
+        c->subs = xalloc(sizeof(CPat *) * (size_t)(c->nsubs + 1));
+        for (int k = 0; k < c->nsubs; k++) c->subs[k] = cpat_wild_of(ctor_field_ty(t, key, k));
+    }
+    return c;
+}
+
+// Is there a value (one per column, types ts[]) that no row matches? Then wit[] gets one.
+static bool pat_missing(PatRows rows, Type **ts, int n, CPat **wit) {
+    if (n == 0) return rows.n == 0;
+    Type *t = ts[0];
+    if (pat_complete(rows, t)) {
+        for (int key = 0; key < ctor_count(t); key++) {
+            int a = ctor_arity(t, key);
+            CPat **w = xalloc(sizeof(CPat *) * (size_t)(a + n));
+            if (pat_missing(pat_specialize(rows, n, t, key), field_types(t, key, ts + 1, n - 1), a + n - 1, w)) {
+                wit[0] = ctor_pat(t, key, w);
+                for (int k = 1; k < n; k++) wit[k] = w[a + k - 1];
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!pat_missing(pat_default(rows), ts + 1, n - 1, wit + 1)) return false;
+    wit[0] = cpat_wild_of(t);
+    bool any = false;
+    for (int r = 0; r < rows.n && !any; r++) any = is_ctor(rows.rows[r][0]);
+    for (int key = 0; any && key < ctor_count(t); key++) // name a constructor that no row mentions
+        if (!ctor_used(rows, key)) {
+            wit[0] = ctor_pat(t, key, NULL);
+            break;
+        }
+    return true;
+}
+
+// Does row q match some value that none of `rows` matches?
+static bool pat_useful(PatRows rows, CPat **q, Type **ts, int n) {
+    if (n == 0) return rows.n == 0;
+    Type *t = ts[0];
+    if (is_ctor(q[0]) || pat_complete(rows, t)) {
+        int64_t lo = is_ctor(q[0]) ? q[0]->vi : 0, hi = is_ctor(q[0]) ? q[0]->vi + 1 : ctor_count(t);
+        for (int64_t key = lo; key < hi; key++) {
+            PatRows one = {&q, 1};
+            PatRows qs = pat_specialize(one, n, t, key);
+            if (pat_useful(pat_specialize(rows, n, t, key), qs.rows[0], field_types(t, key, ts + 1, n - 1),
+                           ctor_arity(t, key) + n - 1))
+                return true;
+        }
+        return false;
+    }
+    return pat_useful(pat_default(rows), q + 1, ts + 1, n - 1);
+}
+
+// `Option.Some(Shape.Empty)`, `Shape.Rect { w: _ }`-style text of a witness.
+static void cpat_str(StrBuf *sb, CPat *c) {
+    if (c->kind == CP_TUPLE) {
+        sb_puts(sb, "(");
+        for (int k = 0; k < c->nsubs; k++) {
+            if (k) sb_puts(sb, ", ");
+            cpat_str(sb, c->subs[k]);
+        }
+        sb_puts(sb, ")");
+        return;
+    }
+    if (c->kind == CP_CONST) {
+        if (c->ty->kind == TY_BOOL) sb_puts(sb, c->vi ? "true" : "false");
+        else sb_puts(sb, int_str(v_imm(c->ty, c->vi)));
+        return;
+    }
+    if (c->kind != CP_VARIANT) {
+        sb_puts(sb, "_");
+        return;
+    }
+    Variant *v = &c->ty->variants[c->vi];
+    sb_printf(sb, "%s.%s", c->ty->decl->name, v->name);
+    bool any = false;
+    for (int k = 0; k < c->nsubs; k++) any = any || is_ctor(c->subs[k]);
+    if (!any) return;
+    sb_puts(sb, v->form == VF_TUPLE ? "(" : " { ");
+    bool first = true;
+    for (int k = 0; k < c->nsubs; k++) {
+        if (v->form == VF_STRUCT && !is_ctor(c->subs[k])) continue;
+        if (!first) sb_puts(sb, ", ");
+        first = false;
+        if (v->form == VF_STRUCT) sb_printf(sb, "%s: ", v->fields[k].name);
+        cpat_str(sb, c->subs[k]);
+    }
+    sb_puts(sb, v->form == VF_TUPLE ? ")" : " }");
+}
+
+// The variants (with an example of what is missing inside them) that the unguarded `rows`
+// (one column, of sum type t) do not cover: "`A`", "`A` and `B`", "`A`, `B` and `C`"; NULL if none.
+static const char *tuple_missing_text(PatRows rows, Type *t);
+
+static const char *pat_missing_text(PatRows rows, Type *t) {
+    if (t->kind == TY_TUPLE) return tuple_missing_text(rows, t); // clos
+    const char **parts = NULL;
+    int np = 0;
+    for (int vi = 0; vi < t->nvariants; vi++) {
+        int a = t->variants[vi].nfields;
+        CPat **w = xalloc(sizeof(CPat *) * (size_t)(a + 1));
+        if (!pat_missing(pat_specialize(rows, 1, t, vi), field_types(t, vi, NULL, 0), a, w)) continue;
+        CPat c = {CP_VARIANT, {0}, NULL, t, vi, w, a};
+        StrBuf sb = {0};
+        sb_puts(&sb, "`");
+        cpat_str(&sb, &c);
+        sb_puts(&sb, "`");
+        PUSH(parts, np, sb.s);
+    }
+    if (!np) return NULL;
+    StrBuf sb = {0};
+    for (int i = 0; i < np; i++) {
+        if (i) sb_puts(&sb, i == np - 1 ? " and " : ", ");
+        sb_puts(&sb, parts[i]);
+    }
+    return sb.s;
+}
+
+// ---- match, is
+
+// The matched value: its type (the sum type itself, also when it is behind a pointer) and
+// where it is.
+static Type *match_subject(Val v, Mem *m, bool *by_ptr) {
+    Type *t = v.ty;
+    *by_ptr = t->kind == TY_PTR;
+    if (*by_ptr) {
+        t = t->elem;
+        *m = NOMEM;
+        m->base = val_reg(stable(v));
+    } else {
+        *m = stable_mem(v.m);
+    }
+    type_size(t);
+    return t;
+}
+
+// Check that the alternatives of one arm bind the same names with the same types.
+static void same_binds(PatCtx *first, PatCtx *other, Expr *at) {
+    for (int i = 0; i < other->nbinds; i++) {
+        PatBind *b = &other->binds[i];
+        int j = 0;
+        while (j < first->nbinds && strcmp(first->binds[j].name, b->name) != 0) j++;
+        if (j == first->nbinds)
+            error_at(b->loc, "`%s` is not bound by the first pattern of this arm: the patterns of an arm must bind the same names",
+                     b->name);
+        if (!type_eq(first->binds[j].ty, b->ty))
+            error_at(b->loc, "`%s` has type `%s` here but `%s` in the first pattern of this arm", b->name, type_str(b->ty),
+                     type_str(first->binds[j].ty));
+    }
+    if (other->nbinds < first->nbinds) {
+        for (int j = 0; j < first->nbinds; j++) {
+            int i = 0;
+            while (i < other->nbinds && strcmp(other->binds[i].name, first->binds[j].name) != 0) i++;
+            if (i == other->nbinds)
+                error_at(at->loc, "this pattern does not bind `%s`: the patterns of an arm must bind the same names",
+                         first->binds[j].name);
+        }
+    }
+}
+
+// Is this arm `else` or `_` (it matches everything)?
+static bool arm_is_else(Stmt *arm) {
+    if (arm->npats == 0) return true;
+    return arm->npats == 1 && is_wild_expr(arm->pats[0]) && !lookup(&consts, "_", arm->pats[0]->loc);
+}
+
+static void gen_match_sum(Stmt *s, Val sv) {
+    Mem m;
+    bool by_ptr;
+    Type *t = match_subject(sv, &m, &by_ptr);
+    int narms = s->nstmts;
+    CPat ***pats = xalloc(sizeof(CPat **) * (size_t)(narms + 1));
+    PatCtx *ctx = xalloc(sizeof(PatCtx) * (size_t)(narms + 1));
+    PatRows done = {0}; // the patterns of the unguarded arms so far
+    Type *ts[1] = {t};
+    for (int i = 0; i < narms; i++) {
+        Stmt *arm = s->stmts[i];
+        ctx[i].by_ptr = by_ptr;
+        if (arm_is_else(arm)) {
+            if (i != narms - 1 && !arm->e)
+                error_at(arm->loc, "the `%s` arm must come last", arm->npats ? "_" : "else");
+            pats[i] = xalloc(sizeof(CPat *));
+            pats[i][0] = cpat_wild_of(t);
+            continue;
+        }
+        pats[i] = xalloc(sizeof(CPat *) * (size_t)arm->npats);
+        for (int j = 0; j < arm->npats; j++) {
+            Expr *pe = arm->pats[j];
+            if (is_wild_expr(pe)) error_at(start_loc(pe), "`_` matches everything: it must be the only pattern of the last arm");
+            PatCtx pc = {by_ptr, NULL, 0};
+            pats[i][j] = resolve_pat(pe, t, true, j ? &pc : &ctx[i]);
+            if (j) same_binds(&ctx[i], &pc, pe);
+            CPat **q = &pats[i][j];
+            if (!pat_useful(done, q, ts, 1)) {
+                StrBuf sb = {0};
+                cpat_str(&sb, pats[i][j]);
+                bool simple = true;
+                for (int k = 0; k < pats[i][j]->nsubs; k++) simple = simple && !is_ctor(pats[i][j]->subs[k]);
+                if (simple) error_at(start_loc(pe), "this pattern is unreachable: `%s` is already matched by an earlier arm", sb.s);
+                error_at(start_loc(pe), "this pattern is unreachable: the arms before it match everything it matches");
+            }
+        }
+        if (!arm->e)
+            for (int j = 0; j < arm->npats; j++) PUSH(done.rows, done.n, &pats[i][j]);
+    }
+    bool has_else = narms && arm_is_else(s->stmts[narms - 1]) && !s->stmts[narms - 1]->e;
+    if (!has_else) {
+        const char *missing = pat_missing_text(done, t);
+        if (missing) {
+            error_help("add an arm for %s, or a final `_ => { ... }` arm", strstr(missing, "` and `") ? "each" : "it");
+            error_at(s->loc, "`match` on `%s` does not handle every %s: missing %s", type_str(t), is_sum(t) ? "variant" : "value",
+                     missing);
+        }
+    }
+    // the code: the arms' tests in order; a guard that fails goes on with the next arm
+    int tag = -1;
+    if (t->nvariants > 1) {
+        tag = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = tag, .m = m, .size = (uint8_t)t->tag_size);
+    }
+    int bend = new_block();
+    for (int i = 0; i < narms; i++) {
+        Stmt *arm = s->stmts[i];
+        int next = new_block(), body = new_block(), guard_bb = arm->e ? new_block() : body;
+        push_scope();
+        declare_binds(&ctx[i]);
+        int np = arm->npats && !arm_is_else(arm) ? arm->npats : 1;
+        // The match is complete (checked above), so a value that reaches the last unguarded
+        // arm and fails its other patterns matches its last one: that one needs no test.
+        bool last_free = i == narms - 1 && !arm->e;
+        for (int j = 0; j < np; j++) {
+            int nextpat = j + 1 < np ? new_block() : next;
+            if (!(last_free && j == np - 1)) gen_pat_test(pats[i][j], m, tag, nextpat);
+            gen_pat_bind(pats[i][j], m, &ctx[i]); // alternatives bind the same names: the arm's variables
+            jump(guard_bb);
+            if (j + 1 < np) start_block(nextpat);
+        }
+        if (arm->e) {
+            start_block(guard_bb);
+            gen_branch(arm->e, body, next);
+        }
+        start_block(body);
+        gen_block(arm->body);
+        jump(bend);
+        scope = scope->parent;
+        start_block(next);
+    }
+    jump(bend);
+    start_block(bend);
+}
+
+// `x is P` as a condition: jump to bt (after binding P's names) if x matches, else to bf.
+static void gen_is_branch(Expr *e, int bt, int bf) {
+    bool binds_ok = is_bind_ok;
+    is_bind_ok = false;
+    Val v = gen_expr(e->a, NULL);
+    bool tuple = v.ty->kind == TY_TUPLE || (v.ty->kind == TY_PTR && v.ty->elem->kind == TY_TUPLE);
+    if (!tuple && !is_sum(v.ty) && !(v.ty->kind == TY_PTR && is_sum(v.ty->elem)))
+        error_at(e->a->loc, "`is` needs a value of an enum with payloads or a tuple (or a pointer to one), found `%s`", type_str(v.ty));
+    Mem m;
+    bool by_ptr;
+    Type *t = match_subject(v, &m, &by_ptr);
+    PatCtx pc = {by_ptr, NULL, 0};
+    if (is_wild_expr(e->b)) error_at(e->b->loc, "`x is _` is always true");
+    CPat *c = resolve_pat(e->b, t, true, &pc);
+    if (pc.nbinds && !binds_ok)
+        error_at(pc.binds[0].loc,
+                 "`is` can bind names only in the condition of an `if` or `while` (also joined by `&&`); write `_` here");
+    declare_binds(&pc);
+    gen_pat_test(c, m, -1, bf);
+    gen_pat_bind(c, m, &pc);
+    jump(bt);
+    is_bind_ok = binds_ok;
+}
+
+// Does the condition contain an `is`?
+static bool has_is(Expr *e) {
+    if (!e) return false;
+    if (e->kind == E_IS) return true;
+    if (has_is(e->a) || has_is(e->b) || has_is(e->c)) return true;
+    for (int i = 0; i < e->nargs; i++)
+        if (has_is(e->args[i])) return true;
+    return false;
+}
+
+// `try x` / `try x else v` where x is an Option-like or Result-like enum.
+static Val gen_try_sum(Expr *e, Val v) {
+    int good, bad, rgood = 0, rbad = 0;
+    int k = sum_kind(v.ty, &good, &bad);
+    if (!k)
+        error_at(e->a->loc, "`try` works on enums shaped like `Option` (`Some(T)`, `None`) or `Result` (`Ok(T)`, `Err(E)`); `%s` is neither",
+                 type_str(v.ty));
+    if (fn_ret->kind == TY_VOID)
+        error_at(e->loc, "`try` in a function that returns nothing would drop the failure; return a status from "
+                         "the function, or handle the failure with `if`");
+    int rk = sum_kind(fn_ret, &rgood, &rbad);
+    Type *errt = k == SK_RESULT ? v.ty->variants[bad].fields[0].ty : NULL;
+    if (!e->b) {
+        const char *why = NULL;
+        if (k == SK_OPTION && rk != SK_OPTION)
+            why = sfmt("a `None` can only be passed on by a function that returns an Option-like enum (`Some(T)`, `None`), not `%s`",
+                       type_str(fn_ret));
+        else if (k == SK_RESULT && rk != SK_RESULT)
+            why = sfmt("an `Err` can only be passed on by a function that returns a Result-like enum (`Ok(T)`, `Err(E)`), not `%s`",
+                       type_str(fn_ret));
+        else if (k == SK_RESULT && !type_eq(fn_ret->variants[rbad].fields[0].ty, errt))
+            why = sfmt("the error type of `%s` is `%s`, but the function returns `%s`, whose error type is `%s`", type_str(v.ty),
+                       type_str(errt), type_str(fn_ret), type_str(fn_ret->variants[rbad].fields[0].ty));
+        if (why) {
+            error_help("say what to return on failure: `try ... else VALUE`");
+            error_at(e->loc, "%s", why);
+        }
+    }
+    Mem m = stable_mem(v.m);
+    int tag = new_vreg(CLS_GP), fail = new_block(), ok = new_block();
+    INS(.op = OP_LOAD, .dst = tag, .m = m, .size = (uint8_t)v.ty->tag_size);
+    INS(.op = OP_BR, .cc = CC_EQ, .a = tag, .b_imm = true, .imm = bad, .t1 = fail, .t2 = ok);
+    terminated = true;
+    Checked saved[8]; // the checks that passed before still hold on the way on
+    int nsaved = nchecked;
+    memcpy(saved, checked, sizeof saved);
+    start_block(fail);
+    Val rv;
+    if (e->b) {
+        rv = coerce(gen_expr(e->b, fn_ret), fn_ret, e->b->loc, "`try ... else` value");
+    } else if (k == SK_OPTION) {
+        rv = make_variant(fn_ret, rbad, NULL, e->loc);
+    } else {
+        Mem em = m;
+        em.disp += (int32_t)v.ty->variants[bad].fields[0].offset;
+        Val ev = place_val((Place){.ty = errt, .m = em}, e->loc);
+        rv = make_variant(fn_ret, rbad, &ev, e->loc);
+    }
+    gen_return(rv, true);
+    memcpy(checked, saved, sizeof saved);
+    nchecked = nsaved;
+    keep_checked = true;
+    start_block(ok);
+    keep_checked = false;
+    Field *f = &v.ty->variants[good].fields[0];
+    Mem pm = m;
+    pm.disp += (int32_t)f->offset;
+    Val r = place_val((Place){.ty = f->ty, .m = pm}, e->loc);
+    return r;
+}
+
 // try e / try e else value: see "Error propagation" in docs/language.md.
 static Val gen_try(Expr *e, Type *hint) {
     if (!in_body) error_at(e->loc, "`try` is only allowed inside a function");
     if (defer_depth) error_at(e->loc, "`try` is not allowed inside `defer` (it would return from there)");
+    if (fn_ret == ty_infer) clos_check_try(e);
     Val v = gen_expr(e->a, hint);
+    if (v.ty->kind == TY_STRUCT && v.ty->sum) return gen_try_sum(e, v);
     Type *t = v.ty;
     bool is_int = t->kind == TY_INT && t->sign;
     if (!is_int && t->kind != TY_BOOL && !is_ptrlike(t))
@@ -3736,7 +5102,11 @@ static Val gen_try(Expr *e, Type *hint) {
     if (fn_ret->kind == TY_VOID)
         error_at(e->loc, "`try` in a function that returns nothing would drop the failure; return a status from "
                          "the function, or handle the failure with `if`");
-    if (!e->b) { // the failure itself is returned: it must fit the function's result
+    int rgood = 0, rbad = 0, rk = sum_kind(fn_ret, &rgood, &rbad); // an Option-like or Result-like result
+    Type *rerr = rk == SK_RESULT ? fn_ret->variants[rbad].fields[0].ty : NULL;
+    bool to_sum = !e->b && (rk == SK_OPTION || (rk == SK_RESULT && is_int && rerr->kind == TY_INT && rerr->sign &&
+                                                  rerr->bits >= t->bits));
+    if (!e->b && !to_sum) { // the failure itself is returned: it must fit the function's result
         const char *why = NULL;
         if (is_int && !(fn_ret->kind == TY_INT && fn_ret->sign))
             why = sfmt("an error code (a negative `%s`) cannot be returned from a function that returns `%s`", type_str(t),
@@ -3763,7 +5133,11 @@ static Val gen_try(Expr *e, Type *hint) {
     start_block(fail);
     Val rv;
     if (e->b) rv = coerce(gen_expr(e->b, fn_ret), fn_ret, e->b->loc, "`try ... else` value");
-    else if (is_int) rv = v_reg(fn_ret, reg); // sign-extended already: it is the same number
+    else if (rk == SK_OPTION) rv = make_variant(fn_ret, rbad, NULL, e->loc); // None
+    else if (to_sum) {                                                    // Err(code)
+        Val code = v_reg(rerr, reg);
+        rv = make_variant(fn_ret, rbad, &code, e->loc);
+    } else if (is_int) rv = v_reg(fn_ret, reg); // sign-extended already: it is the same number
     else rv = v_imm(fn_ret, 0);               // false, null
     gen_return(rv, true);
     memcpy(checked, saved, sizeof saved);
@@ -3772,6 +5146,1086 @@ static Val gen_try(Expr *e, Type *hint) {
     start_block(ok);
     keep_checked = false;
     return v.k == VK_REG ? v_reg(t, reg) : v;
+}
+
+// ---------------------------------------------------------------- clos: tuples and closures
+//
+// A tuple `(A, B, ...)` is a TY_TUPLE: a structural type (one Type per list of element types,
+// see tuple_type) laid out exactly like a C struct of its elements; an aggregate, so it lives
+// in memory and is passed and returned like a struct. Its elements are `fields` "0", "1", ...
+//
+// A closure `|A, B| R` is a TY_CLOSURE: an aggregate of CLOSURE_BYTES, the code pointer at
+// offset 0 and the values the closure captured (by value, read-only) after it. Its code is an
+// ordinary function with one extra parameter, the last: the address of the closure value. A
+// plain function in a closure value (`fn` converts to a closure) is called the same way and
+// ignores that extra last argument: both targets assign arguments to registers and stack slots
+// strictly left to right, so a trailing extra argument changes nothing for the callee. A
+// closure literal that captures nothing compiles to a plain function: a `fn(...)` value.
+//
+// A literal is compiled where it is reached, as its own Func, nested in the compilation of the
+// enclosing function (gen_closure_fn saves and restores the per-function state). A name that is
+// not found in the closure's own scopes but in an enclosing function's becomes a capture
+// (local_var -> clos_capture): a read-only Var at [env + offset].
+
+static Map tuple_types, closure_types; // key of the element / parameter types -> the type
+
+// The tuple type with elements el[0..n) (one Type per distinct list).
+static Type *tuple_type(Type **el, int n, Loc loc) {
+    StrBuf k = {0};
+    sb_puts(&k, "(");
+    for (int i = 0; i < n; i++) {
+        if (i) sb_puts(&k, ",");
+        type_key_sb(&k, el[i]);
+    }
+    sb_puts(&k, ")");
+    Type *t = map_get(&tuple_types, k.s);
+    if (t) return t;
+    t = new_type(TY_TUPLE);
+    t->key = k.s;
+    t->loc = loc;
+    t->nfields = n;
+    t->fields = xalloc(sizeof(Field) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        t->fields[i].name = sfmt("%d", i);
+        t->fields[i].ty = el[i];
+    }
+    t->fields_done = true; // (find_field works on it)
+    t->name = type_str(t);
+    map_put(&tuple_types, k.s, t);
+    return t;
+}
+
+// Like a C struct of the elements.
+static void tuple_layout(Type *t) {
+    int64_t off = 0, al = 1;
+    for (int i = 0; i < t->nfields; i++) {
+        int64_t a = type_align(t->fields[i].ty);
+        off = (off + a - 1) / a * a;
+        t->fields[i].offset = off;
+        off += type_size(t->fields[i].ty);
+        if (a > al) al = a;
+        if (off > MAX_OBJECT) error_at(t->loc, "tuple `%s` is too large: objects are limited to 2 GiB", t->name);
+    }
+    t->size = (off + al - 1) / al * al;
+    t->align = al;
+    t->laid_out = true;
+}
+
+static Type *fn_type_of(Type **params, int n, Type *ret) {
+    Type *f = new_type(TY_FN);
+    f->params = params;
+    f->nparams = n;
+    f->ret = ret;
+    return f;
+}
+
+// The closure type `|params| ret` (one Type per signature); its `elem` is the fn type of the
+// same signature (the type its code is called with).
+static Type *closure_type(Type **params, int n, Type *ret) {
+    StrBuf k = {0};
+    sb_puts(&k, "|");
+    for (int i = 0; i < n; i++) {
+        if (i) sb_puts(&k, ",");
+        type_key_sb(&k, params[i]);
+    }
+    sb_puts(&k, "|");
+    type_key_sb(&k, ret);
+    Type *t = map_get(&closure_types, k.s);
+    if (t) return t;
+    t = new_type(TY_CLOSURE);
+    t->params = params;
+    t->nparams = n;
+    t->ret = ret;
+    t->elem = fn_type_of(params, n, ret);
+    map_put(&closure_types, k.s, t);
+    return t;
+}
+
+static Type *resolve_clos_type(TypeExpr *te) {
+    int n = te->nparams;
+    Type **ts = xalloc(sizeof(Type *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        ts[i] = resolve(te->params[i]);
+        if (ts[i]->kind == TY_VOID)
+            error_at(te->params[i]->loc, te->kind == TE_TUPLE ? "a tuple element cannot have type `void`"
+                                                              : "parameter cannot have type `void`");
+    }
+    if (te->kind == TE_TUPLE) return tuple_type(ts, n, te->loc);
+    return closure_type(ts, n, te->ret ? resolve(te->ret) : ty_void);
+}
+
+// ---- tuples: values
+
+// A value that stays the same while later code runs (an element of a tuple being built).
+static Val fixed(Val v) {
+    if (v.k == VK_REG) return stable(v);
+    if (v.k != VK_MEM || !v.lvalue) return v;
+    Mem tmp = NOMEM;
+    tmp.slot = new_slot(type_size(v.ty), type_align(v.ty));
+    emit_memcpy(tmp, v.m, v.ty);
+    return v_mem(v.ty, tmp, false, false);
+}
+
+// (a, b, ...): element types from the expected tuple type, else from the elements.
+static Val gen_tuple(Expr *e, Type *hint) {
+    int n = e->nargs;
+    Type *ht = hint && hint->kind == TY_TUPLE && hint->nfields == n ? hint : NULL;
+    Val *vals = xalloc(sizeof(Val) * (size_t)(n + 1));
+    Type **ts = xalloc(sizeof(Type *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        Type *h = ht ? ht->fields[i].ty : NULL;
+        vals[i] = gen_expr(e->args[i], h);
+        if (h) vals[i] = coerce(vals[i], h, e->args[i]->loc, "tuple element");
+        if (vals[i].ty->kind == TY_VOID) error_at(e->args[i]->loc, "a tuple element cannot be `void`");
+        vals[i] = fixed(vals[i]); // later elements may change what this one was read from
+        ts[i] = vals[i].ty;
+    }
+    Type *t = ht ? ht : tuple_type(ts, n, e->loc);
+    Mem tmp = NOMEM;
+    tmp.slot = new_slot(type_size(t), type_align(t));
+    for (int i = 0; i < n; i++) {
+        Mem fm = tmp;
+        fm.disp += (int32_t)t->fields[i].offset;
+        store((Place){.ty = t->fields[i].ty, .m = fm, .mut = true}, vals[i]);
+    }
+    return v_mem(t, tmp, false, false);
+}
+
+static bool is_digits(const char *s) { return *s >= '0' && *s <= '9'; }
+
+// `t.N` on a tuple (st) at m: element N as a place. Also the errors for `.N` on other types.
+static Place tuple_elem_place(Expr *e, Type *st, Mem m, bool mut) {
+    if (st->kind != TY_TUPLE)
+        error_at(e->loc, "`.%s` is an element of a tuple, but this value has type `%s`", e->str, type_str(st));
+    if (!is_digits(e->str))
+        error_at(e->loc, "a tuple has no field `%s`: its elements are `.0` to `.%d`", e->str, st->nfields - 1);
+    int64_t i = strtoll(e->str, NULL, 10);
+    if (strlen(e->str) > 9 || i >= st->nfields)
+        error_at(e->loc, "tuple `%s` has %d elements: `.%s` is out of range (`.0` to `.%d`)", type_str(st), st->nfields,
+                 e->str, st->nfields - 1);
+    type_size(st);
+    m.disp += (int32_t)st->fields[i].offset;
+    return (Place){.ty = st->fields[i].ty, .m = m, .mut = mut};
+}
+
+// ---- tuples: destructuring
+
+// The names in tuple pattern `p` (for `let`, `var`, `for`): checked against type t.
+static void tuple_pat_check(Expr *p, Type *t, const char ***names, int *nnames) {
+    if (t->kind != TY_TUPLE)
+        error_at(p->loc, "a tuple pattern cannot take apart a value of type `%s`", type_str(t));
+    if (p->nargs != t->nfields)
+        error_at(p->loc, "this pattern has %d elements, but the value is a tuple of %d: `%s`", p->nargs, t->nfields,
+                 type_str(t));
+    for (int i = 0; i < p->nargs; i++) {
+        Expr *el = p->args[i];
+        if (el->kind == E_TUPLE) {
+            tuple_pat_check(el, t->fields[i].ty, names, nnames);
+            continue;
+        }
+        if (strcmp(el->str, "_") == 0) continue;
+        for (int j = 0; j < *nnames; j++)
+            if (strcmp((*names)[j], el->str) == 0) error_at(el->loc, "`%s` is bound twice in this pattern", el->str);
+        PUSH(*names, *nnames, el->str);
+    }
+}
+
+// Bind the names of pattern p to the elements of the tuple at m (type t). `owned`: the value is a
+// temporary nobody else uses, so aggregate elements can stay where they are.
+static void tuple_pat_bind(Expr *p, Type *t, Mem m, bool owned, bool mut, Var ***out, int *nout) {
+    type_size(t);
+    for (int i = 0; i < p->nargs; i++) {
+        Expr *el = p->args[i];
+        Type *et = t->fields[i].ty;
+        Mem em = m;
+        em.disp += (int32_t)t->fields[i].offset;
+        if (el->kind == E_TUPLE) {
+            tuple_pat_bind(el, et, em, owned, mut, out, nout);
+            continue;
+        }
+        if (strcmp(el->str, "_") == 0) continue;
+        Var *var = xalloc(sizeof *var);
+        var->name = el->str;
+        var->ty = et;
+        var->mut = mut;
+        var->m = NOMEM;
+        Val v = place_val((Place){.ty = et, .m = em}, el->loc);
+        if (!needs_memory(el->str, et)) {
+            var->in_reg = true;
+            var->reg = new_vreg(cls_of(et));
+            assign_reg(var->reg, v);
+        } else if (owned && is_agg(et)) {
+            var->m = em; // the element of the temporary becomes the variable
+        } else {
+            var->m.slot = new_slot(type_size(et), type_align(et));
+            store((Place){.ty = et, .m = var->m, .mut = true}, v);
+        }
+        PUSH(*out, *nout, var);
+    }
+}
+
+// The variables bound by the pattern become visible (after the value is complete).
+static void declare_bound(Var **vars, int n) {
+    for (int i = 0; i < n; i++) {
+        vars[i]->next = scope->vars;
+        scope->vars = vars[i];
+        slice_written(vars[i], NULL);
+    }
+}
+
+// `let (a, b) = e;` / `var (...) = e;`
+static void gen_let_tuple(Stmt *s) {
+    Expr *p = s->pats[0];
+    if (s->align_e) error_at(s->align_e->loc, "`align(N)` applies to one variable, not to the names of a tuple pattern");
+    Type *ty = s->tex ? resolve(s->tex) : NULL;
+    Val v = gen_expr(s->e, ty);
+    if (ty) v = coerce(v, ty, s->e->loc, "initializer");
+    const char **names = NULL;
+    int nnames = 0;
+    tuple_pat_check(p, v.ty, &names, &nnames);
+    Var **vars = NULL;
+    int nvars = 0;
+    tuple_pat_bind(p, v.ty, stable_mem(v.m), !v.lvalue, s->mut, &vars, &nvars);
+    declare_bound(vars, nvars);
+}
+
+// After an error in `let (a, b) = ...`: its names are poisoned (uses are skipped silently).
+static void poison_tuple_pat(Expr *p, bool mut) {
+    for (int i = 0; i < p->nargs; i++) {
+        if (p->args[i]->kind == E_TUPLE) poison_tuple_pat(p->args[i], mut);
+        else if (strcmp(p->args[i]->str, "_") != 0) declare_var(p->args[i]->str, ty_i64, mut)->poisoned = true;
+    }
+}
+
+// `for (a, b) in xs`: the element (a copy in variable xv) taken apart.
+static void bind_for_tuple(Stmt *s, Var *xv) {
+    const char **names = NULL;
+    int nnames = 0;
+    tuple_pat_check(s->pats[0], xv->ty, &names, &nnames);
+    Var **vars = NULL;
+    int nvars = 0;
+    tuple_pat_bind(s->pats[0], xv->ty, xv->m, true, false, &vars, &nvars);
+    declare_bound(vars, nvars);
+}
+
+// The type a target of `(a, b) = ...` has, when that is known without generating code (it is
+// the expected type of the value assigned to it): `x`, `x.f`, `p.f`, `a[i]`, `*p`, `t.0`, nested.
+static Type *target_type(Expr *t) {
+    Type *bt;
+    switch (t->kind) {
+    case E_IDENT: {
+        if (strcmp(t->str, "_") == 0) return NULL;
+        Var *v = find_var(t->str, t->loc);
+        return v ? v->ty : NULL;
+    }
+    case E_FIELD:
+        if (alias_unit(t->a) || !(bt = target_type(t->a))) return NULL;
+        if (bt->kind == TY_PTR) bt = bt->elem;
+        if (bt->kind == TY_TUPLE && is_digits(t->str)) {
+            int64_t i = strtoll(t->str, NULL, 10);
+            return strlen(t->str) <= 9 && i < bt->nfields ? bt->fields[i].ty : NULL;
+        }
+        if (bt->kind != TY_STRUCT || bt->sum) return NULL;
+        int fi = find_field(bt, t->str);
+        return fi >= 0 ? bt->fields[fi].ty : NULL;
+    case E_INDEX:
+        if (!t->b || t->nargs || !(bt = target_type(t->a))) return NULL;
+        if (bt->kind == TY_PTR && bt->elem->kind == TY_ARRAY) bt = bt->elem;
+        return bt->kind == TY_ARRAY || bt->kind == TY_SLICE || bt->kind == TY_PTR ? bt->elem : NULL;
+    case E_UNARY:
+        if (t->op != T_STAR || !(bt = target_type(t->a))) return NULL;
+        return bt->kind == TY_PTR && bt->elem->kind != TY_VOID ? bt->elem : NULL;
+    case E_TUPLE: {
+        Type **ts = xalloc(sizeof(Type *) * (size_t)(t->nargs + 1));
+        for (int i = 0; i < t->nargs; i++)
+            if (!(ts[i] = target_type(t->args[i]))) return NULL;
+        return tuple_type(ts, t->nargs, t->loc);
+    }
+    default: return NULL;
+    }
+}
+
+static void assign_target(Expr *t, Val v, Loc loc);
+
+// Store the elements of tuple value v (at a place nothing else changes) into targets `tu`.
+static void assign_elems(Expr *tu, Val v, Loc loc) {
+    if (v.ty->kind != TY_TUPLE)
+        error_at(tu->loc, "cannot assign a value of type `%s` to a tuple of targets", type_str(v.ty));
+    if (v.ty->nfields != tu->nargs)
+        error_at(tu->loc, "%d targets, but the value is a tuple of %d: `%s`", tu->nargs, v.ty->nfields, type_str(v.ty));
+    type_size(v.ty);
+    for (int i = 0; i < tu->nargs; i++) {
+        Mem em = v.m;
+        em.disp += (int32_t)v.ty->fields[i].offset;
+        Type *et = v.ty->fields[i].ty;
+        assign_target(tu->args[i], is_agg(et) ? v_mem(et, em, false, false) : place_val((Place){.ty = et, .m = em}, loc), loc);
+    }
+}
+
+static void assign_target(Expr *t, Val v, Loc loc) {
+    if (t->kind == E_IDENT && strcmp(t->str, "_") == 0) return;
+    if (t->kind == E_TUPLE) {
+        assign_elems(t, v, loc);
+        return;
+    }
+    Place p = gen_place(t);
+    if (p.slice_part) error_at(t->loc, "the `len` and `ptr` of a slice are read-only; assign a new slice instead");
+    if (!p.mut) {
+        clos_check_assign(t);
+        error_at(t->loc, "cannot assign: target is immutable (a `let` binding, parameter, constant or temporary)");
+    }
+    store(p, coerce(v, p.ty, t->loc, "assignment"));
+    Var *sv = slice_var(t);
+    if (sv) slice_written(sv, NULL);
+}
+
+// `(a, b) = e;`: e is evaluated completely first, then stored into the targets left to right.
+static void gen_assign_tuple(Stmt *s) {
+    if (s->op != T_ASSIGN) error_at(s->loc, "operator `%s=` cannot be applied to a tuple of targets", op_str(s->op));
+    Expr *tu = s->e, *rhs = s->e2;
+    if (rhs->kind == E_TUPLE && rhs->nargs == tu->nargs) { // element by element, typed by the targets
+        Val *vals = xalloc(sizeof(Val) * (size_t)(tu->nargs + 1));
+        for (int i = 0; i < tu->nargs; i++) {
+            Type *h = target_type(tu->args[i]);
+            vals[i] = gen_expr(rhs->args[i], h);
+            if (h) vals[i] = coerce(vals[i], h, rhs->args[i]->loc, "assignment");
+            vals[i] = fixed(vals[i]);
+        }
+        for (int i = 0; i < tu->nargs; i++) assign_target(tu->args[i], vals[i], rhs->args[i]->loc);
+        return;
+    }
+    Val v = fixed(gen_expr(rhs, NULL)); // a copy: the targets may overlap it
+    v.m = stable_mem(v.m);
+    assign_elems(tu, v, rhs->loc);
+}
+
+// ---- tuples: == and !=
+
+static void tuple_cmp_branch(int op, Val l, Val r, int bt, int bf, Loc loc);
+
+// a == b (or !=) for tuples: elementwise, each pair through the general `==` (gen_binop), left
+// to right, stopping at the first difference.
+static void tuple_cmp_branch(int op, Val l, Val r, int bt, int bf, Loc loc) {
+    if (op != T_EQ && op != T_NE)
+        error_at(loc, "operator `%s` cannot be applied to tuples (only `==` and `!=`)", op_str(op));
+    if (!type_eq(l.ty, r.ty))
+        error_at(loc, "mismatched types for `%s`: `%s` and `%s`", op_str(op), type_str(l.ty), type_str(r.ty));
+    if (op == T_NE) {
+        int t = bt;
+        bt = bf, bf = t;
+    }
+    Type *t = l.ty;
+    type_size(t);
+    Mem lm = stable_mem(l.m), rm = stable_mem(r.m);
+    for (int i = 0; i < t->nfields; i++) {
+        Type *et = t->fields[i].ty;
+        Mem a = lm, b = rm;
+        a.disp += (int32_t)t->fields[i].offset;
+        b.disp += (int32_t)t->fields[i].offset;
+        Val ea = is_agg(et) ? v_mem(et, a, true, false) : place_val((Place){.ty = et, .m = a}, loc);
+        Val eb = is_agg(et) ? v_mem(et, b, true, false) : place_val((Place){.ty = et, .m = b}, loc);
+        int next = i + 1 < t->nfields ? new_block() : bt;
+        if (et->kind == TY_TUPLE) {
+            tuple_cmp_branch(T_EQ, ea, eb, next, bf, loc);
+        } else {
+            Val c = gen_binop(T_EQ, ea, eb, loc);
+            if (c.k == VK_IMM) jump(c.imm ? next : bf);
+            else INS(.op = OP_BR, .cc = CC_NE, .a = c.reg, .b_imm = true, .imm = 0, .t1 = next, .t2 = bf);
+            terminated = true;
+        }
+        if (next != bt) start_block(next);
+    }
+}
+
+static Val tuple_compare(int op, Val l, Val r, Loc loc) {
+    int t = new_vreg(CLS_GP), bt = new_block(), bf = new_block(), bend = new_block();
+    tuple_cmp_branch(op, l, r, bt, bf, loc);
+    start_block(bt);
+    INS(.op = OP_IMM, .dst = t, .imm = 1);
+    jump(bend);
+    start_block(bf);
+    INS(.op = OP_IMM, .dst = t, .imm = 0);
+    start_block(bend);
+    Val v = v_reg(ty_bool, t);
+    v.is_var = true;
+    return v;
+}
+
+// ---- closures: values
+
+// The closure value of plain function value `fv` (or `null`): the code, no captured values.
+static Val closure_of_fn(Type *ct, Val fv) {
+    Mem tmp = NOMEM;
+    tmp.slot = new_slot(CLOSURE_BYTES, 8);
+    if (fv.k == VK_IMM && fits32(fv.imm)) INS(.op = OP_STORE, .m = tmp, .b_imm = true, .imm = fv.imm, .size = 8);
+    else INS(.op = OP_STORE, .m = tmp, .a = val_reg(fv), .size = 8);
+    return v_mem(ct, tmp, false, false);
+}
+
+// coerce(): `fn(A) R` -> `|A| R`, and `null` -> a closure type.
+static bool clos_coerce(Val v, Type *to, Val *out) {
+    if (v.ty->kind == TY_FN && type_eq(v.ty, to->elem)) {
+        *out = closure_of_fn(to, v);
+        return true;
+    }
+    if (v.k == VK_IMM && v.imm == 0 && v.ty->kind == TY_PTR && v.ty->elem->kind == TY_VOID) { // null
+        *out = closure_of_fn(to, v);
+        return true;
+    }
+    return false;
+}
+
+// prep_cmp(): `f == null` / `f != null` for a closure f compares its code pointer.
+static void clos_null_cmp(int tok, Val *l, Val *r, Loc loc) {
+    Val *c = l->ty->kind == TY_CLOSURE ? l : r->ty->kind == TY_CLOSURE ? r : NULL, *o = c == l ? r : l;
+    if (!c) return;
+    bool null = o->k == VK_IMM && o->imm == 0 && is_ptrlike(o->ty);
+    if (!null || (tok != T_EQ && tok != T_NE))
+        error_at(loc, "a closure can only be compared with `null` (`==`, `!=`), not with `%s`", type_str(o->ty));
+    int code = new_vreg(CLS_GP);
+    INS(.op = OP_LOAD, .dst = code, .m = c->m, .size = 8);
+    *c = v_reg(ptr_to(ty_void), code);
+    *o = v_imm(ptr_to(ty_void), 0);
+}
+
+// ---- closures: compiling a literal
+
+typedef struct {
+    const char *name;
+    Var *src;     // the variable read when the closure value is made (in the enclosing function)
+    Type *ty;
+    int64_t off;  // its place in the closure value (8 + its offset in the environment)
+} Capture;
+
+typedef struct ClosCtx {
+    struct ClosCtx *parent; // the closure the literal is written in, if any
+    Scope *outer;           // the scopes where the literal is: the variables it can capture
+    Scope *root;            // the closure's outermost scope (its parameters; captures are added to it)
+    int env_reg;            // its hidden last parameter: the address of the closure value
+    int64_t env_used;
+    Capture *caps;
+    int ncaps;
+    const char *self_name;  // a local function: its name (`name(...)` in its body calls itself)
+    Fn *fn;
+    int *self_calls;        // block, instruction of every call of itself (pairs)
+    int nself;              // (the length of self_calls)
+} ClosCtx;
+
+// local_var(): `name` is no variable of the closure being compiled; is it one of an enclosing
+// function? Then it is captured: a read-only copy in the closure's environment.
+static Var *clos_capture_in(ClosCtx *c, const char *name) {
+    if (c->self_name && strcmp(c->self_name, name) == 0) {
+        if (c != clos_cur)
+            error_at(cur_loc, "a closure inside the local function `%s` cannot use it (not supported: call it in `%s` itself)",
+                     name, name);
+        return NULL;
+    }
+    Var *src = NULL;
+    for (Scope *s = c->outer; s && !src; s = s->parent)
+        for (Var *v = s->vars; v; v = v->next)
+            if (strcmp(v->name, name) == 0) {
+                if (v->poisoned) error_silent();
+                src = v;
+                break;
+            }
+    if (!src && c->parent) src = clos_capture_in(c->parent, name);
+    if (!src) return NULL;
+    Type *t = src->ty;
+    int64_t al = type_align(t), off = (c->env_used + al - 1) / al * al;
+    c->env_used = off + type_size(t);
+    Capture cap = {name, src, t, 8 + off};
+    PUSH(c->caps, c->ncaps, cap);
+    Var *v = xalloc(sizeof *v);
+    v->name = name;
+    v->ty = t;
+    v->m = NOMEM;
+    v->m.base = c->env_reg;
+    v->m.disp = (int32_t)(8 + off);
+    v->captured = true;
+    v->next = c->root->vars;
+    c->root->vars = v;
+    return v;
+}
+
+static Var *clos_capture(const char *name) { return clos_capture_in(clos_cur, name); }
+
+// The variable named by the root of place expression `t` (`x`, `x.f`, `x[i]`), if it is a capture.
+static Var *captured_root(Expr *t) {
+    while (t->kind == E_FIELD || t->kind == E_INDEX) t = t->a;
+    if (t->kind != E_IDENT || !clos_cur) return NULL;
+    Var *v = find_var(t->str, t->loc);
+    return v && v->captured ? v : NULL;
+}
+
+static void capture_error(Var *v, Expr *at, const char *what) {
+    error_help("to change the variable itself, capture a pointer to it: `let p = &%s;` before the closure, then `*p` inside", v->name);
+    error_at(at->loc, "`%s` is captured by value: the closure has its own read-only copy, which cannot be %s", v->name, what);
+}
+
+// S_ASSIGN to an immutable place: say so if it is a captured variable.
+static void clos_check_assign(Expr *t) {
+    Var *v = captured_root(t);
+    if (v) capture_error(v, t, "assigned");
+}
+
+// The type of x when x (`v`, `v.f`, `v[i]`, ...) is part of the closure's own copy of a captured
+// variable *v; NULL when it is not (no capture, or reached through a pointer or a slice).
+static Type *captured_part(Expr *x, Var **out) {
+    Var *v = captured_root(x);
+    if (!v) return NULL;
+    Expr *path[64];
+    int n = 0;
+    for (Expr *k = x; (k->kind == E_FIELD || k->kind == E_INDEX) && n < 64; k = k->a) path[n++] = k;
+    Type *t = v->ty;
+    for (int i = n - 1; i >= 0; i--) {
+        if (path[i]->kind == E_INDEX) {
+            if (t->kind != TY_ARRAY) return NULL;
+            t = t->elem;
+        } else {
+            if (t->kind != TY_STRUCT && t->kind != TY_TUPLE) return NULL;
+            int fi = t->kind == TY_STRUCT && t->sum ? -1 : find_field(t, path[i]->str);
+            if (fi < 0) return NULL;
+            t = t->fields[fi].ty;
+        }
+    }
+    *out = v;
+    return t;
+}
+
+// `&x` where x (or the part of it that `x.f`, `x[i]` name) is a captured copy.
+static void clos_check_addr(Expr *x) {
+    Var *v;
+    if (captured_part(x, &v)) capture_error(v, x, "pointed to (it lives in the closure value)");
+}
+
+// `x.m(...)` on a captured struct value, where m takes `self: *T`: it would change the copy.
+static void clos_check_method(Expr *c) {
+    Var *v;
+    Type *t = captured_part(c->a, &v);
+    if (!t || t->kind != TY_STRUCT || (!t->sum && find_field(t, c->str) >= 0)) return;
+    Decl *tmpl;
+    Fn *m = find_method(t, c->str, c->loc, &tmpl);
+    bool by_ptr = m ? m->ty->nparams && m->ty->params[0]->kind == TY_PTR
+                    : tmpl && tmpl->nparams && tmpl->params[0].tex->kind == TE_PTR;
+    if (!by_ptr) return;
+    error_help("to change the variable itself, capture a pointer to it: `let p = &%s;` before the closure, then `p.%s(...)` inside",
+               v->name, c->str);
+    error_at(start_loc(c), "`%s` is captured by value: calling `%s` (which takes `self: *%s`) would change the closure's read-only copy",
+             v->name, c->str, t->name);
+}
+
+// The per-function state of gen.c: saved around the compilation of a closure's body.
+typedef struct {
+    Func *F;
+    int cur, sret_reg, loop_depth, defer_depth, nchecked, ncold_fn, ncold_loop;
+    bool terminated, fn_failed, in_body, keep_checked, is_bind_ok;
+    Scope *scope;
+    Loop *loop;
+    Type *fn_ret;
+    Map addr_taken, addr_direct, undef_reported, nonneg;
+    Loc cur_loc;
+    Checked checked[8];
+    RangeFact *range_facts;
+    int *cold_fn, *cold_loop;
+    int fail_tail[NFAIL];
+    const char *fail_file;
+    Expr *addr_of_index;
+    ClosCtx *clos_cur;
+    jmp_buf *recover;
+} FnState;
+
+static void fn_state(FnState *s, bool restore) {
+#define FS(x) (restore ? ((x) = s->x) : (s->x = (x)))
+    FS(F), FS(cur), FS(sret_reg), FS(loop_depth), FS(defer_depth), FS(nchecked), FS(ncold_fn), FS(ncold_loop);
+    FS(terminated), FS(fn_failed), FS(in_body), FS(keep_checked), FS(is_bind_ok);
+    FS(scope), FS(loop), FS(fn_ret), FS(addr_taken), FS(addr_direct), FS(undef_reported), FS(nonneg);
+    FS(cur_loc), FS(range_facts), FS(cold_fn), FS(cold_loop), FS(fail_file), FS(addr_of_index), FS(clos_cur);
+#undef FS
+    if (restore) {
+        memcpy(checked, s->checked, sizeof checked);
+        memcpy(fail_tail, s->fail_tail, sizeof fail_tail);
+        g_recover = s->recover;
+    } else {
+        memcpy(s->checked, checked, sizeof checked);
+        memcpy(s->fail_tail, fail_tail, sizeof fail_tail);
+        s->recover = g_recover;
+    }
+}
+
+static Map clos_count, clos_used; // per enclosing function: closures so far; symbols taken
+static bool *clos_fn_ids;          // per function id: the code of a closure (compiled where it is
+static int clos_fn_cap;            // written, so step 6 of gen_module leaves it alone)
+
+static void mark_clos_fn(int id) {
+    if (id >= clos_fn_cap) {
+        int cap = 2 * (id + 1);
+        bool *n = xalloc((size_t)cap);
+        if (clos_fn_cap) memcpy(n, clos_fn_ids, (size_t)clos_fn_cap);
+        clos_fn_ids = n, clos_fn_cap = cap;
+    }
+    clos_fn_ids[id] = true;
+}
+
+static bool is_clos_fn(int id) { return id < clos_fn_cap && clos_fn_ids[id]; }
+
+// The symbol of a closure in `outer`: `outer.closure1`, ...; a local function `outer.name`.
+static const char *clos_symbol(const char *outer, const char *name) {
+    for (int k = 1;; k++) {
+        const char *s;
+        if (name) {
+            s = k == 1 ? sfmt("%s.%s", outer, name) : sfmt("%s.%s.%d", outer, name, k);
+        } else {
+            intptr_t n = (intptr_t)map_get(&clos_count, outer) + 1;
+            map_put(&clos_count, outer, (void *)n);
+            s = sfmt("%s.closure%d", outer, (int)n);
+        }
+        if (!map_get(&clos_used, s)) {
+            map_put(&clos_used, s, (void *)1);
+            return s;
+        }
+    }
+}
+
+static const char *plural(int n) { return n == 1 ? "" : "s"; }
+
+// The `fn` or closure type `hint` written for a parameter of a generic whose type parameters are
+// not all known yet: with the parameter types when those are known (the result may not be: it
+// is ty_infer then, and the closure's body decides it). NULL if a parameter type is unknown.
+static Type *clos_partial_hint(TypeExpr *te, TEnv *env) {
+    if (te->kind != TE_FN && te->kind != TE_CLOSURE) return NULL;
+    if (!ty_infer) ty_infer = new_type(TY_VOID);
+    Type **ps = xalloc(sizeof(Type *) * (size_t)(te->nparams + 1));
+    for (int i = 0; i < te->nparams; i++) {
+        if (mentions_unbound(te->params[i], env)) return NULL;
+        ps[i] = resolve_in(te->params[i], env);
+    }
+    Type *ret = !te->ret ? ty_void : mentions_unbound(te->ret, env) ? ty_infer : resolve_in(te->ret, env);
+    Type *h = new_type(te->kind == TE_FN ? TY_FN : TY_CLOSURE);
+    h->params = ps;
+    h->nparams = te->nparams;
+    h->ret = ret;
+    return h;
+}
+
+// Compile the body of closure literal `e` (expected type `hint`) as a function of its own, named
+// after `outer` (local symbol if `local`). Its captures are in *ctx when it returns.
+static Fn *gen_closure_fn(Expr *e, Type *hint, const char *outer, bool local, ClosCtx *ctx) {
+    ClosureLit *cl = e->clos;
+    if (!ty_infer) ty_infer = new_type(TY_VOID);
+    Type *hp = hint && (hint->kind == TY_FN || hint->kind == TY_CLOSURE) ? hint : NULL;
+    if (hp && hp->nparams != cl->nparams)
+        error_at(e->loc, "this %s takes %d parameter%s, but `%s` takes %d", cl->short_form ? "closure" : "function",
+                 cl->nparams, plural(cl->nparams), type_str(hp), hp->nparams);
+    Type **pts = xalloc(sizeof(Type *) * (size_t)(cl->nparams + 1));
+    for (int i = 0; i < cl->nparams; i++) {
+        Param *p = &cl->params[i];
+        if (p->tex) {
+            pts[i] = resolve(p->tex);
+            if (hp && !type_eq(pts[i], hp->params[i]))
+                error_at(p->loc, "parameter `%s` has type `%s` here, but `%s` expects `%s`", p->name, type_str(pts[i]),
+                         type_str(hp), type_str(hp->params[i]));
+        } else if (hp) {
+            pts[i] = hp->params[i];
+        } else {
+            error_at(p->loc, "cannot infer the type of parameter `%s`: write it (`|%s: T| ...`), or use the closure where a function type is expected",
+                     p->name, p->name);
+        }
+        if (pts[i]->kind == TY_VOID) error_at(p->loc, "parameter `%s` cannot have type `void`", p->name);
+        for (int j = 0; j < i; j++)
+            if (strcmp(cl->params[j].name, p->name) == 0 && strcmp(p->name, "_") != 0)
+                error_at(p->loc, "duplicate parameter `%s`", p->name);
+    }
+    Type *ret = NULL; // NULL: the type of the first `return`
+    if (!cl->short_form) {
+        ret = cl->ret ? resolve(cl->ret) : ty_void;
+        if (hp && hp->ret != ty_infer && !type_eq(ret, hp->ret))
+            error_at(e->loc, "this function returns `%s`, but `%s` is expected", type_str(ret), type_str(hp));
+    } else if (hp && hp->ret != ty_infer) {
+        ret = hp->ret;
+    }
+    Type *ft = fn_type_of(pts, cl->nparams, ret ? ret : ty_infer);
+    Stmt *body = cl->body;
+    if (!body) { // `|x| expr`: the expression is returned (or evaluated, for a `void` result)
+        Stmt *r = xalloc(sizeof *r);
+        r->kind = ret && ret->kind == TY_VOID ? S_EXPR : S_RETURN;
+        r->loc = e->a->loc;
+        r->e = e->a;
+        body = xalloc(sizeof *body);
+        body->kind = S_BLOCK;
+        body->loc = e->a->loc;
+        PUSH(body->stmts, body->nstmts, r);
+    }
+
+    const char *sym = clos_symbol(outer, cl->name);
+    Decl *d = xalloc(sizeof *d);
+    d->kind = D_FN;
+    d->loc = e->loc;
+    d->name = d->key = sym;
+    d->unit = unit_of(e->loc);
+    d->params = cl->params;
+    d->nparams = cl->nparams;
+    d->body = body;
+    Fn *f = xalloc(sizeof *f);
+    *f = (Fn){sym, ft, d, nfn_list, tenv, cur_inst};
+    add_func(f, sym, d, NULL);
+    mark_clos_fn(f->id);
+    if (local) g_mod.funcs[f->id]->local = true;
+
+    // the closure's function, compiled now; the enclosing one's state waits
+    FnState saved;
+    fn_state(&saved, false);
+    *ctx = (ClosCtx){clos_cur, scope, NULL, -1, 0, NULL, 0, cl->name, f, NULL, 0};
+    jmp_buf jb;
+    if (setjmp(jb)) { // an error outside the statements of the body
+        fn_state(&saved, true);
+        fn_failed = true;
+        error_silent();
+    }
+    g_recover = &jb;
+    clos_cur = ctx;
+    F = g_mod.funcs[f->id];
+    cur = 0;
+    terminated = true;
+    scope = NULL;
+    loop = NULL;
+    fn_ret = ft->ret;
+    loop_depth = defer_depth = 0;
+    addr_taken = (Map){0};
+    addr_direct = (Map){0};
+    undef_reported = (Map){0};
+    fn_failed = false;
+    nonneg = (Map){0};
+    for (int i = 0; i < cl->nparams; i++) map_put(&nonneg, cl->params[i].name, (void *)2);
+    scan_nonneg(body);
+    nchecked = ncold_fn = ncold_loop = 0;
+    cold_fn = cold_loop = NULL;
+    range_facts = NULL;
+    keep_checked = is_bind_ok = false;
+    addr_of_index = NULL;
+    for (int k = 0; k < NFAIL; k++) fail_tail[k] = -1;
+    scan_stmt(body);
+    cur_loc = e->loc;
+    start_block(new_block());
+    push_scope();
+    ctx->root = scope;
+    int *params = xalloc(sizeof(int) * (size_t)(cl->nparams + 3));
+    int np = 0;
+    sret_reg = -1;
+    if (ret && is_agg(ret)) params[np++] = sret_reg = new_vreg(CLS_GP);
+    for (int i = 0; i < cl->nparams; i++) params[np++] = new_vreg(is_agg(pts[i]) ? CLS_GP : cls_of(pts[i]));
+    ctx->env_reg = new_vreg(CLS_GP); // a parameter if anything is captured (added below)
+    INS(.op = OP_ENTRY, .args = params, .nargs = np);
+    for (int i = 0; i < cl->nparams; i++) {
+        Type *pt = pts[i];
+        int preg = params[i + (sret_reg >= 0)];
+        if (strcmp(cl->params[i].name, "_") == 0) continue;
+        Var *v = declare_var(cl->params[i].name, pt, false);
+        if (is_agg(pt)) {
+            v->m.base = preg;
+            slice_written(v, NULL);
+        } else if (needs_memory(v->name, pt)) {
+            v->m.slot = new_slot(type_size(pt), type_align(pt));
+            INS(.op = OP_STORE, .m = v->m, .a = preg, .size = (uint8_t)type_size(pt));
+        } else {
+            v->in_reg = true;
+            v->reg = preg;
+        }
+    }
+    in_body = true;
+    gen_block(body);
+    bool failed = fn_failed;
+    if (!failed) {
+        if (!terminated) {
+            if (fn_ret->kind == TY_VOID) INS(.op = OP_RET); // (also ty_infer: nothing was returned)
+            else if (cur_reachable())
+                error_at(e->loc, cl->name ? "function `%s` can reach its end without returning a value"
+                                          : "this closure can reach its end without returning a value%s",
+                         cl->name ? cl->name : "");
+            else INS(.op = OP_RET);
+        }
+        terminated = true;
+        cur_loc = e->loc;
+        place_loop_stubs(0, -1);
+        gen_fail_tails();
+        if (fn_ret == ty_infer) fn_ret = ty_void;
+        ft->ret = fn_ret;
+        Ins *en = &F->blocks[0].ins[0];
+        if (ctx->ncaps) { // the hidden last parameter
+            int *na = xalloc(sizeof(int) * (size_t)(en->nargs + 2));
+            memcpy(na, en->args, sizeof(int) * (size_t)en->nargs);
+            na[en->nargs] = ctx->env_reg;
+            en->args = na;
+            en->nargs++;
+        } else { // a plain function after all: its calls of itself pass no environment
+            for (int i = 0; i + 1 < ctx->nself; i += 2) F->blocks[ctx->self_calls[i]].ins[ctx->self_calls[i + 1]].nargs--;
+        }
+    }
+    fn_state(&saved, true);
+    if (failed) {
+        fn_failed = true;
+        error_silent();
+    }
+    if (ctx->env_used > CLOSURE_ENV_BYTES) {
+        StrBuf sb = {0};
+        for (int i = 0; i < ctx->ncaps; i++)
+            sb_printf(&sb, "%s`%s` (%lld byte%s)", i == 0 ? "" : i == ctx->ncaps - 1 ? " and " : ", ", ctx->caps[i].name,
+                      (long long)type_size(ctx->caps[i].ty), plural((int)type_size(ctx->caps[i].ty)));
+        int big = 0, clo = -1;
+        for (int i = 0; i < ctx->ncaps; i++) {
+            if (type_size(ctx->caps[i].ty) > type_size(ctx->caps[big].ty)) big = i;
+            if (ctx->caps[i].ty->kind == TY_CLOSURE) clo = i;
+        }
+        if (clo >= 0)
+            error_help("a closure cannot hold another closure (%d bytes): capture a pointer to `%s`, to a copy that lives as long as this closure (e.g. one made with `alloc`)",
+                       CLOSURE_BYTES, ctx->caps[clo].name);
+        else
+            error_help("capture a pointer instead (`let p = &%s;` before the closure), or put the values in a struct and capture a pointer to it",
+                       ctx->caps[big].name);
+        error_at(e->loc, "this closure captures %s: %lld bytes, but a closure holds at most %d bytes of captured values",
+                 sb.s, (long long)ctx->env_used, CLOSURE_ENV_BYTES);
+    }
+    for (int i = 0; i < ctx->ncaps; i++)
+        if (type_align(ctx->caps[i].ty) > 8)
+            error_at(e->loc, "this closure captures `%s`, whose type `%s` needs an alignment of %lld; capture a pointer to it",
+                     ctx->caps[i].name, type_str(ctx->caps[i].ty), (long long)type_align(ctx->caps[i].ty));
+    return f;
+}
+
+// A closure literal in an expression: a plain function if it captures nothing (a closure
+// value when one is expected), else a closure value holding copies of what it captured.
+static Val gen_closure(Expr *e, Type *hint) {
+    ClosCtx ctx;
+    Fn *f = gen_closure_fn(e, hint, F->name ? F->name : "global", F->local, &ctx);
+    if (!ctx.ncaps) {
+        Val fv = fn_value(f);
+        if (hint && hint->kind == TY_CLOSURE) return closure_of_fn(closure_type(f->ty->params, f->ty->nparams, f->ty->ret), fv);
+        return fv;
+    }
+    if (hint && hint->kind == TY_FN) {
+        StrBuf sb = {0};
+        for (int i = 0; i < ctx.ncaps && i < 3; i++)
+            sb_printf(&sb, "%s`%s`", i == 0 ? "" : i == ctx.ncaps - 1 || i == 2 ? " and " : ", ", ctx.caps[i].name);
+        if (ctx.ncaps > 3) sb_puts(&sb, " ...");
+        error_help("a plain function type holds no captured values; where you can, take a closure type `%s` instead",
+                   type_str(closure_type(hint->params, hint->nparams, hint->ret)));
+        error_at(e->loc, "this closure captures %s, so it cannot be a plain `%s`", sb.s, type_str(hint));
+    }
+    Type *ct = closure_type(f->ty->params, f->ty->nparams, f->ty->ret);
+    Mem tmp = NOMEM;
+    tmp.slot = new_slot(CLOSURE_BYTES, 8);
+    INS(.op = OP_STORE, .m = tmp, .a = fn_value(f).reg, .size = 8);
+    for (int i = 0; i < ctx.ncaps; i++) {
+        Capture *c = &ctx.caps[i];
+        Var *src = c->src;
+        Val v = place_val((Place){.ty = src->ty, .is_reg = src->in_reg, .reg = src->reg, .m = src->m}, e->loc);
+        Mem dm = tmp;
+        dm.disp += (int32_t)c->off;
+        store((Place){.ty = c->ty, .m = dm, .mut = true}, v);
+    }
+    return v_mem(ct, tmp, false, false);
+}
+
+// A closure literal in a global initializer (it can capture nothing): its function.
+static Fn *const_closure(Expr *e, Type *t, int sym) {
+    ClosCtx ctx;
+    Scope *saved = scope;
+    scope = NULL;
+    Fn *f = gen_closure_fn(e, t, g_mod.syms[sym].name ? g_mod.syms[sym].name : "global", g_mod.syms[sym].local, &ctx);
+    scope = saved;
+    return f;
+}
+
+// ---- closures: calls
+
+// The call `e` of a function of type fty: directly (fn >= 0) or through vreg `callee`, with the
+// closure's address `env` (>= 0) as the hidden last argument.
+static Val emit_call(Expr *e, Type *fty, int fn, int callee, int env) {
+    if (e->nargs != fty->nparams)
+        error_at(e->loc, "wrong number of arguments: expected %d, found %d", fty->nparams, e->nargs);
+    int *args = xalloc(sizeof(int) * (size_t)(e->nargs + 3));
+    int n = 0;
+    Mem ret_mem = NOMEM;
+    if (is_agg(fty->ret)) {
+        ret_mem.slot = new_slot(type_size(fty->ret), type_align(fty->ret));
+        n++;
+    }
+    for (int i = 0; i < e->nargs; i++) {
+        Type *pt = fty->params[i];
+        Val a = coerce(gen_expr(e->args[i], pt), pt, e->args[i]->loc, "argument");
+        args[n++] = is_agg(pt) ? agg_arg(a) : val_reg(a);
+    }
+    if (is_agg(fty->ret)) args[0] = mem_addr(ret_mem);
+    if (env >= 0) args[n++] = env;
+    int d = is_agg(fty->ret) || fty->ret->kind == TY_VOID ? -1 : new_vreg(cls_of(fty->ret));
+    if (fn >= 0) {
+        add_ref(fn);
+        INS(.op = OP_CALL, .dst = d, .fn = fn, .args = args, .nargs = n);
+    } else {
+        INS(.op = OP_CALLI, .dst = d, .a = callee, .args = args, .nargs = n);
+    }
+    if (is_agg(fty->ret)) return v_mem(fty->ret, ret_mem, false, false);
+    return d < 0 ? v_void() : v_reg(fty->ret, d);
+}
+
+static bool expr_has_call(Expr *e) {
+    if (!e) return false;
+    if (e->kind == E_CALL) return true;
+    if (e->kind == E_CLOSURE) return false; // making a closure runs none of its code
+    if (expr_has_call(e->a) || expr_has_call(e->b) || expr_has_call(e->c)) return true;
+    for (int i = 0; i < e->nargs; i++)
+        if (expr_has_call(e->args[i])) return true;
+    return false;
+}
+
+// `f(args)` where the callee `c` gave the closure value cv. The call uses the closure as it was
+// before the arguments: a closure in memory that a call among the arguments could change is
+// copied first (a local variable whose address is never taken cannot change).
+static Val call_closure(Expr *e, Expr *c, Val cv) {
+    Mem m = cv.m;
+    bool private_local = c->kind == E_IDENT && local_var(c->str) && !map_get(&addr_taken, c->str);
+    if (cv.lvalue && !private_local) {
+        bool calls = false;
+        for (int i = 0; i < e->nargs && !calls; i++) calls = expr_has_call(e->args[i]);
+        if (calls) {
+            Mem tmp = NOMEM;
+            tmp.slot = new_slot(CLOSURE_BYTES, 8);
+            emit_memcpy(tmp, m, cv.ty);
+            m = tmp;
+        }
+    }
+    m = stable_mem(m);
+    int code = new_vreg(CLS_GP);
+    INS(.op = OP_LOAD, .dst = code, .m = m, .size = 8);
+    return emit_call(e, cv.ty->elem, -1, code, mem_addr(m));
+}
+
+// gen_call(): calls compiled here - a local function calling itself, and `t.0(x)` (a function
+// or closure that is an element of a tuple).
+static bool clos_special_call(Expr *e, Val *out) {
+    Expr *c = e->a;
+    if (c->kind == E_FIELD && clos_cur) clos_check_method(c);
+    if (c->kind == E_IDENT && clos_cur && clos_cur->self_name && strcmp(c->str, clos_cur->self_name) == 0) {
+        for (Scope *s = scope; s; s = s->parent) // a variable or parameter of that name hides it
+            for (Var *v = s->vars; v; v = v->next)
+                if (strcmp(v->name, c->str) == 0) return false;
+        ClosCtx *k = clos_cur;
+        *out = emit_call(e, k->fn->ty, k->fn->id, -1, k->env_reg);
+        int bi = cur, ii = F->blocks[cur].n - 1;
+        PUSH(k->self_calls, k->nself, bi);
+        PUSH(k->self_calls, k->nself, ii);
+        return true;
+    }
+    if (c->kind == E_FIELD && is_digits(c->str)) {
+        Val cv = gen_expr(c, NULL);
+        if (cv.ty->kind == TY_CLOSURE) *out = call_closure(e, c, cv);
+        else if (cv.ty->kind == TY_FN) *out = emit_call(e, cv.ty, -1, val_reg(stable(cv)), -1);
+        else error_at(c->loc, "cannot call a value of type `%s`", type_str(cv.ty));
+        return true;
+    }
+    return false;
+}
+
+// gen_expr(E_IDENT): a local function's own name is not a value in its body (v1).
+static void clos_check_self_value(Expr *e) {
+    if (!clos_cur || !clos_cur->self_name || strcmp(e->str, clos_cur->self_name) != 0) return;
+    for (Scope *s = scope; s; s = s->parent)
+        for (Var *v = s->vars; v; v = v->next)
+            if (strcmp(v->name, e->str) == 0) return;
+    error_at(e->loc, "the local function `%s` can call itself, but cannot use itself as a value in its own body", e->str);
+}
+
+// gen_try(): before its first `return` a closure without a written result type has none.
+static void clos_check_try(Expr *e) {
+    if (fn_ret == ty_infer)
+        error_at(e->loc, "`try` needs the closure's result type: write it (`fn(...) R { ... }`), or return a value before the `try`");
+}
+
+// S_RETURN in a closure whose result type is that of its first `return` (fn_ret == ty_infer).
+static void clos_return_infer(Stmt *s) {
+    Val v = s->e ? gen_expr(s->e, NULL) : v_void();
+    if (v.ty->kind == TY_VOID) {
+        fn_ret = ty_void;
+        run_defers(scope, NULL);
+        INS(.op = OP_RET);
+        terminated = true;
+        return;
+    }
+    fn_ret = v.ty;
+    if (is_agg(v.ty)) { // an aggregate result: the hidden result pointer comes first
+        sret_reg = new_vreg(CLS_GP);
+        Ins *en = &F->blocks[0].ins[0];
+        int *na = xalloc(sizeof(int) * (size_t)(en->nargs + 2));
+        na[0] = sret_reg;
+        memcpy(na + 1, en->args, sizeof(int) * (size_t)en->nargs);
+        en->args = na;
+        en->nargs++;
+    }
+    gen_return(v, false);
+}
+
+// ---- tuples: patterns (with the machinery of sum types: a tuple is one constructor whose
+// fields are its elements)
+
+// resolve_pat() for a tuple type, or for a tuple pattern `(p, q)`.
+static CPat *resolve_tuple_pat(Expr *p, Type *t, bool top, PatCtx *pc) {
+    if (t->kind != TY_TUPLE)
+        error_at(start_loc(p), "a tuple pattern cannot match a value of type `%s`", type_str(t));
+    if (p->kind == E_IDENT && !top) { // a name: a binding of the whole tuple
+        CPat *c = new_cpat(CP_BIND, t, p->loc);
+        c->name = p->str;
+        pat_bind(pc, p->str, t, p->loc);
+        return c;
+    }
+    if (p->kind != E_TUPLE)
+        error_at(start_loc(p), "expected a tuple pattern `(a, b, ...)` or `_` for a value of type `%s`", type_str(t));
+    if (p->nargs != t->nfields)
+        error_at(p->loc, "this pattern has %d elements, but the value is a tuple of %d: `%s`", p->nargs, t->nfields,
+                 type_str(t));
+    type_size(t);
+    CPat *c = new_cpat(CP_TUPLE, t, p->loc);
+    c->nsubs = t->nfields;
+    c->subs = xalloc(sizeof(CPat *) * (size_t)(t->nfields + 1));
+    for (int k = 0; k < t->nfields; k++) c->subs[k] = resolve_pat(p->args[k], t->fields[k].ty, false, pc);
+    return c;
+}
+
+// pat_missing_text() for a tuple: an example of what no arm matches, or NULL.
+static const char *tuple_missing_text(PatRows rows, Type *t) {
+    CPat *w[1];
+    Type *ts[1] = {t};
+    if (!pat_missing(rows, ts, 1, w)) return NULL;
+    StrBuf sb = {0};
+    sb_puts(&sb, "`");
+    cpat_str(&sb, w[0]);
+    sb_puts(&sb, "`");
+    return sb.s;
+}
+
+// ---- global initializers
+
+// const_init() for a tuple, a closure (a function, a literal that captures nothing, null), and a
+// function literal where a `fn` is expected. False: not a constant of type t.
+static bool clos_const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
+    DataReloc dr = {sym, off, -1, -1, 0};
+    if (t->kind == TY_TUPLE) {
+        if (e->kind != E_TUPLE || e->nargs != t->nfields) return false;
+        type_size(t);
+        for (int i = 0; i < e->nargs; i++) const_init(e->args[i], t->fields[i].ty, sym, buf, off + t->fields[i].offset);
+        return true;
+    }
+    if (e->kind == E_NULL) return true; // a zero closure
+    Fn *f = NULL;
+    if (e->kind == E_CLOSURE) {
+        f = const_closure(e, t, sym);
+    } else if (e->kind == E_IDENT || (e->kind == E_UNARY && e->op == T_AMP && e->a->kind == E_IDENT) ||
+               (e->kind == E_FIELD && e->a->kind == E_IDENT)) {
+        f = const_fn(e->kind == E_UNARY ? e->a : e);
+        if (f && !type_eq(f->ty, t->kind == TY_CLOSURE ? t->elem : t)) f = NULL;
+    }
+    if (!f) return false;
+    dr.target_fn = f->id;
+    PUSH(g_mod.drelocs, g_mod.ndrelocs, dr);
+    return true;
 }
 
 // Loops are bracketed by loop_begin/loop_end so the optimizer knows their extent.
@@ -3800,11 +6254,13 @@ static void gen_body(Stmt *s) {
 }
 
 static void gen_stmt_inner(Stmt *s);
+static bool asm_assigns(Stmt *s, const char *name);
 
 // Does the statement assign to a variable called `name`?
 static bool assigns_name(Stmt *s, const char *name) {
     if (!s) return false;
     if (s->kind == S_ASSIGN && s->e->kind == E_IDENT && strcmp(s->e->str, name) == 0) return true;
+    if (s->kind == S_ASM && asm_assigns(s, name)) return true;
     if (assigns_name(s->body, name) || assigns_name(s->els, name)) return true;
     for (int i = 0; i < s->nstmts; i++)
         if (assigns_name(s->stmts[i], name)) return true;
@@ -3862,6 +6318,11 @@ static void scan_nonneg(Stmt *s) {
              ((s->op == T_ASSIGN && s->e2->ival < ((uint64_t)1 << 62)) || (s->op == T_PLUS && s->e2->ival <= 16));
     } else if (s->kind == S_FOR) {
         name = s->name;
+    } else if (s->kind == S_ASM) { // an asm output can be anything
+        for (int i = 0; i < s->asmst->nops; i++) {
+            AsmOpnd *o = &s->asmst->ops[i];
+            if ((o->dir == AD_OUT || o->dir == AD_INOUT) && o->e->kind == E_IDENT) map_put(&nonneg, o->e->str, (void *)2);
+        }
     }
     if (name && (!ok || !map_get(&nonneg, name))) map_put(&nonneg, name, (void *)(intptr_t)(ok ? 1 : 2));
     scan_nonneg(s->body);
@@ -4005,7 +6466,7 @@ static void gen_foreach(Stmt *s) {
     Mem em = base;
     mem_index(&em, idx, type_size(elem));
     Val ev = place_val((Place){.ty = elem, .m = em}, s->loc);
-    Var *xv = declare_var(s->name, elem, false);
+    Var *xv = declare_var(s->name ? s->name : "(element)", elem, false); // (`for (a, b) in`: taken apart below)
     if (needs_memory(s->name, elem)) {
         xv->m.slot = new_slot(type_size(elem), type_align(elem));
         store((Place){.ty = elem, .m = xv->m, .mut = true}, ev);
@@ -4014,6 +6475,7 @@ static void gen_foreach(Stmt *s) {
         xv->in_reg = true;
         xv->reg = ev.reg;
     }
+    if (s->npats) bind_for_tuple(s, xv);
     Loop lp = {be, bn, outer, false, loop};
     loop = &lp;
     gen_block(s->body);
@@ -4036,6 +6498,7 @@ static void gen_foreach(Stmt *s) {
 // Undo what an abandoned construct may have left half done.
 static void reset_after_error(void) {
     keep_checked = false;
+    is_bind_ok = false;
     addr_of_index = NULL;
     nchecked = 0;
     fn_failed = true;
@@ -4047,6 +6510,55 @@ static void reset_after_error(void) {
             t->fields_busy = t->computing = false;
         }
     }
+}
+
+// `match` on an integer or bool with guards (`3 if ready => { ... }`): the arms are tried one
+// after the other; a guard that fails goes on with the next arm.
+static void gen_match_guarded(Stmt *s, Val v) {
+    if (v.ty->kind != TY_INT && v.ty->kind != TY_BOOL)
+        error_at(s->e->loc, "`match` needs an integer, enum or bool value, found `%s`", type_str(v.ty));
+    int reg = val_reg(stable(v)), bend = new_block(), nseen = 0;
+    int64_t *seen = NULL; // the values of unguarded arms
+    for (int i = 0; i < s->nstmts; i++) {
+        Stmt *arm = s->stmts[i];
+        int next = new_block(), body = new_block(), guard_bb = arm->e ? new_block() : body;
+        if (arm_is_else(arm)) {
+            if (i != s->nstmts - 1 && !arm->e) error_at(arm->loc, "the `%s` arm must come last", arm->npats ? "_" : "else");
+            jump(guard_bb);
+        } else {
+            int64_t *mine = NULL;
+            int nmine = 0;
+            for (int j = 0; j < arm->npats; j++) {
+                Expr *pe = arm->pats[j];
+                Val p = coerce(gen_expr(pe, v.ty), v.ty, pe->loc, "match pattern");
+                if (p.k != VK_IMM) error_at(pe->loc, "match patterns must be compile-time constants");
+                for (int k = 0; k < nseen; k++)
+                    if (seen[k] == p.imm) error_at(pe->loc, "this value is already matched by an earlier arm");
+                for (int k = 0; k < nmine; k++)
+                    if (mine[k] == p.imm) error_at(pe->loc, "this value is already matched by an earlier arm");
+                PUSH(mine, nmine, p.imm);
+                int nextpat = new_block();
+                if (fits32(p.imm))
+                    INS(.op = OP_BR, .cc = CC_EQ, .a = reg, .b_imm = true, .imm = p.imm, .t1 = guard_bb, .t2 = nextpat);
+                else INS(.op = OP_BR, .cc = CC_EQ, .a = reg, .b = val_reg(p), .t1 = guard_bb, .t2 = nextpat);
+                terminated = true;
+                start_block(nextpat);
+            }
+            jump(next);
+            if (!arm->e)
+                for (int k = 0; k < nmine; k++) PUSH(seen, nseen, mine[k]);
+        }
+        if (arm->e) {
+            start_block(guard_bb);
+            gen_branch(arm->e, body, next);
+        }
+        start_block(body);
+        gen_block(arm->body);
+        jump(bend);
+        start_block(next);
+    }
+    jump(bend);
+    start_block(bend);
 }
 
 // A statement with an error is abandoned; checking goes on with the next one.
@@ -4065,14 +6577,22 @@ static void gen_stmt(Stmt *s) {
         loop_depth = ld;
         defer_depth = dd;
         range_facts = rf;
-        if (s->kind == S_LET && scope) declare_var(s->name, ty_i64, s->mut)->poisoned = true;
+        if (s->kind == S_LET && scope && s->name) declare_var(s->name, ty_i64, s->mut)->poisoned = true;
+        if (s->kind == S_LET && scope && !s->name) poison_tuple_pat(s->pats[0], s->mut);
     });
     cur_loc = saved;
 }
 
+static void gen_asm(Stmt *s);
+
 static void gen_stmt_inner(Stmt *s) {
     switch (s->kind) {
+    case S_ASM: gen_asm(s); break;
     case S_LET: {
+        if (!s->name) { // let (a, b) = ...
+            gen_let_tuple(s);
+            break;
+        }
         Type *ty = s->tex ? resolve(s->tex) : NULL;
         if (ty && ty->kind == TY_VOID) error_at(s->loc, "variable `%s` cannot have type `void`", s->name);
         Val v = {0};
@@ -4088,6 +6608,16 @@ static void gen_stmt_inner(Stmt *s) {
         }
         Var *var = declare_var(s->name, ty, s->mut);
         scope->vars = var->next; // not visible until fully initialized
+        int64_t want_align = 0; // `align(N) var ...`
+        if (s->align_e) {
+            want_align = align_value(s->align_e);
+            if (want_align < type_align(ty))
+                error_at(s->align_e->loc, "`align(%lld)` is less than the natural alignment of `%s` (%lld)",
+                         (long long)want_align, type_str(ty), (long long)type_align(ty));
+            if (want_align > 16)
+                error_at(s->align_e->loc, "a local variable can be aligned to at most 16 bytes (the stack's alignment); "
+                                          "make it a global");
+        }
         if (!needs_memory(s->name, ty)) {
             var->in_reg = true;
             if (has_init && v.k == VK_REG && !v.is_var) {
@@ -4097,10 +6627,11 @@ static void gen_stmt_inner(Stmt *s) {
                 if (has_init) assign_reg(var->reg, v);
                 else if (!s->e) assign_reg(var->reg, ty->kind == TY_FLOAT ? v_fimm(ty, 0) : v_imm(ty, 0));
             }
-        } else if (has_init && is_agg(ty) && !v.lvalue) {
+        } else if (has_init && is_agg(ty) && !v.lvalue && (v.m.slot >= 0 || !want_align)) {
             var->m = v.m; // adopt the temporary's storage
+            if (want_align && F->slots[v.m.slot].align < want_align) F->slots[v.m.slot].align = want_align;
         } else {
-            var->m.slot = new_slot(type_size(ty), type_align(ty));
+            var->m.slot = new_slot(type_size(ty), want_align > type_align(ty) ? want_align : type_align(ty));
             Place p = {.ty = ty, .m = var->m, .mut = true};
             if (has_init) store(p, v);
             else if (!s->e) { // zero-initialize; `= undefined` skips this
@@ -4113,9 +6644,14 @@ static void gen_stmt_inner(Stmt *s) {
         break;
     }
     case S_ASSIGN: {
+        if (s->e->kind == E_TUPLE) { // (a, b) = ...
+            gen_assign_tuple(s);
+            break;
+        }
         Place p = gen_place(s->e);
         if (p.slice_part)
             error_at(s->loc, "the `len` and `ptr` of a slice are read-only; assign a new slice instead");
+        if (!p.mut) clos_check_assign(s->e); // a closure's captured copy
         if (!p.mut)
             error_at(s->loc, "cannot assign: target is immutable (a `let` binding, parameter, constant or temporary)");
         if (s->op == T_ASSIGN) {
@@ -4124,7 +6660,8 @@ static void gen_stmt_inner(Stmt *s) {
             Var *sv = slice_var(s->e);
             if (sv) slice_written(sv, &v);
         } else {
-            if (is_agg(p.ty)) error_at(s->loc, "operator `%s=` cannot be applied to `%s`", op_str(s->op), type_str(p.ty));
+            if (is_agg(p.ty) && !op_overloaded(p.ty)) // trait: `a += b` is `a = a + b` with Add
+                error_at(s->loc, "operator `%s=` cannot be applied to `%s`", op_str(s->op), type_str(p.ty));
             Val curv = place_val(p, s->loc);
             bool ptr_arith = p.ty->kind == TY_PTR && (s->op == T_PLUS || s->op == T_MINUS);
             Val r = gen_expr(s->e2, ptr_arith ? ty_i64 : p.ty);
@@ -4137,10 +6674,21 @@ static void gen_stmt_inner(Stmt *s) {
         gen_expr(s->e, NULL);
         break;
     case S_IF: {
+        if (s->tex) { // trait: `if T: Trait`, decided now
+            gen_static_if(s);
+            break;
+        }
         int bt = new_block(), bf = new_block();
+        bool binds = has_is(s->e); // `if x is V(a)`: a is visible in the condition after it and in the body
+        if (binds) {
+            push_scope();
+            is_bind_ok = true;
+        }
         gen_branch(s->e, bt, bf);
+        is_bind_ok = false;
         start_block(bt);
         gen_block(s->body);
+        if (binds) scope = scope->parent;
         if (s->els) {
             int bend = new_block();
             jump(bend);
@@ -4154,6 +6702,31 @@ static void gen_stmt_inner(Stmt *s) {
     }
     case S_WHILE: {
         if (s->e->kind == E_BOOL && s->e->ival) goto infinite; // `while true` is `loop`
+        if (has_is(s->e)) { // `while x is V(a)`: the test comes first (it binds a for the body)
+            int pre = loop_begin(), be = new_block(), mark = ncold_loop;
+            loop_depth++;
+            int bc = new_block(), bb = new_block();
+            int first_idx = F->norder;
+            start_block(bc);
+            Scope *outer = scope;
+            push_scope();
+            is_bind_ok = true;
+            gen_branch(s->e, bb, be);
+            is_bind_ok = false;
+            start_block(bb);
+            Loop lp = {be, bc, outer, false, loop};
+            loop = &lp;
+            gen_block(s->body);
+            loop = lp.parent;
+            scope = outer;
+            cur_loc = s->loc;
+            jump(bc);
+            loop_depth--;
+            loop_end(pre, first_idx);
+            place_loop_stubs(mark, -1);
+            start_block(be);
+            break;
+        }
         // Rotated loop: the test sits at the bottom, one branch per iteration.
         int pre = loop_begin(), be = new_block(), mark = ncold_loop;
         loop_depth++;
@@ -4198,6 +6771,7 @@ static void gen_stmt_inner(Stmt *s) {
         break;
     }
     case S_FOR: {
+        if (s->npats && s->e2) error_at(s->pats[0]->loc, "a range gives integers: there is no tuple to take apart");
         if (!s->e2) {
             gen_foreach(s);
             break;
@@ -4312,6 +6886,10 @@ static void gen_stmt_inner(Stmt *s) {
         break;
     case S_RETURN:
         if (defer_depth) error_at(s->loc, "`return` is not allowed inside `defer`");
+        if (fn_ret == ty_infer) { // a closure's first `return` gives its result type
+            clos_return_infer(s);
+            break;
+        }
         if (s->e) {
             if (fn_ret->kind == TY_VOID) error_at(s->loc, "this function does not return a value");
             gen_return(coerce(gen_expr(s->e, fn_ret), fn_ret, s->e->loc, "return value"), false);
@@ -4335,6 +6913,20 @@ static void gen_stmt_inner(Stmt *s) {
         break;
     case S_MATCH: {
         Val v = gen_expr(s->e, NULL);
+        if (is_sum(v.ty) || (v.ty->kind == TY_PTR && is_sum(v.ty->elem))) {
+            gen_match_sum(s, v);
+            break;
+        }
+        if (v.ty->kind == TY_TUPLE || (v.ty->kind == TY_PTR && v.ty->elem->kind == TY_TUPLE)) { // tuple patterns
+            gen_match_sum(s, v);
+            break;
+        }
+        bool guarded = false;
+        for (int i = 0; i < s->nstmts; i++) guarded = guarded || s->stmts[i]->e;
+        if (guarded) {
+            gen_match_guarded(s, v);
+            break;
+        }
         if (v.ty->kind != TY_INT && v.ty->kind != TY_BOOL)
             error_at(s->e->loc, "`match` needs an integer, enum or bool value, found `%s`", type_str(v.ty));
         int reg = val_reg(stable(v)), bend = new_block(), else_arm = -1, nseen = 0;
@@ -4343,8 +6935,8 @@ static void gen_stmt_inner(Stmt *s) {
         for (int i = 0; i < s->nstmts; i++) arm_bb[i] = new_block();
         for (int i = 0; i < s->nstmts; i++) { // the tests, in source order
             Stmt *arm = s->stmts[i];
-            if (arm->npats == 0) {
-                if (i != s->nstmts - 1) error_at(arm->loc, "the `else` arm must come last");
+            if (arm_is_else(arm)) {
+                if (i != s->nstmts - 1) error_at(arm->loc, "the `%s` arm must come last", arm->npats ? "_" : "else");
                 else_arm = i;
                 continue;
             }
@@ -4376,6 +6968,1573 @@ static void gen_stmt_inner(Stmt *s) {
     }
 }
 
+// ---------------------------------------------------------------- traits
+//
+// `trait Name { fn m(self: *Self) R; ... }` declares a trait (traits have their own namespace:
+// "Name:trait", scoped like other names); `impl Trait for Type { ... }` implements one. The
+// functions of an impl are ordinary methods of the type (`Type.m`, declared in step 4 like any
+// method); step 4 then gives every impl the trait's functions it does not write: the type's
+// existing method of that name, else the trait's default (its body instantiated for the type,
+// with `Self` = the type), else, for std's Eq, Ord, Hash and Display, a derived method (the
+// compiler writes its body as a syntax tree, field by field). Impls of a generic struct or enum
+// (`impl Eq for Pair[A: Eq, B]`) are generic methods; their defaults and derived methods are made
+// per instance when first used (trait_find_method).
+//
+// The built-in types implement std's traits through the compiler (builtin_impl); their methods
+// (`i64.less`, ...) are written, as syntax trees again, when something calls them as methods,
+// takes them as values or puts them into a vtable. Operators on structs, enums with payloads and
+// `*dyn` values call std's traits (gen_op_trait); `print`/`{}` call Display.
+//
+// `*dyn Trait` is a TY_STRUCT of two words without a declaration (data pointer, vtable address).
+// A vtable is a data symbol `TYPE.vtable.TRAIT` holding the addresses of the type's methods for
+// the trait's dispatchable functions (receiver `self: *Self`, no other `Self`), in declaration order.
+
+enum { LT_NONE, LT_EQ, LT_ORD, LT_HASH, LT_DISPLAY, LT_ADD, LT_SUB, LT_MUL, LT_DIV, LT_REM, LT_NEG, LT_SCALAR, NLT };
+static const char *const lt_name[NLT] = {"", "Eq", "Ord", "Hash", "Display", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Scalar"};
+static const char *const lt_method[NLT] = {"", "eq", "less", "hash", "fmt", "add", "sub", "mul", "div", "rem", "neg", NULL};
+
+struct Trait {
+    const char *name, *key;
+    Decl *d;
+    int lang;             // LT_*: one of std's traits (declared in the shared namespace), else 0
+    Type *dyn;            // `*dyn Trait`, made on first use
+    int *slot;            // per function: its place in the vtable, or -1
+    const char **why_not; // per function with no slot: why `*dyn` cannot call it
+    int nslots;
+};
+
+typedef struct Impl {
+    Trait *tr;
+    Decl *d;    // the `impl` declaration
+    Type *ty;   // its type (not generic)
+    Decl *gen;  // or its generic struct or enum (every instance whose arguments satisfy d->tbounds)
+    bool broken; // it had an error: it counts as an implementation, its gaps are not reported again
+} Impl;
+
+static void poison(const char *name);
+static void check_tparams(Decl *d);
+
+static Map trait_map;  // "Name:trait" (or "Name:trait@N") -> Trait
+static Map impl_map;   // "TRAITKEY|TYPEKEY" (a generic: the generic's key) -> Impl
+static Map vtables;    // "TRAITKEY|TYPEKEY" -> the vtable's data symbol + 1
+static Impl **impl_list;
+static int nimpl_list;
+static Trait *lang_trait[NLT];
+static Impl builtin_impl_mark, param_impl_mark; // what impl_of returns for the compiler's implementations
+
+// `Self` is one more type parameter of the methods of impls, defaults and derived methods.
+static TEnv *env_with_self(TEnv *env, Type *self) {
+    int n = env ? env->n : 0;
+    TEnv *e = xalloc(sizeof *e);
+    e->names = xalloc(sizeof(char *) * (size_t)(n + 1));
+    e->types = xalloc(sizeof(Type *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) e->names[i] = env->names[i], e->types[i] = env->types[i];
+    e->names[n] = "Self";
+    e->types[n] = self;
+    e->n = n + 1;
+    return e;
+}
+
+static bool op_overloaded(Type *t) { return t->kind == TY_STRUCT; }
+
+static bool is_text_type(Type *t) { // what `{}` prints as text
+    return (t->kind == TY_PTR && (is_byte(t->elem) || (t->elem->kind == TY_ARRAY && is_byte(t->elem->elem)))) ||
+           (t->kind == TY_SLICE && is_byte(t->elem));
+}
+
+static int trait_item(Trait *tr, const char *name) {
+    for (int i = 0; i < tr->d->nitems; i++)
+        if (strcmp(tr->d->items[i]->name, name) == 0) return i;
+    return -1;
+}
+
+static bool te_is_self(TypeExpr *te) {
+    return te && te->kind == TE_NAME && !te->mod && !te->ntargs && strcmp(te->name, "Self") == 0;
+}
+
+static bool te_mentions_self(TypeExpr *te) {
+    if (!te) return false;
+    switch (te->kind) {
+    case TE_NAME:
+        if (te_is_self(te)) return true;
+        for (int i = 0; i < te->ntargs; i++)
+            if (te_mentions_self(te->targs[i])) return true;
+        return false;
+    case TE_PTR:
+    case TE_SLICE:
+    case TE_ARRAY: return te_mentions_self(te->elem);
+    case TE_FN:
+        for (int i = 0; i < te->nparams; i++)
+            if (te_mentions_self(te->params[i])) return true;
+        return te_mentions_self(te->ret);
+    default: return false;
+    }
+}
+
+// The key under which a type's methods are registered (`Point`, `Pair[]@3[i64,f64]`, `i64`, `*u8`).
+static const char *method_key(Type *t) { return t->kind == TY_STRUCT ? t->key : type_str(t); }
+static const char *method_name(Type *t) { return t->kind == TY_STRUCT ? t->name : type_str(t); }
+
+// ---- traits and their names
+
+static bool trait_decl_key(Decl *d) {
+    if (d->kind == D_TRAIT) {
+        const char *k = sfmt("%s:trait", d->name);
+        d->key = decl_key_of(d, k);
+        if (d->unit) map_put(d->priv ? &d->unit->privs : &d->unit->exports, k, d);
+        return true;
+    }
+    if (d->kind == D_IMPL) {
+        d->key = sfmt("impl %s for %s (%s:%d)", d->trait_ref.name, d->name, d->loc.file, d->loc.line);
+        return true;
+    }
+    return false;
+}
+
+NORETURN static void unknown_trait(TraitRef *r) {
+    if (lookup(&types, r->name, r->loc) || lookup(&aliases, r->name, r->loc) ||
+        lookup(&generics, sfmt("%s[]", r->name), r->loc))
+        error_at(r->loc, "`%s` is a type, not a trait", r->name);
+    Suggest sg = {r->name, NULL, 99};
+    sg_unit = unit_of(r->loc);
+    for (int i = 0; i < trait_map.cap; i++) {
+        const char *k = trait_map.keys[i];
+        if (!k) continue;
+        const char *suffix = strstr(k, ":trait");
+        if (suffix) suggest_try(&sg, sfmt("%.*s%s", (int)(suffix - k), k, suffix + 6), NULL);
+    }
+    suggest_help(&sg);
+    error_at(r->loc, "unknown trait `%s`", r->name);
+}
+
+// The trait a bound, an impl or `*dyn` names.
+static Trait *trait_of_ref(TraitRef *r) {
+    const char *k = sfmt("%s:trait", r->name);
+    if (r->mod) {
+        Unit *u = alias_named(r->mod, r->loc);
+        if (!u) error_at(r->loc, "unknown module `%s` (import it with `import \"...\" as %s;`)", r->mod, r->mod);
+        Decl *d = map_get(&u->exports, k);
+        if (!d && map_get(&u->privs, k)) error_at(r->loc, "trait `%s` is private to `%s`", r->name, u->file);
+        if (!d) error_at(r->loc, "module `%s` (`%s`) has no trait `%s`", r->mod, u->file, r->name);
+        Trait *tr = map_get(&trait_map, d->key);
+        if (!tr || map_get(&poisoned, d->key)) error_silent();
+        return tr;
+    }
+    Trait *tr = lookup(&trait_map, k, r->loc);
+    if (tr) {
+        if (map_get(&poisoned, tr->key)) error_silent();
+        return tr;
+    }
+    if (poisoned_name(k, r->loc)) error_silent();
+    unknown_trait(r);
+}
+
+static Type *item_type(Trait *tr, int i, Type *self);
+
+static Type *dyn_type(Trait *tr) {
+    if (!tr->dyn) {
+        Type *t = new_type(TY_STRUCT);
+        t->name = sfmt("*dyn %s", tr->name);
+        t->key = sfmt("*dyn %s", tr->key);
+        t->dyn = tr;
+        t->fields_done = t->laid_out = true;
+        t->size = 16;
+        t->align = 8;
+        tr->dyn = t;
+    }
+    return tr->dyn;
+}
+
+static Type *dyn_type_of(TypeExpr *te) {
+    TraitRef r = {te->name, te->mod, te->loc};
+    return dyn_type(trait_of_ref(&r));
+}
+
+// Does std's trait `Eq` (...) look as the compiler expects? (Only a program without std/core
+// could declare them otherwise.)
+static void check_lang_shape(Trait *tr) {
+    static const int nparams[NLT] = {0, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1, 0};
+    static const bool by_ptr[NLT] = {0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+    int k = tr->lang;
+    Decl *d = tr->d;
+    bool ok = k == LT_SCALAR ? d->nitems == 0 : d->nitems == 1;
+    if (ok && k != LT_SCALAR) {
+        Decl *m = d->items[0];
+        ok = strcmp(m->name, lt_method[k]) == 0 && m->nparams == nparams[k] &&
+             (by_ptr[k] ? m->params[0].tex->kind == TE_PTR && te_is_self(m->params[0].tex->elem) : te_is_self(m->params[0].tex));
+    }
+    if (!ok) lang_trait[k] = NULL, tr->lang = LT_NONE; // (then it is an ordinary trait)
+    if (!ok)
+        error_at(d->loc, "trait `%s` has a meaning for the compiler: it must be declared as in std/core (%s)", tr->name,
+                 k == LT_SCALAR ? "no functions" : sfmt("one function `%s`", lt_method[k]));
+}
+
+static void declare_trait(Decl *d) {
+    Trait *old = map_get(&trait_map, d->key);
+    if (old) {
+        if (old->d->loc.file && d->loc.file && strcmp(old->d->loc.file, d->loc.file) != 0)
+            error_help("the other `%s` is declared at %s:%d; the names of a file imported without `as` are shared by the whole program",
+                       d->name, old->d->loc.file, old->d->loc.line);
+        error_at(d->loc, "trait `%s` is already defined", d->name);
+    }
+    Trait *tr = xalloc(sizeof *tr);
+    tr->name = d->name;
+    tr->key = d->key;
+    tr->d = d;
+    tr->slot = xalloc(sizeof(int) * (size_t)(d->nitems + 1));
+    tr->why_not = xalloc(sizeof(char *) * (size_t)(d->nitems + 1));
+    for (int i = 0; i < d->nitems; i++) {
+        Decl *m = d->items[i];
+        for (int j = 0; j < i; j++)
+            if (strcmp(d->items[j]->name, m->name) == 0) error_at(m->loc, "duplicate function `%s` in trait `%s`", m->name, d->name);
+        bool by_ptr = m->nparams > 0 && m->params[0].tex->kind == TE_PTR && te_is_self(m->params[0].tex->elem);
+        bool by_val = m->nparams > 0 && te_is_self(m->params[0].tex);
+        bool other = te_mentions_self(m->tex);
+        for (int j = 1; j < m->nparams; j++) other = other || te_mentions_self(m->params[j].tex);
+        tr->slot[i] = -1;
+        if (by_ptr && !other) tr->slot[i] = tr->nslots++;
+        else tr->why_not[i] = !by_ptr && !by_val ? "it has no receiver `self: *Self`"
+                              : by_val            ? "it takes `self` by value"
+                                                  : "`Self` appears in its signature besides the receiver";
+    }
+    map_put(&trait_map, d->key, tr);
+    for (int k = 1; k < NLT; k++)
+        if (strcmp(d->key, sfmt("%s:trait", lt_name[k])) == 0) {
+            tr->lang = k;
+            lang_trait[k] = tr;
+            check_lang_shape(tr);
+        }
+    // the signatures, once, with `Self` an opaque type (unknown types and the like are reported here)
+    Type *self = new_type(TY_STRUCT);
+    self->name = self->key = "Self";
+    self->param = self->fields_done = self->laid_out = true;
+    self->size = self->align = 8;
+    for (int i = 0; i < d->nitems; i++) item_type(tr, i, self);
+}
+
+// The signature of function `i` of trait `tr` for the type `self`.
+static Type *item_type(Trait *tr, int i, Type *self) {
+    TEnv *saved = tenv;
+    tenv = env_with_self(NULL, self);
+    Type *ft = fn_signature(tr->d->items[i]);
+    tenv = saved;
+    return ft;
+}
+
+// `fn less(self: *Point, other: *Point) bool`, for messages.
+static const char *item_sig_str(Trait *tr, int i, Type *self) {
+    Decl *m = tr->d->items[i];
+    Type *ft = item_type(tr, i, self);
+    StrBuf sb = {0};
+    sb_printf(&sb, "fn %s(", m->name);
+    for (int k = 0; k < m->nparams; k++) sb_printf(&sb, "%s%s: %s", k ? ", " : "", m->params[k].name, type_str(ft->params[k]));
+    sb_puts(&sb, ")");
+    if (ft->ret->kind != TY_VOID) sb_printf(&sb, " %s", type_str(ft->ret));
+    return sb.s;
+}
+
+static const char *fn_type_str(Type *ft) { return type_str(ft); }
+
+// ---- who implements what
+
+// The std traits that built-in types implement through the compiler.
+static bool builtin_impl(Type *t, Trait *tr) {
+    bool num = t->kind == TY_INT || t->kind == TY_FLOAT, ptr = t->kind == TY_PTR || t->kind == TY_FN;
+    switch (tr->lang) {
+    case LT_EQ: return num || ptr || t->kind == TY_BOOL;
+    case LT_ORD: return num || ptr;
+    case LT_HASH: return t->kind == TY_INT || t->kind == TY_BOOL || ptr;
+    case LT_DISPLAY: return num || ptr || t->kind == TY_BOOL || (t->kind == TY_SLICE && is_byte(t->elem));
+    case LT_ADD: case LT_SUB: case LT_MUL: case LT_DIV: case LT_NEG: return num;
+    case LT_REM: return t->kind == TY_INT;
+    case LT_SCALAR: return num || ptr || t->kind == TY_BOOL;
+    default: return false;
+    }
+}
+
+static Impl *impl_of(Type *t, Trait *tr);
+
+// Do the type arguments of instance `t` satisfy the bounds of generic impl `im`? (The first that
+// does not: *bad_arg, *bad_tr.)
+static bool impl_args_ok(Impl *im, Type *t, int *bad_arg, Trait **bad_tr) {
+    Decl *d = im->d;
+    if (!d->tbounds) return true;
+    for (int i = 0; i < d->ntparams; i++)
+        for (int j = 0; j < d->tbounds[i].n; j++) {
+            Trait *b = trait_of_ref(&d->tbounds[i].refs[j]);
+            if (!impl_of(t->env->types[i], b)) {
+                if (bad_arg) *bad_arg = i, *bad_tr = b;
+                return false;
+            }
+        }
+    return true;
+}
+
+// How `t` implements `tr`: an impl, a mark for the compiler's own implementations, or NULL.
+// (Tuples: lead's decision for v1 is that clos's tuples have a built-in `==` only; a structural
+// implementation of std's traits for them would be decided here.)
+static Impl *impl_of(Type *t, Trait *tr) {
+    if (t->param) {
+        for (int i = 0; i < t->npbounds; i++)
+            if (t->pbounds[i] == tr) return &param_impl_mark;
+        return NULL;
+    }
+    if (builtin_impl(t, tr)) return &builtin_impl_mark;
+    if (t->dyn) return NULL;
+    if (t->kind == TY_STRUCT) {
+        Impl *im = map_get(&impl_map, sfmt("%s|%s", tr->key, t->key));
+        if (im) return im;
+        if (t->env) {
+            im = map_get(&impl_map, sfmt("%s|%s", tr->key, t->decl->key));
+            if (im && (im->broken || impl_args_ok(im, t, NULL, NULL))) return im;
+        }
+        return NULL;
+    }
+    if (t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_BOOL) return map_get(&impl_map, sfmt("%s|%s", tr->key, t->name));
+    return NULL;
+}
+
+static bool derivable(Trait *tr) { return tr->lang == LT_EQ || tr->lang == LT_ORD || tr->lang == LT_HASH || tr->lang == LT_DISPLAY; }
+
+// A help line saying how `t` could implement `tr`.
+static void impl_help(Type *t, Trait *tr) {
+    if (t->kind == TY_STRUCT && t->env && !t->dyn) {
+        Impl *im = map_get(&impl_map, sfmt("%s|%s", tr->key, t->decl->key));
+        int bad = 0;
+        Trait *btr = NULL;
+        if (im && !impl_args_ok(im, t, &bad, &btr)) {
+            error_help("`impl %s for %s[...]` needs `%s: %s`, and `%s` does not implement `%s`", tr->name, t->decl->name,
+                       im->d->tparams[bad], btr->name, type_str(t->env->types[bad]), btr->name);
+            return;
+        }
+        error_help("an impl for a generic type covers every instance: `impl %s for %s[...] { ... }`", tr->name, t->decl->name);
+        return;
+    }
+    if (t->kind != TY_STRUCT || t->dyn || t->param) return;
+    StrBuf sb = {0};
+    bool have_all = true;
+    for (int i = 0; i < tr->d->nitems; i++) {
+        if (tr->d->items[i]->body) continue;
+        Fn *f = map_get(&fns, sfmt("%s.%s", t->key, tr->d->items[i]->name));
+        have_all = have_all && f && type_eq(f->ty, item_type(tr, i, t));
+        sb_printf(&sb, "%s%s { ... }", sb.len ? " " : "", item_sig_str(tr, i, t));
+    }
+    if (have_all) error_help("`%s` has the methods `%s` needs: declare `impl %s for %s {}`", type_str(t), tr->name, tr->name, type_str(t));
+    else if (derivable(tr))
+        error_help("add `impl %s for %s {}` (derived: %s), or write `%s` in it", tr->name, type_str(t),
+                   tr->lang == LT_EQ ? "compares the fields" : tr->lang == LT_ORD ? "orders by the fields"
+                   : tr->lang == LT_HASH ? "hashes the fields" : "prints the fields",
+                   item_sig_str(tr, 0, t));
+    else error_help("add `impl %s for %s { %s }`", tr->name, type_str(t), sb.len ? sb.s : "");
+}
+
+// The name of generic `g` in messages (`max`, `Vec.sort_ord`).
+static const char *generic_label(Decl *g) { return g->name; }
+
+// Instantiation of generic `g` with `ta`: every bound must hold (an error at `at` otherwise).
+static void check_bounds(Decl *g, Type **ta, Loc at) {
+    for (int i = 0; i < g->ntparams; i++) {
+        if (!ta[i]) continue;
+        for (int j = 0; j < g->tbounds[i].n; j++) {
+            Trait *tr = trait_of_ref(&g->tbounds[i].refs[j]);
+            Impl *im = impl_of(ta[i], tr);
+            if (im) continue;
+            impl_help(ta[i], tr);
+            if (ta[i]->param)
+                error_at(at, "`%s` requires `%s: %s`, but the type parameter `%s` is not known to implement `%s` (add it to its bounds)",
+                         generic_label(g), g->tparams[i], tr->name, ta[i]->name, tr->name);
+            error_at(at, "`%s` requires `%s: %s`, but `%s` does not implement `%s`", generic_label(g), g->tparams[i], tr->name,
+                     type_str(ta[i]), tr->name);
+        }
+    }
+}
+
+// ---- impls
+
+static void declare_impl(Decl *d) {
+    Impl *im = xalloc(sizeof *im);
+    im->d = d;
+    d->insts = im; // (an impl's `insts` holds its Impl)
+    Trait *tr = im->tr = trait_of_ref(&d->trait_ref);
+    if (d->ntparams) { // a generic struct or enum: `impl Eq for Pair[A: Eq, B]`
+        Decl *g;
+        if (d->tex->mod) {
+            g = qual_decl(d->tex->mod, d->tex->name, true, d->tex->loc);
+        } else {
+            g = lookup(&generics, sfmt("%s[]", d->name), d->loc);
+            if (!g) {
+                if (lookup(&types, d->name, d->loc) || lookup(&aliases, d->name, d->loc))
+                    error_at(d->loc, "`%s` is not generic: write `impl %s for %s`", d->name, tr->name, d->name);
+                unknown_name(d->loc, d->name, SUG_TYPE, sfmt("unknown type `%s`", d->name));
+            }
+        }
+        if (map_get(&poisoned, g->key)) error_silent();
+        if (g->kind != D_STRUCT && g->kind != D_ENUM)
+            error_at(d->loc, "`%s` is a generic type alias: write the impl for the struct or enum it names", d->name);
+        if (g->ntparams != d->ntparams)
+            error_at(d->loc, "`%s` has %d type parameter%s, the impl names %d", d->name, g->ntparams, g->ntparams == 1 ? "" : "s",
+                     d->ntparams);
+        check_tparams(d);
+        for (int i = 0; d->tbounds && i < d->ntparams; i++)
+            for (int j = 0; j < d->tbounds[i].n; j++) trait_of_ref(&d->tbounds[i].refs[j]);
+        im->gen = g;
+    } else {
+        if (!d->tex->mod && lookup(&enum_decls, d->name, d->loc))
+            error_at(d->loc, "`%s` is a plain enum, another name for `i32`: an impl is for a struct, an enum with payloads, a generic type or a built-in type",
+                     d->name);
+        Type *t = resolve(d->tex);
+        if (t->kind == TY_STRUCT && t->env)
+            error_at(d->loc, "an impl covers every instance of a generic type: write `impl %s for %s[...]` with parameter names",
+                     tr->name, t->decl->name);
+        bool ok = (t->kind == TY_STRUCT && !t->dyn && !t->param) || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_BOOL;
+        if (!ok)
+            error_at(d->loc, "an impl is for a struct, an enum with payloads, a generic type or a built-in type such as `i64`, not `%s`",
+                     type_str(t));
+        im->ty = t;
+    }
+    if (tr->lang == LT_SCALAR)
+        error_at(d->trait_ref.loc, "`Scalar` cannot be implemented: the compiler implements it for the built-in scalar types");
+    if (im->ty && builtin_impl(im->ty, tr))
+        error_at(d->loc, "`%s` implements `%s` already (built in)", type_str(im->ty), tr->name);
+    const char *k = sfmt("%s|%s", tr->key, im->gen ? im->gen->key : method_key(im->ty));
+    Impl *old = map_get(&impl_map, k);
+    const char *tname = im->gen ? sfmt("%s[...]", im->gen->name) : type_str(im->ty);
+    if (old) {
+        error_help("the other impl is at %s:%d", old->d->loc.file, old->d->loc.line);
+        error_at(d->loc, "`%s` already implements `%s`", tname, tr->name);
+    }
+    // coherence: only where the trait or the type is declared
+    Unit *tu = im->gen ? im->gen->unit : im->ty->kind == TY_STRUCT ? im->ty->decl->unit : NULL;
+    if (d->unit != tr->d->unit && d->unit != tu)
+        error_at(d->loc, "`impl %s for %s` must be in the file that declares the trait (%s)%s", tr->name, tname, tr->d->unit->file,
+                 tu ? sfmt(" or the one that declares `%s` (%s)", tname, tu->file) : "");
+    map_put(&impl_map, k, im);
+    PUSH(impl_list, nimpl_list, im);
+}
+
+// If `t` is a built-in type with a built-in implementation of a std trait whose function is
+// called `name`, that trait (a method of the same name cannot come from elsewhere).
+static Trait *builtin_method_owner(Type *t, const char *name) {
+    if (t->kind == TY_STRUCT) return NULL;
+    for (int k = 1; k < NLT; k++)
+        if (lt_method[k] && strcmp(lt_method[k], name) == 0 && lang_trait[k] && builtin_impl(t, lang_trait[k])) return lang_trait[k];
+    return NULL;
+}
+
+// Step 4: a function written in an impl (of a non-generic type) is a method of the type.
+static void declare_impl_fn(Decl *d) {
+    Impl *im = d->owner->insts;
+    if (!im || im->broken || !im->ty) error_silent();
+    Type *t = im->ty;
+    Trait *tr = im->tr;
+    const char *m = strchr(d->name, '.') + 1;
+    int it = trait_item(tr, m);
+    if (it < 0) {
+        Suggest sg = {m, NULL, 99};
+        sg_unit = NULL;
+        for (int i = 0; i < tr->d->nitems; i++) suggest_try(&sg, tr->d->items[i]->name, NULL);
+        suggest_help(&sg);
+        error_at(d->loc, "`%s` is not a function of trait `%s`", m, tr->name);
+    }
+    TEnv *fe = env_with_self(NULL, t), *saved = tenv;
+    tenv = fe;
+    Type *ft = fn_signature(d);
+    tenv = saved;
+    d->name = sfmt("%s.%s", method_name(t), m);
+    d->key = sfmt("%s.%s", method_key(t), m);
+    if (map_get(&fns, d->key) || map_get(&gmethods, d->key)) error_at(d->loc, "function `%s` is already defined", d->name);
+    if (t->kind == TY_STRUCT && !t->sum && find_field(t, m) >= 0)
+        error_at(d->loc, "struct `%s` already has a field named `%s`", t->name, m);
+    if (t->kind == TY_STRUCT && t->sum && variant_index(t, m) >= 0)
+        error_at(d->loc, "enum `%s` already has a variant named `%s`", t->name, m);
+    Trait *owner = builtin_method_owner(t, m);
+    if (owner) error_at(d->loc, "`%s` already has a method `%s` (from its built-in `%s`)", type_str(t), m, owner->name);
+    Type *want = item_type(tr, it, t);
+    if (!type_eq(ft, want))
+        error_at(d->loc, "`%s` does not match the function `%s` of trait `%s`: expected `%s`, found `%s`", d->name, m, tr->name,
+                 fn_type_str(want), fn_type_str(ft));
+    Fn *f = xalloc(sizeof *f);
+    *f = (Fn){d->name, ft, d, nfn_list, fe, NULL};
+    map_put(&fns, d->key, f);
+    add_func(f, d->name, d, t);
+}
+
+// An instance of a function written in an impl of a generic type has the trait's signature.
+static void check_impl_sig(Decl *g, Type *ft, Type *recv) {
+    Impl *im = g->owner->insts;
+    if (!im || !recv) return;
+    const char *m = strrchr(g->name, '.') + 1;
+    int it = trait_item(im->tr, m);
+    Type *want = it >= 0 ? item_type(im->tr, it, recv) : ft;
+    if (!type_eq(ft, want))
+        error_at(g->loc, "`%s.%s` does not match the function `%s` of trait `%s`: expected `%s`, found `%s`", recv->name, m, m,
+                 im->tr->name, fn_type_str(want), fn_type_str(ft));
+}
+
+// Step 4: a function written in an impl of a generic type is a generic method of the type.
+static void declare_impl_generic_fn(Decl *d) {
+    Impl *im = d->owner->insts;
+    if (!im || im->broken || !im->gen) error_silent();
+    Decl *sd = im->gen;
+    Trait *tr = im->tr;
+    const char *m = strchr(d->name, '.') + 1;
+    if (trait_item(tr, m) < 0) {
+        Suggest sg = {m, NULL, 99};
+        sg_unit = NULL;
+        for (int i = 0; i < tr->d->nitems; i++) suggest_try(&sg, tr->d->items[i]->name, NULL);
+        suggest_help(&sg);
+        error_at(d->loc, "`%s` is not a function of trait `%s`", m, tr->name);
+    }
+    for (int i = 0; i < sd->nparams; i++)
+        if (strcmp(sd->params[i].name, m) == 0) error_at(d->loc, "struct `%s` already has a field named `%s`", sd->name, m);
+    if (sd->kind == D_ENUM)
+        for (int i = 0; i < sd->nmembers; i++)
+            if (strcmp(sd->members[i], m) == 0) error_at(d->loc, "enum `%s` already has a variant named `%s`", sd->name, m);
+    d->name = sfmt("%s.%s", sd->name, m);
+    d->key = sfmt("%s.%s", sd->key, m);
+    if (map_get(&gmethods, d->key)) error_at(d->loc, "function `%s` is already defined", d->name);
+    map_put(&gmethods, d->key, d);
+}
+
+// A method of type `t` made by the compiler from declaration `d` (a trait's default, or a body it
+// wrote): `Self` is `t`. Errors in its body are followed by a note naming `at`.
+static Fn *make_method_fn(Decl *d, Type *t, Loc at) {
+    TEnv *fe = env_with_self(NULL, t);
+    Inst *in = new_inst(d->name, at);
+    TEnv *saved = tenv;
+    Inst *saved_inst = cur_inst;
+    tenv = fe;
+    cur_inst = in;
+    Type *ft = fn_signature(d);
+    tenv = saved;
+    cur_inst = saved_inst;
+    Fn *f = xalloc(sizeof *f);
+    *f = (Fn){d->name, ft, d, def_checking ? -1 : nfn_list, fe, in};
+    if (!def_checking) {
+        map_put(&fns, d->key, f);
+        add_func(f, no_spaces(d->name), d, t);
+    }
+    return f;
+}
+
+// A copy of trait function `i` as a method of `t` (body: its default, or `body`).
+static Decl *method_decl(Trait *tr, int i, Type *t, Stmt *body, Loc loc) {
+    Decl *it = tr->d->items[i], *d = xalloc(sizeof *d);
+    *d = *it;
+    d->name = sfmt("%s.%s", method_name(t), it->name);
+    d->key = sfmt("%s.%s", method_key(t), it->name);
+    if (body) {
+        d->body = body;
+        d->loc = loc;
+    }
+    return d;
+}
+
+static Map def_failed;
+
+static Fn *default_instance(Trait *tr, int i, Type *t, Loc at) {
+    if (map_get(&def_failed, sfmt("%p", (void *)tr->d->items[i]))) error_silent(); // (reported at its definition)
+    return make_method_fn(method_decl(tr, i, t, NULL, at), t, at);
+}
+
+static Fn *derived_instance(Trait *tr, int i, Type *t, Loc at);
+
+// Step 4: impl `im` gets every function of its trait.
+static void impl_item(Impl *im, int i) {
+    Trait *tr = im->tr;
+    Type *t = im->ty;
+    Decl *it = tr->d->items[i];
+    const char *k = sfmt("%s.%s", method_key(t), it->name);
+    if (map_get(&poisoned, k)) error_silent();
+    Type *want = item_type(tr, i, t);
+    Fn *f = map_get(&fns, k);
+    if (f) { // written in the impl, or a method of the type declared elsewhere
+        if (!type_eq(f->ty, want))
+            error_at(f->d->loc, "`%s` cannot be the function `%s` of trait `%s`: expected `%s`, found `%s`", f->name, it->name,
+                     tr->name, fn_type_str(want), fn_type_str(f->ty));
+        return;
+    }
+    if (map_get(&gmethods, k))
+        error_at(im->d->loc, "`%s.%s` has type parameters of its own: it cannot be the function `%s` of trait `%s`", method_name(t),
+                 it->name, it->name, tr->name);
+    Trait *owner = builtin_method_owner(t, it->name);
+    if (owner) error_at(im->d->loc, "`%s` already has a method `%s` (from its built-in `%s`)", type_str(t), it->name, owner->name);
+    if (t->kind == TY_STRUCT && !t->sum && find_field(t, it->name) >= 0)
+        error_at(im->d->loc, "struct `%s` has a field `%s`: it cannot also have the method `%s` of trait `%s`", t->name, it->name,
+                 it->name, tr->name);
+    if (it->body) {
+        default_instance(tr, i, t, im->d->loc);
+        return;
+    }
+    if (derivable(tr) && t->kind == TY_STRUCT) {
+        derived_instance(tr, i, t, im->d->loc);
+        return;
+    }
+    error_help("add `%s { ... }` to the impl", item_sig_str(tr, i, t));
+    error_at(im->d->loc, "`%s` does not implement `%s`: missing method `%s`", type_str(t), tr->name, it->name);
+}
+
+// Step 4 for an impl of a generic type: what the instances will get must exist.
+static void generic_impl_item(Impl *im, int i) {
+    Trait *tr = im->tr;
+    Decl *it = tr->d->items[i], *g = im->gen;
+    if (map_get(&gmethods, sfmt("%s.%s", g->key, it->name))) return; // written in the impl, or `fn G[T].m` elsewhere
+    if (it->body || derivable(tr)) return;
+    error_help("add `fn %s(...) { ... }` to the impl", it->name);
+    error_at(im->d->loc, "`%s[...]` does not implement `%s`: missing method `%s`", g->name, tr->name, it->name);
+}
+
+static void complete_impl(Impl *im) {
+    if (im->broken) return;
+    for (int i = 0; i < im->tr->d->nitems; i++) {
+        bool failed = false;
+        GUARDED(if (im->ty) impl_item(im, i); else generic_impl_item(im, i), failed = true);
+        if (failed) im->broken = true;
+    }
+}
+
+// A method that an impl gives instance `st` of a generic type (a default or derived one; those
+// written in the impl are generic methods, found before this is asked).
+static Fn *param_method(Type *st, const char *name);
+
+static Fn *trait_find_method(Type *st, const char *name, Loc loc) {
+    if (st->param) return param_method(st, name);
+    if (st->dyn || !st->env) return NULL;
+    for (int i = 0; i < nimpl_list; i++) {
+        Impl *im = impl_list[i];
+        if (im->gen != st->decl) continue;
+        int it = trait_item(im->tr, name);
+        if (it < 0) continue;
+        if (im->broken) error_silent();
+        int bad = 0;
+        Trait *btr = NULL;
+        if (!impl_args_ok(im, st, &bad, &btr))
+            error_at(loc, "`%s.%s` comes from `impl %s for %s[...]`, which requires `%s: %s`, but `%s` does not implement `%s`",
+                     st->name, name, im->tr->name, st->decl->name, im->d->tparams[bad], btr->name,
+                     type_str(st->env->types[bad]), btr->name);
+        if (im->tr->d->items[it]->body) return default_instance(im->tr, it, st, loc);
+        if (derivable(im->tr)) return derived_instance(im->tr, it, st, loc);
+    }
+    return NULL;
+}
+
+// `v.name()` where v's type has no method `name`: if a trait has a function of that name, the
+// error says which trait the type does not implement.
+static void trait_no_method(Type *st, const char *name, Loc loc) {
+    Trait *found = NULL;
+    for (int k = 1; k < NLT && !found; k++)
+        if (lang_trait[k] && lt_method[k] && strcmp(lt_method[k], name) == 0) found = lang_trait[k];
+    for (int i = 0; i < trait_map.cap && !found; i++) {
+        Trait *tr = trait_map.vals[i];
+        if (trait_map.keys[i] && trait_item(tr, name) >= 0 && (!tr->d->priv || tr->d->unit == unit_of(loc))) found = tr;
+    }
+    if (st->param && (!found || impl_of(st, found))) { // nothing of its bounds has that name
+        StrBuf sb = {0};
+        for (int i = 0; i < st->npbounds; i++) sb_printf(&sb, "%s`%s`", i ? ", " : "", st->pbounds[i]->name);
+        error_at(loc, st->npbounds ? "`%s` has no method `%s`: its bounds (%s) have no function of that name"
+                                   : "`%s` has no method `%s`: it is a type parameter without bounds%s",
+                 st->name, name, sb.len ? sb.s : "");
+    }
+    if (!found || impl_of(st, found)) return;
+    impl_help(st, found);
+    if (st->param)
+        error_at(loc, "`%s` has no method `%s`: the type parameter `%s` is not known to implement `%s` (add it to its bounds)",
+                 st->name, name, st->name, found->name);
+    error_at(loc, "`%s` has no method `%s`: `%s` does not implement `%s`", type_str(st), name, type_str(st), found->name);
+}
+
+// ---- the methods of built-in types
+
+static Fn *builtin_method(Type *t, Trait *tr, Loc loc);
+
+// Method `name` of built-in type `t`: from an impl of a trait of the program, or one of std's
+// traits that the compiler implements.
+static Fn *prim_method(Type *t, const char *name, Loc loc) {
+    if (t->kind == TY_STRUCT || t->kind == TY_VOID) return NULL;
+    Fn *f = map_get(&fns, sfmt("%s.%s", method_key(t), name));
+    if (f) return f;
+    Trait *tr = builtin_method_owner(t, name);
+    return tr ? builtin_method(t, tr, loc) : NULL;
+}
+
+static Fn *trait_static_fn(Type *t, const char *name, Loc loc) {
+    if (t->kind == TY_STRUCT) return NULL;
+    return prim_method(t, name, loc);
+}
+
+// Is `t` one of the type arguments in force?
+static bool is_type_arg(Type *t) {
+    for (int i = 0; tenv && i < tenv->n; i++)
+        if (tenv->types[i] && type_eq(tenv->types[i], t)) return true;
+    return false;
+}
+
+static Val dyn_word(Val d, int word);
+
+// `v.name(...)` where v is a built-in type (or a pointer to one), or a `*dyn`: the callee (or the
+// function pointer from the vtable) and the receiver. False: not such a call.
+static bool trait_method_recv(Val bv, Type *st, Expr *c, Fn **direct, Type **fty, int *callee, Val *self) {
+    if (st->dyn) { // through the vtable
+        Trait *tr = st->dyn;
+        int it = trait_item(tr, c->str);
+        if (it < 0) {
+            Suggest sg = {c->str, NULL, 99};
+            sg_unit = NULL;
+            for (int i = 0; i < tr->d->nitems; i++) suggest_try(&sg, tr->d->items[i]->name, NULL);
+            suggest_help(&sg);
+            error_at(c->loc, "trait `%s` has no function `%s`", tr->name, c->str);
+        }
+        if (tr->slot[it] < 0) error_at(c->loc, "`%s` cannot be called through `%s`: %s", c->str, st->name, tr->why_not[it]);
+        Val d = bv;
+        if (bv.ty->kind == TY_PTR) d = v_mem(st, (Mem){val_reg(bv), -1, 1, 0, -1, -1}, true, true);
+        else d.m = stable_mem(d.m);
+        Val data = dyn_word(d, 0), vt = dyn_word(d, 1);
+        int fp = new_vreg(CLS_GP);
+        Mem fm = NOMEM;
+        fm.base = val_reg(vt);
+        fm.disp = 8 * tr->slot[it];
+        INS(.op = OP_LOAD, .dst = fp, .m = fm, .size = 8);
+        *fty = item_type(tr, it, ty_void); // the receiver: the data pointer, a *void
+        *callee = fp;
+        *self = v_reg(ptr_to(ty_void), val_reg(data));
+        *direct = NULL;
+        return true;
+    }
+    Fn *f = NULL;
+    Type *rt = st; // the type whose method it is
+    if (bv.ty->kind == TY_PTR && st->kind != TY_STRUCT && is_type_arg(bv.ty) && (f = prim_method(bv.ty, c->str, c->loc)))
+        rt = bv.ty; // `x.fmt(out)` with `T = *u8`: the pointer's own method (not the pointee's)
+    if (!f && st->kind != TY_STRUCT) f = prim_method(st, c->str, c->loc);
+    if (!f) return false;
+    Type *p0 = f->ty->nparams ? f->ty->params[0] : NULL;
+    if (!p0 || !(type_eq(p0, rt) || (p0->kind == TY_PTR && type_eq(p0->elem, rt))))
+        error_at(c->loc, "`%s` cannot be called as a method: its first parameter is not `%s` or `*%s`", f->name, type_str(rt),
+                 type_str(rt));
+    if (rt == st && bv.ty->kind == TY_PTR && type_eq(p0, bv.ty)) {
+        *self = bv; // through a pointer: that pointer
+    } else {
+        Val v = bv;
+        if (rt == st && bv.ty->kind == TY_PTR) {
+            Mem m = NOMEM;
+            m.base = val_reg(bv);
+            v = place_val((Place){.ty = st, .m = m}, c->loc);
+        }
+        if (type_eq(p0, rt)) {
+            *self = v;
+        } else { // a pointer to a copy of the value
+            Mem tmp = NOMEM;
+            tmp.slot = new_slot(type_size(rt), type_align(rt));
+            store((Place){.ty = rt, .m = tmp, .mut = true}, v);
+            *self = v_reg(p0, mem_addr(tmp));
+        }
+    }
+    *direct = f;
+    return true;
+}
+
+// ---- syntax trees for the methods the compiler writes
+
+static Expr *ast_e(ExprKind k, Loc l) {
+    Expr *e = xalloc(sizeof *e);
+    e->kind = k;
+    e->loc = l;
+    return e;
+}
+static Expr *ast_id(const char *name, Loc l) {
+    Expr *e = ast_e(E_IDENT, l);
+    e->str = name;
+    return e;
+}
+static Expr *ast_un(int op, Expr *a, Loc l) {
+    Expr *e = ast_e(E_UNARY, l);
+    e->op = op;
+    e->a = a;
+    return e;
+}
+static Expr *ast_bin(int op, Expr *a, Expr *b, Loc l) {
+    Expr *e = ast_e(E_BINARY, l);
+    e->op = op;
+    e->a = a;
+    e->b = b;
+    return e;
+}
+static Expr *ast_field(Expr *a, const char *name, Loc l) {
+    Expr *e = ast_e(E_FIELD, l);
+    e->a = a;
+    e->str = name;
+    return e;
+}
+static Expr *ast_index(Expr *a, Expr *i, Loc l) {
+    Expr *e = ast_e(E_INDEX, l);
+    e->a = a;
+    e->b = i;
+    return e;
+}
+static Expr *ast_str(const char *s, Loc l) {
+    Expr *e = ast_e(E_STR, l);
+    e->str = s;
+    e->slen = (int)strlen(s);
+    return e;
+}
+static Expr *ast_int(int64_t v, Loc l) {
+    Expr *e = ast_e(E_INT, l);
+    e->ival = (uint64_t)v;
+    return e;
+}
+static Expr *ast_call(Expr *callee, Loc l, int n, ...) {
+    Expr *e = ast_e(E_CALL, l);
+    e->a = callee;
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n; i++) {
+        Expr *a = va_arg(ap, Expr *);
+        PUSH(e->args, e->nargs, a);
+    }
+    va_end(ap);
+    return e;
+}
+static Stmt *ast_s(StmtKind k, Loc l) {
+    Stmt *s = xalloc(sizeof *s);
+    s->kind = k;
+    s->loc = l;
+    return s;
+}
+static void ast_add(Stmt *block, Stmt *s) { PUSH(block->stmts, block->nstmts, s); }
+static Stmt *ast_block(Loc l) { return ast_s(S_BLOCK, l); }
+static Stmt *ast_ret(Expr *e, Loc l) {
+    Stmt *s = ast_s(S_RETURN, l);
+    s->e = e;
+    return s;
+}
+static Stmt *ast_expr(Expr *e, Loc l) {
+    Stmt *s = ast_s(S_EXPR, l);
+    s->e = e;
+    return s;
+}
+static Stmt *ast_if(Expr *c, Stmt *then, Loc l) { // if c { then }
+    Stmt *s = ast_s(S_IF, l), *b = ast_block(l);
+    s->e = c;
+    ast_add(b, then);
+    s->body = b;
+    return s;
+}
+static Stmt *ast_assign(Expr *lhs, Expr *rhs, Loc l) {
+    Stmt *s = ast_s(S_ASSIGN, l);
+    s->e = lhs;
+    s->e2 = rhs;
+    s->op = T_ASSIGN;
+    return s;
+}
+static Expr *ast_bool(bool v, Loc l) {
+    Expr *e = ast_e(E_BOOL, l);
+    e->ival = v;
+    return e;
+}
+
+// The value of a field (or an element) and where its text comes from, for the derived methods.
+typedef struct {
+    Trait *tr;
+    Loc loc;
+    Expr *out; // Display: the FmtOut
+    int depth; // nested arrays: the loop variables #i0, #i1, ...
+} Derive;
+
+static Expr *internal(const char *name, Loc l) { return ast_id(name, l); } // `#format`, ...: see trait_builtin
+
+static Stmt *derive_text(Derive *dv, const char *text) { // #format(out, "text") with `{` and `}` doubled
+    StrBuf sb = {0};
+    sb_puts(&sb, "");
+    for (const char *p = text; *p; p++) sb_puts(&sb, *p == '{' ? "{{" : *p == '}' ? "}}" : (char[2]){*p, 0});
+    return ast_expr(ast_call(internal("#format", dv->loc), dv->loc, 2, dv->out, ast_str(sb.s, dv->loc)), dv->loc);
+}
+
+// Statements for one pair of values (a, b) of type `t` (b unused for Hash and Display), added to `blk`.
+static void derive_pair(Derive *dv, Stmt *blk, Expr *a, Expr *b, Type *t) {
+    Loc l = dv->loc;
+    if (t->kind == TY_ARRAY || (t->kind == TY_SLICE && !is_byte(t->elem) && dv->tr->lang == LT_DISPLAY)) {
+        const char *iv = sfmt("#i%d", dv->depth++);
+        Stmt *loop = ast_s(S_FOR, l), *body = ast_block(l);
+        loop->name = iv;
+        loop->e = ast_int(0, l);
+        loop->e2 = t->kind == TY_ARRAY ? ast_int(t->len, l) : ast_field(a, "len", l);
+        loop->body = body;
+        if (dv->tr->lang == LT_DISPLAY) {
+            ast_add(blk, derive_text(dv, "["));
+            ast_add(body, ast_if(ast_bin(T_GT, ast_id(iv, l), ast_int(0, l), l), derive_text(dv, ", "), l));
+        }
+        derive_pair(dv, body, ast_index(a, ast_id(iv, l), l), b ? ast_index(b, ast_id(iv, l), l) : NULL, t->elem);
+        ast_add(blk, loop);
+        if (dv->tr->lang == LT_DISPLAY) ast_add(blk, derive_text(dv, "]"));
+        dv->depth--;
+        return;
+    }
+    switch (dv->tr->lang) {
+    case LT_EQ: // if a != b { return false; }
+        ast_add(blk, ast_if(ast_bin(T_NE, a, b, l), ast_ret(ast_bool(false, l), l), l));
+        break;
+    case LT_ORD: // if a < b { return true; } if b < a { return false; }
+        ast_add(blk, ast_if(ast_bin(T_LT, a, b, l), ast_ret(ast_bool(true, l), l), l));
+        ast_add(blk, ast_if(ast_bin(T_LT, b, a, l), ast_ret(ast_bool(false, l), l), l));
+        break;
+    case LT_HASH: // #h = #combine(#h, #hash(a));
+        ast_add(blk, ast_assign(ast_id("#h", l),
+                                ast_call(internal("#combine", l), l, 2, ast_id("#h", l), ast_call(internal("#hash", l), l, 1, a)), l));
+        break;
+    default: // Display: #format(out, "{}", a), text in quotes
+        ast_add(blk, ast_expr(ast_call(internal("#format", l), l, 3, dv->out, ast_str(is_text_type(t) ? "\"{}\"" : "{}", l), a), l));
+        break;
+    }
+}
+
+// Can `t` be part of a derived implementation of `tr`? (Arrays of such, and for Display slices.)
+static bool derive_field_ok(Trait *tr, Type *t) {
+    while (t->kind == TY_ARRAY || (tr->lang == LT_DISPLAY && t->kind == TY_SLICE && !is_byte(t->elem))) t = t->elem;
+    if (t->dyn) return t->dyn == tr && tr->lang == LT_DISPLAY; // a `*dyn Display` field prints through its vtable
+    return impl_of(t, tr) != NULL;
+}
+
+// A derived method of struct or sum type `t` for std's trait `tr` (the function of the trait
+// is `i`), written as a syntax tree and compiled like any method.
+static Fn *derived_instance(Trait *tr, int i, Type *t, Loc at) {
+    type_size(t);
+    Decl *it = tr->d->items[i];
+    const char *pself = it->params[0].name;
+    const char *pother = tr->lang == LT_EQ || tr->lang == LT_ORD ? it->params[1].name : NULL; // the second value
+    // every field must implement the trait
+    if (t->sum) {
+        for (int v = 0; v < t->nvariants; v++)
+            for (int k = 0; k < t->variants[v].nfields; k++) {
+                Field *f = &t->variants[v].fields[k];
+                if (!derive_field_ok(tr, f->ty)) {
+                    impl_help(f->ty, tr);
+                    const char *what = t->variants[v].form == VF_STRUCT ? sfmt("%s.%s", t->variants[v].name, f->name)
+                                                                         : sfmt("%s(%d)", t->variants[v].name, k);
+                    error_at(at, "cannot derive `%s` for `%s`: the payload `%s` (`%s`) does not implement `%s`", tr->name,
+                             type_str(t), what, type_str(f->ty), tr->name);
+                }
+            }
+    } else {
+        for (int k = 0; k < t->nfields; k++)
+            if (!derive_field_ok(tr, t->fields[k].ty)) {
+                impl_help(t->fields[k].ty, tr);
+                error_at(at, "cannot derive `%s` for `%s`: field `%s` (`%s`) does not implement `%s`", tr->name, type_str(t),
+                         t->fields[k].name, type_str(t->fields[k].ty), tr->name);
+            }
+    }
+    Loc l = at;
+    Derive dv = {tr, l, tr->lang == LT_DISPLAY ? ast_id(it->params[1].name, l) : NULL, 0};
+    Stmt *body = ast_block(l);
+    const char *tname = t->env ? t->decl->name : t->name;
+    if (tr->lang == LT_HASH) { // var #h: u64 = 0;  (an enum: the tag's hash)
+        Stmt *s = ast_s(S_LET, l);
+        s->name = "#h";
+        s->mut = true;
+        TypeExpr *te = xalloc(sizeof *te);
+        te->kind = TE_NAME;
+        te->name = "u64";
+        te->loc = l;
+        s->tex = te;
+        s->e = t->sum ? ast_call(internal("#hash", l), l, 1, ast_call(internal("#tag", l), l, 1, ast_id(pself, l))) : ast_int(0, l);
+        ast_add(body, s);
+    }
+    if (!t->sum) {
+        if (tr->lang == LT_DISPLAY) ast_add(body, derive_text(&dv, sfmt(t->nfields ? "%s { " : "%s {}", tname)));
+        for (int k = 0; k < t->nfields; k++) {
+            if (tr->lang == LT_DISPLAY) ast_add(body, derive_text(&dv, sfmt("%s%s: ", k ? ", " : "", t->fields[k].name)));
+            derive_pair(&dv, body, ast_field(ast_id(pself, l), t->fields[k].name, l),
+                        pother ? ast_field(ast_id(pother, l), t->fields[k].name, l) : NULL, t->fields[k].ty);
+        }
+        if (tr->lang == LT_DISPLAY && t->nfields) ast_add(body, derive_text(&dv, " }"));
+    } else {
+        Expr *tag_a = ast_call(internal("#tag", l), l, 1, ast_id(pself, l));
+        if (tr->lang == LT_EQ) // if #tag(self) != #tag(other) { return false; }
+            ast_add(body, ast_if(ast_bin(T_NE, tag_a, ast_call(internal("#tag", l), l, 1, ast_id(pother, l)), l),
+                                 ast_ret(ast_bool(false, l), l), l));
+        if (tr->lang == LT_ORD) // if #tag(self) != #tag(other) { return #tag(self) < #tag(other); }
+            ast_add(body, ast_if(ast_bin(T_NE, tag_a, ast_call(internal("#tag", l), l, 1, ast_id(pother, l)), l),
+                                 ast_ret(ast_bin(T_LT, tag_a, ast_call(internal("#tag", l), l, 1, ast_id(pother, l)), l), l), l));
+        // match self { V(#a0, ...) => { match other { V(#b0, ...) => { ... } _ => {} } } ... }
+        Stmt *m = ast_s(S_MATCH, l);
+        m->e = ast_id(pself, l);
+        bool every = true;
+        for (int v = 0; v < t->nvariants; v++) {
+            Variant *var = &t->variants[v];
+            if (!var->nfields && tr->lang != LT_DISPLAY) {
+                every = false;
+                continue;
+            }
+            Stmt *arm = ast_s(S_ARM, l), *ab = ast_block(l);
+            Expr *pa = NULL, *pb = NULL;
+            if (var->form == VF_UNIT) {
+                pa = ast_id(var->name, l);
+            } else {
+                pa = ast_e(var->form == VF_TUPLE ? E_CALL : E_PATFIELDS, l);
+                pb = ast_e(pa->kind, l);
+                pa->a = ast_id(var->name, l);
+                pb->a = ast_id(var->name, l);
+                for (int k = 0; k < var->nfields; k++) {
+                    Expr *xa = ast_id(sfmt("#a%d", k), l), *xb = ast_id(sfmt("#b%d", k), l);
+                    if (var->form == VF_STRUCT) {
+                        int n = pa->nargs;
+                        PUSH(pa->names, n, var->fields[k].name);
+                        n = pb->nargs;
+                        PUSH(pb->names, n, var->fields[k].name);
+                    }
+                    PUSH(pa->args, pa->nargs, xa);
+                    PUSH(pb->args, pb->nargs, xb);
+                }
+            }
+            PUSH(arm->pats, arm->npats, pa);
+            arm->body = ab;
+            Stmt *inner = ab; // what compares the payloads
+            if (pother) { // match other { V(#b0, ...) => { ... } _ => {} }
+                Stmt *m2 = ast_s(S_MATCH, l), *arm2 = ast_s(S_ARM, l), *rest = ast_s(S_ARM, l);
+                m2->e = ast_id(pother, l);
+                PUSH(arm2->pats, arm2->npats, pb);
+                arm2->body = ast_block(l);
+                rest->body = ast_block(l);
+                PUSH(rest->pats, rest->npats, ast_id("_", l));
+                PUSH(m2->stmts, m2->nstmts, arm2);
+                PUSH(m2->stmts, m2->nstmts, rest);
+                ast_add(ab, m2);
+                inner = arm2->body;
+            }
+            if (tr->lang == LT_DISPLAY)
+                ast_add(inner, derive_text(&dv, var->form == VF_UNIT ? var->name
+                                               : var->form == VF_TUPLE ? sfmt("%s(", var->name) : sfmt("%s { ", var->name)));
+            for (int k = 0; k < var->nfields; k++) {
+                if (tr->lang == LT_DISPLAY && (k || var->form == VF_STRUCT))
+                    ast_add(inner, derive_text(&dv, var->form == VF_STRUCT ? sfmt("%s%s: ", k ? ", " : "", var->fields[k].name) : ", "));
+                derive_pair(&dv, inner, ast_un(T_STAR, ast_id(sfmt("#a%d", k), l), l),
+                            pother ? ast_un(T_STAR, ast_id(sfmt("#b%d", k), l), l) : NULL, var->fields[k].ty);
+            }
+            if (tr->lang == LT_DISPLAY && var->form != VF_UNIT) ast_add(inner, derive_text(&dv, var->form == VF_TUPLE ? ")" : " }"));
+            PUSH(m->stmts, m->nstmts, arm);
+        }
+        if (!every) {
+            Stmt *rest = ast_s(S_ARM, l);
+            rest->body = ast_block(l);
+            PUSH(rest->pats, rest->npats, ast_id("_", l));
+            PUSH(m->stmts, m->nstmts, rest);
+        }
+        if (m->nstmts > (every ? 0 : 1)) ast_add(body, m);
+    }
+    switch (tr->lang) {
+    case LT_EQ: ast_add(body, ast_ret(ast_bool(true, l), l)); break;
+    case LT_ORD: ast_add(body, ast_ret(ast_bool(false, l), l)); break;
+    case LT_HASH: ast_add(body, ast_ret(ast_id("#h", l), l)); break;
+    default: break;
+    }
+    return make_method_fn(method_decl(tr, i, t, body, at), t, at);
+}
+
+// The method of built-in type `t` for std's trait `tr`, written by the compiler.
+static Fn *builtin_method(Type *t, Trait *tr, Loc loc) {
+    Decl *it = tr->d->items[0];
+    const char *key = sfmt("%s.%s", method_key(t), it->name);
+    Fn *f = map_get(&fns, key);
+    if (f) return f;
+    Loc l = it->loc;
+    Expr *a = ast_id(it->params[0].name, l), *b = it->nparams > 1 ? ast_id(it->params[1].name, l) : NULL;
+    Stmt *body = ast_block(l);
+    switch (tr->lang) {
+    case LT_EQ: ast_add(body, ast_ret(ast_bin(T_EQ, ast_un(T_STAR, a, l), ast_un(T_STAR, b, l), l), l)); break;
+    case LT_ORD: ast_add(body, ast_ret(ast_bin(T_LT, ast_un(T_STAR, a, l), ast_un(T_STAR, b, l), l), l)); break;
+    case LT_HASH: ast_add(body, ast_ret(ast_call(internal("#hash", l), l, 1, ast_un(T_STAR, a, l)), l)); break;
+    case LT_DISPLAY: ast_add(body, ast_expr(ast_call(internal("#format", l), l, 3, b, ast_str("{}", l), ast_un(T_STAR, a, l)), l)); break;
+    case LT_NEG: ast_add(body, ast_ret(ast_un(T_MINUS, a, l), l)); break;
+    default: {
+        static const int ops[NLT] = {[LT_ADD] = T_PLUS, [LT_SUB] = T_MINUS, [LT_MUL] = T_STAR, [LT_DIV] = T_SLASH, [LT_REM] = T_PERCENT};
+        ast_add(body, ast_ret(ast_bin(ops[tr->lang], a, b, l), l));
+    }
+    }
+    return make_method_fn(method_decl(tr, 0, t, body, l), t, loc);
+}
+
+// ---- calls the compiler emits
+
+// Call `f` with argument registers argv[] (aggregates: pointers to copies); the result.
+static Val call_fn(Fn *f, int *argv, int n) {
+    Type *ft = f->ty;
+    int *args = xalloc(sizeof(int) * (size_t)(n + 2)), k = 0;
+    Mem ret_mem = NOMEM;
+    if (is_agg(ft->ret)) {
+        ret_mem.slot = new_slot(type_size(ft->ret), type_align(ft->ret));
+        args[k++] = mem_addr(ret_mem);
+    }
+    for (int i = 0; i < n; i++) args[k++] = argv[i];
+    int d = is_agg(ft->ret) || ft->ret->kind == TY_VOID ? -1 : new_vreg(cls_of(ft->ret));
+    if (f->id >= 0) add_ref(f->id);
+    INS(.op = OP_CALL, .dst = d, .fn = f->id, .args = args, .nargs = k);
+    if (is_agg(ft->ret)) return v_mem(ft->ret, ret_mem, false, false);
+    return d < 0 ? v_void() : v_reg(ft->ret, d);
+}
+
+// The address of an aggregate value (the object itself when it is one).
+static int addr_of_val(Val v) { return mem_addr(v.m); }
+
+// Function `i` of trait `tr` for type `t` (an impl's, a default, derived or built in).
+static Fn *method_of(Type *t, Trait *tr, int i, Loc loc) {
+    const char *name = tr->d->items[i]->name;
+    Fn *f;
+    if (t->kind == TY_STRUCT) {
+        Decl *tmpl;
+        f = find_method(t, name, loc, &tmpl);
+    } else {
+        f = prim_method(t, name, loc);
+    }
+    if (!f) error_silent(); // (the impl had an error)
+    return f;
+}
+
+static Val dyn_word(Val d, int word) {
+    Mem m = d.m;
+    m.disp += 8 * word;
+    int r = new_vreg(CLS_GP);
+    INS(.op = OP_LOAD, .dst = r, .m = m, .size = 8);
+    return v_reg(ptr_to(ty_void), r);
+}
+
+static bool null_literal(Val v) { return v.k == VK_IMM && v.imm == 0 && is_ptrlike(v.ty); }
+
+// `==` and `!=` on `*dyn` values: with `null`, the data pointer; otherwise both words.
+static Val dyn_compare(int op, Val l, Val r, Loc loc) {
+    if (op != T_EQ && op != T_NE)
+        error_at(loc, "operator `%s` cannot be applied to `%s` (only `==` and `!=`)", op_str(op), type_str(l.ty->dyn ? l.ty : r.ty));
+    bool lnull = null_literal(l), rnull = null_literal(r);
+    if (lnull || rnull) {
+        Val d = lnull ? r : l;
+        if (!d.ty->dyn) error_at(loc, "mismatched types for `%s`: `%s` and `%s`", op_str(op), type_str(l.ty), type_str(r.ty));
+        return gen_binop(op, dyn_word(d, 0), v_imm(ptr_to(ty_void), 0), loc);
+    }
+    if (!type_eq(l.ty, r.ty))
+        error_at(loc, "mismatched types for `%s`: `%s` and `%s` (use `as` to convert)", op_str(op), type_str(l.ty), type_str(r.ty));
+    Val l0 = dyn_word(l, 0), r0 = dyn_word(r, 0), l1 = dyn_word(l, 1), r1 = dyn_word(r, 1);
+    Val e0 = gen_binop(T_EQ, l0, r0, loc), e1 = gen_binop(T_EQ, l1, r1, loc);
+    Val both = int_arith(T_AMP, ty_bool, e0, e1, loc);
+    return op == T_EQ ? both : int3i(OP_XOR, ty_bool, val_reg(both), 1);
+}
+
+// Operators on structs, enums with payloads, type parameters and `*dyn`: std's traits.
+static Val gen_op_trait(int op, Val l, Val r, Loc loc) {
+    Type *t = op_overloaded(l.ty) ? l.ty : r.ty;
+    if (l.ty->dyn || r.ty->dyn) return dyn_compare(op, l, r, loc);
+    bool cmp = op >= T_EQ && op <= T_GE;
+    int lt = op == T_PLUS ? LT_ADD : op == T_MINUS ? LT_SUB : op == T_STAR ? LT_MUL : op == T_SLASH ? LT_DIV
+           : op == T_PERCENT ? LT_REM : op == T_EQ || op == T_NE ? LT_EQ : cmp ? LT_ORD : LT_NONE;
+    if (!lt) error_at(loc, "operator `%s` cannot be applied to `%s`", op_str(op), type_str(t));
+    if (!type_eq(l.ty, r.ty))
+        error_at(loc, "mismatched types for `%s`: `%s` and `%s`", op_str(op), type_str(l.ty), type_str(r.ty));
+    Trait *tr = lang_trait[lt];
+    if (!tr) error_at(loc, "operator `%s` on `%s` needs std/core's trait `%s`", op_str(op), type_str(t), lt_name[lt]);
+    if (!impl_of(t, tr)) {
+        impl_help(t, tr);
+        if (t->param)
+            error_at(loc, "operator `%s` cannot be applied to `%s`: the type parameter `%s` is not known to implement `%s` (add it to its bounds)",
+                     op_str(op), t->name, t->name, tr->name);
+        error_at(loc, "operator `%s` cannot be applied to `%s` and `%s`: `%s` does not implement `%s`", op_str(op), type_str(t),
+                 type_str(t), type_str(t), tr->name);
+    }
+    Fn *f = method_of(t, tr, 0, loc);
+    if (lt == LT_EQ || lt == LT_ORD) { // by address: eq(&a, &b), less(&a, &b)
+        bool swap = op == T_GT || op == T_LE;
+        int argv[2] = {addr_of_val(swap ? r : l), addr_of_val(swap ? l : r)};
+        Val res = call_fn(f, argv, 2);
+        if (op == T_NE || op == T_LE || op == T_GE) res = int3i(OP_XOR, ty_bool, val_reg(res), 1);
+        return res;
+    }
+    int argv[2] = {agg_arg(l), agg_arg(r)}; // by value: add(a, b)
+    return call_fn(f, argv, 2);
+}
+
+static Val gen_neg_trait(Val v, Loc loc) {
+    Type *t = v.ty;
+    Trait *tr = lang_trait[LT_NEG];
+    if (t->dyn) error_at(loc, "cannot negate a value of type `%s`", type_str(t));
+    if (!tr) error_at(loc, "`-` on `%s` needs std/core's trait `Neg`", type_str(t));
+    if (!impl_of(t, tr)) {
+        impl_help(t, tr);
+        error_at(loc, "cannot negate a value of type `%s`: `%s` does not implement `Neg`", type_str(t), type_str(t));
+    }
+    int argv[1] = {agg_arg(v)};
+    return call_fn(method_of(t, tr, 0, loc), argv, 1);
+}
+
+// ---- *dyn Trait
+
+// The vtable of `t` for `tr`: a data symbol holding the addresses of t's methods.
+static int vtable_sym(Type *t, Trait *tr, Loc loc) {
+    const char *k = sfmt("%s|%s", tr->key, method_key(t));
+    intptr_t id = (intptr_t)map_get(&vtables, k);
+    if (id) return (int)id - 1;
+    int64_t size = tr->nslots ? 8 * (int64_t)tr->nslots : 8;
+    uint8_t *bytes = xalloc((size_t)size);
+    int sym = add_sym(no_spaces(sfmt("%s.vtable.%s", method_name(t), tr->name)), SEC_DATA, size, 8, bytes);
+    g_mod.syms[sym].local = true;
+    map_put(&vtables, k, (void *)(intptr_t)(sym + 1));
+    for (int i = 0; i < tr->d->nitems; i++) {
+        if (tr->slot[i] < 0) continue;
+        Fn *f = method_of(t, tr, i, loc);
+        DataReloc r = {sym, 8 * (int64_t)tr->slot[i], -1, f->id, 0};
+        PUSH(g_mod.drelocs, g_mod.ndrelocs, r);
+    }
+    return sym;
+}
+
+// `*T` (or `null`) where a `*dyn Trait` is expected.
+static Val coerce_dyn(Val v, Type *to, Loc loc, const char *what) {
+    Trait *tr = to->dyn;
+    Mem tmp = NOMEM;
+    if (null_literal(v)) {
+        tmp.slot = new_slot(16, 8);
+        emit_memzero(tmp, to);
+        return v_mem(to, tmp, false, false);
+    }
+    if (v.ty->kind != TY_PTR || v.ty->elem->kind == TY_VOID)
+        error_at(loc, "type mismatch in %s: expected `%s`, found `%s` (a pointer to a type that implements `%s` converts)", what,
+                 type_str(to), type_str(v.ty), tr->name);
+    Type *t = v.ty->elem;
+    if (!impl_of(t, tr)) {
+        impl_help(t, tr);
+        error_at(loc, "type mismatch in %s: expected `%s`, found `%s`: `%s` does not implement `%s`", what, type_str(to),
+                 type_str(v.ty), type_str(t), tr->name);
+    }
+    int data = val_reg(v);
+    tmp.slot = new_slot(16, 8);
+    INS(.op = OP_STORE, .m = tmp, .a = data, .size = 8);
+    Mem vm = tmp;
+    vm.disp += 8;
+    if (def_checking || t->param) {
+        INS(.op = OP_STORE, .m = vm, .b_imm = true, .imm = 0, .size = 8);
+    } else {
+        Mem sm = NOMEM;
+        sm.sym = vtable_sym(t, tr, loc);
+        INS(.op = OP_STORE, .m = vm, .a = mem_addr(sm), .size = 8);
+    }
+    return v_mem(to, tmp, false, false);
+}
+
+// ---- Display: print, println, `{}`
+
+static Trait *display_trait(Type *t, Loc loc, const char *what) {
+    Trait *tr = lang_trait[LT_DISPLAY];
+    if (t->dyn) {
+        if (tr && t->dyn == tr) return tr;
+        error_at(loc, "cannot %s a value of type `%s`: only `*dyn Display` can be printed through its vtable", what, type_str(t));
+    }
+    if (!tr) error_at(loc, "cannot %s a value of type `%s` (std/core's trait `Display` is missing)", what, type_str(t));
+    if (!impl_of(t, tr)) {
+        impl_help(t, tr);
+        if (t->param)
+            error_at(loc, "cannot %s a value of type `%s`: the type parameter `%s` is not known to implement `Display` (add it to its bounds)",
+                     what, t->name, t->name);
+        error_at(loc, "cannot %s a value of type `%s`: `%s` does not implement `Display`", what, type_str(t), type_str(t));
+    }
+    return tr;
+}
+
+// out.fmt(&a): a's Display writes into the FmtOut `out`.
+static void display_call(int out, Val a, Trait *tr, Loc loc) {
+    if (a.ty->dyn) {
+        Val d = a;
+        d.m = stable_mem(d.m);
+        Val data = dyn_word(d, 0), vt = dyn_word(d, 1);
+        int fp = new_vreg(CLS_GP);
+        Mem fm = NOMEM;
+        fm.base = val_reg(vt);
+        fm.disp = 8 * tr->slot[0];
+        INS(.op = OP_LOAD, .dst = fp, .m = fm, .size = 8);
+        int *args = xalloc(sizeof(int) * 2);
+        args[0] = val_reg(data);
+        args[1] = out;
+        INS(.op = OP_CALLI, .a = fp, .args = args, .nargs = 2);
+        return;
+    }
+    int argv[2] = {addr_of_val(a), out};
+    call_fn(method_of(a.ty, tr, 0, loc), argv, 2);
+}
+
+static void trait_print(Val a, Loc loc) {
+    Trait *tr = display_trait(a.ty, loc, "print");
+    Mem om;
+    int out = new_fmtout("rt_fmt_to_stdout", loc, &om);
+    display_call(out, a, tr, loc);
+}
+
+static void trait_check_spec(bool has_spec, Type *t, Loc at, Loc arg_loc) {
+    display_trait(t, arg_loc, "format");
+    if (has_spec) error_at(at, "a format spec cannot be applied to `%s` (its `Display` writes it): write `{}`", type_str(t));
+}
+
+static void trait_fmt_value(int out, Val a, Loc loc) { display_call(out, a, display_trait(a.ty, loc, "format"), loc); }
+
+// ---- functions only the compiler's own syntax trees call
+
+static Val mix64(Val x, Loc loc) { // MurmurHash3's 64-bit finalizer
+    x = int_arith(T_CARET, ty_u64, x, int_arith(T_SHR, ty_u64, x, v_imm(ty_u64, 33), loc), loc);
+    x = int_arith(T_STAR, ty_u64, x, v_imm(ty_u64, (int64_t)0xff51afd7ed558ccdULL), loc);
+    x = int_arith(T_CARET, ty_u64, x, int_arith(T_SHR, ty_u64, x, v_imm(ty_u64, 33), loc), loc);
+    x = int_arith(T_STAR, ty_u64, x, v_imm(ty_u64, (int64_t)0xc4ceb9fe1a85ec53ULL), loc);
+    return int_arith(T_CARET, ty_u64, x, int_arith(T_SHR, ty_u64, x, v_imm(ty_u64, 33), loc), loc);
+}
+
+static bool trait_builtin(Expr *e, const char *name, Val *out) {
+    if (strcmp(name, "#format") == 0) { // format(out, "...", ...)
+        *out = gen_format(e, "format", FMT_FORMAT);
+        return true;
+    }
+    if (strcmp(name, "#hash") == 0) { // the Hash of a value: scalars mixed here, others their `hash`
+        Val v = gen_expr(e->args[0], NULL);
+        if (v.ty->kind == TY_INT || v.ty->kind == TY_BOOL || is_ptrlike(v.ty)) {
+            *out = mix64(gen_cast(v, ty_u64, e->loc), e->loc);
+            return true;
+        }
+        Trait *tr = lang_trait[LT_HASH];
+        if (!tr || !impl_of(v.ty, tr)) error_at(e->loc, "internal error: `%s` has no Hash", type_str(v.ty));
+        Fn *f = method_of(v.ty, tr, 0, e->loc);
+        Val p;
+        if (is_agg(v.ty)) p = v_reg(ptr_to(v.ty), addr_of_val(v));
+        else {
+            Mem tmp = NOMEM;
+            tmp.slot = new_slot(type_size(v.ty), type_align(v.ty));
+            store((Place){.ty = v.ty, .m = tmp, .mut = true}, v);
+            p = v_reg(ptr_to(v.ty), mem_addr(tmp));
+        }
+        int argv[1] = {val_reg(p)};
+        *out = call_fn(f, argv, 1);
+        return true;
+    }
+    if (strcmp(name, "#combine") == 0) { // boost's hash_combine: h ^ (x + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2))
+        Val h = stable(gen_expr(e->args[0], ty_u64)), x = gen_expr(e->args[1], ty_u64);
+        Val s = int_arith(T_PLUS, ty_u64, x, v_imm(ty_u64, (int64_t)0x9e3779b97f4a7c15ULL), e->loc);
+        s = int_arith(T_PLUS, ty_u64, s, int_arith(T_SHL, ty_u64, h, v_imm(ty_u64, 6), e->loc), e->loc);
+        s = int_arith(T_PLUS, ty_u64, s, int_arith(T_SHR, ty_u64, h, v_imm(ty_u64, 2), e->loc), e->loc);
+        *out = int_arith(T_CARET, ty_u64, h, s, e->loc);
+        return true;
+    }
+    if (strcmp(name, "#tag") == 0) { // the variant index of *p
+        Val p = gen_expr(e->args[0], NULL);
+        Type *t = p.ty->elem;
+        type_size(t);
+        Mem m = NOMEM;
+        m.base = val_reg(p);
+        int r = new_vreg(CLS_GP);
+        INS(.op = OP_LOAD, .dst = r, .m = m, .size = (uint8_t)t->tag_size);
+        *out = v_reg(ty_u32, r);
+        return true;
+    }
+    return false;
+}
+
+// ---- `if T: Trait`
+
+static void gen_static_if(Stmt *s) {
+    Type *t = resolve(s->tex);
+    Trait **missing = NULL;
+    int nmissing = 0;
+    for (int i = 0; i < s->nbounds; i++) {
+        Trait *tr = trait_of_ref(&s->bounds[i]);
+        if (!impl_of(t, tr)) PUSH(missing, nmissing, tr);
+    }
+    if (!nmissing) {
+        gen_block(s->body);
+        return;
+    }
+    if (t->param) { // a definition check: the then branch where T also has them, then the else branch
+        int saved = t->npbounds;
+        Trait **all = xalloc(sizeof(Trait *) * (size_t)(t->npbounds + nmissing + 1));
+        memcpy(all, t->pbounds, sizeof(Trait *) * (size_t)t->npbounds);
+        memcpy(all + t->npbounds, missing, sizeof(Trait *) * (size_t)nmissing);
+        Trait **old = t->pbounds;
+        t->pbounds = all;
+        t->npbounds += nmissing;
+        GUARDED(gen_block(s->body), { t->pbounds = old; t->npbounds = saved; error_silent(); });
+        t->pbounds = old;
+        t->npbounds = saved;
+    }
+    if (s->els) gen_body(s->els);
+}
+
+// ---- definition checks of generics with bounds
+//
+// A generic that has bounds is compiled once with an opaque type for each type parameter (a
+// TY_STRUCT with `param` set, which implements exactly its bounds), into a Func that is then
+// dropped: operators, methods and Display on such a value go through the bounds' traits, and
+// nothing else applies to it (no fields, casts or literals). Generics it calls are only
+// instantiated as far as their signatures (def_instance), with their own bounds checked.
+
+static int nparams_made;
+static void gen_fn(Fn *f);
+
+static Type *new_param(const char *name, Bounds *b1, Bounds *b2) {
+    Type *t = new_type(TY_STRUCT);
+    t->name = name;
+    t->key = sfmt("%s#%d", name, ++nparams_made);
+    t->param = true;
+    t->fields_done = t->laid_out = true;
+    t->size = 8;
+    t->align = 8;
+    for (int pass = 0; pass < 2; pass++) {
+        Bounds *b = pass ? b2 : b1;
+        for (int j = 0; b && j < b->n; j++) {
+            Trait *tr = trait_of_ref(&b->refs[j]);
+            PUSH(t->pbounds, t->npbounds, tr);
+        }
+    }
+    return t;
+}
+
+// `T: Eq + Ord`, for the notes of definition checks.
+static const char *bounds_str(Decl *g, Type **ps, int n) {
+    StrBuf sb = {0};
+    for (int i = 0; i < n; i++) {
+        if (i) sb_puts(&sb, ", ");
+        sb_printf(&sb, "`%s", ps[i]->name);
+        for (int j = 0; j < ps[i]->npbounds; j++) sb_printf(&sb, "%s%s", j ? " + " : ": ", ps[i]->pbounds[j]->name);
+        sb_puts(&sb, "`");
+    }
+    return sb.s;
+}
+
+// A generic's instance during a definition check: its signature only.
+static Fn *def_instance(Decl *g, Type **ta, Type *recv) {
+    TEnv *saved = tenv;
+    tenv = make_env(g, ta);
+    if (g->owner) tenv = env_with_self(tenv, recv);
+    Type *ft = fn_signature(g);
+    tenv = saved;
+    Fn *f = xalloc(sizeof *f);
+    *f = (Fn){g->name, ft, g, -1, NULL, NULL};
+    return f;
+}
+
+// Method `name` of a type parameter: a function of one of its bounds.
+static Fn *param_method(Type *st, const char *name) {
+    for (int i = 0; i < st->npbounds; i++) {
+        Trait *tr = st->pbounds[i];
+        int it = trait_item(tr, name);
+        if (it < 0) continue;
+        Fn *f = xalloc(sizeof *f);
+        *f = (Fn){sfmt("%s.%s", st->name, name), item_type(tr, it, st), tr->d->items[it], -1, NULL, NULL};
+        return f;
+    }
+    return NULL;
+}
+
+static void trait_no_field(Type *st, const char *name, Loc loc) {
+    if (st->dyn) error_at(loc, "`%s` has no field `%s` (a trait object is used through its trait's functions)", st->name, name);
+    error_at(loc, "the type parameter `%s` has no field `%s`: only its bounds' functions apply to it", st->name, name);
+}
+
+
+// Compile generic `g` (a function, a method, a function of an impl) with opaque type parameters.
+static void def_check(Decl *g) {
+    Decl *sd = NULL; // the generic struct or enum of a method
+    if (g->owner && g->owner->kind == D_IMPL) {
+        Impl *im = g->owner->insts;
+        if (!im || im->broken) return;
+        sd = im->gen;
+    } else if (g->recv_generic) {
+        const char *dot = strrchr(g->key, '.');
+        if (dot) sd = map_get(&generics, xstrndup(g->key, (size_t)(dot - g->key)));
+    }
+    bool any = false;
+    for (int i = 0; i < g->ntparams; i++) {
+        any = any || (g->tbounds && g->tbounds[i].n);
+        any = any || (sd && i < g->nrecv_tparams && sd->tbounds && sd->tbounds[i].n);
+    }
+    if (!any) return;
+    tenv = NULL;
+    cur_inst = NULL;
+    Type **ps = xalloc(sizeof(Type *) * (size_t)(g->ntparams + 1));
+    for (int i = 0; i < g->ntparams; i++)
+        ps[i] = new_param(g->tparams[i], g->tbounds ? &g->tbounds[i] : NULL,
+                          sd && i < g->nrecv_tparams && sd->tbounds ? &sd->tbounds[i] : NULL);
+    Type *recv = sd ? instantiate_struct(sd, ps, g->loc) : NULL;
+    TEnv *env = make_env(g, ps);
+    if (g->owner) env = env_with_self(env, recv);
+    Inst *in = new_inst(g->name, g->loc);
+    in->def_check = bounds_str(g, ps, g->ntparams);
+    tenv = env;
+    cur_inst = in;
+    Type *ft = fn_signature(g);
+    if (g->owner && g->owner->kind == D_IMPL) check_impl_sig(g, ft, recv);
+    Fn f = {g->name, ft, g, -1, env, in};
+    gen_fn(&f);
+}
+
+// A trait's default, compiled with `Self` an opaque type that implements the trait.
+static void def_check_default(Trait *tr, int i) {
+    Decl *it = tr->d->items[i];
+    tenv = NULL;
+    cur_inst = NULL;
+    Type *self = new_param("Self", NULL, NULL);
+    PUSH(self->pbounds, self->npbounds, tr);
+    TEnv *env = env_with_self(NULL, self);
+    Inst *in = new_inst(sfmt("%s.%s", tr->name, it->name), it->loc);
+    in->def_check = sfmt("`Self: %s`", tr->name);
+    tenv = env;
+    cur_inst = in;
+    Type *ft = fn_signature(it);
+    Fn f = {in->name, ft, it, -1, env, in};
+    gen_fn(&f);
+}
+
+static void def_checks(void) {
+    Program *prog = g_prog;
+    def_checking = true;
+    for (int i = 0; i < prog->n; i++) {
+        Decl *d = prog->decls[i];
+        if (d->kind == D_FN && d->ntparams && !map_get(&poisoned, d->key) &&
+            !(d->owner && d->owner->insts && ((Impl *)d->owner->insts)->broken)) {
+            int before = g_nerrors;
+            GUARDED(def_check(d), {});
+            if (g_nerrors > before) poison(d->key); // its uses would only repeat the error
+        }
+        if (d->kind == D_TRAIT && map_get(&trait_map, d->key))
+            for (int k = 0; k < d->nitems; k++) {
+                if (!d->items[k]->body) continue;
+                int before = g_nerrors;
+                GUARDED(def_check_default(map_get(&trait_map, d->key), k), {});
+                if (g_nerrors > before) map_put(&def_failed, sfmt("%p", (void *)d->items[k]), (void *)1);
+            }
+    }
+    def_checking = false;
+    tenv = NULL;
+    cur_inst = NULL;
+}
+
+// ---- the steps of gen_module
+
+static void trait_steps(int step) {
+    Program *prog = g_prog;
+    switch (step) {
+    case 1: // the traits; the bounds of generics name traits
+        for (int i = 0; i < prog->n; i++)
+            if (prog->decls[i]->kind == D_TRAIT) GUARDED(declare_trait(prog->decls[i]), poison(prog->decls[i]->key));
+        for (int i = 0; i < prog->n; i++) {
+            Decl *d = prog->decls[i];
+            if (!d->tbounds || d->owner || d->kind == D_IMPL) continue; // (an impl checks its own)
+            for (int k = 0; k < d->ntparams; k++)
+                for (int j = 0; j < d->tbounds[k].n; j++) GUARDED(trait_of_ref(&d->tbounds[k].refs[j]), poison(d->key));
+        }
+        break;
+    case 3: // the impls
+        for (int i = 0; i < prog->n; i++) {
+            Decl *d = prog->decls[i];
+            if (d->kind == D_IMPL) GUARDED(declare_impl(d), { if (d->insts) ((Impl *)d->insts)->broken = true; });
+        }
+        break;
+    case 4: // what the impls do not write
+        for (int i = 0; i < nimpl_list; i++) complete_impl(impl_list[i]);
+        break;
+    case 6: // generics with bounds, checked at their definition
+        def_checks();
+        break;
+    default: break;
+    }
+}
+
 // ---------------------------------------------------------------- functions
 
 // Record every local whose address is taken (`&x`, `&x.f`, `&x[i]`): those
@@ -4404,6 +8563,8 @@ static void scan_stmt(Stmt *s) {
     if (!s) return;
     scan_expr(s->e);
     scan_expr(s->e2);
+    if (s->kind == S_ASM)
+        for (int i = 0; i < s->asmst->nops; i++) scan_expr(s->asmst->ops[i].e);
     scan_stmt(s->body);
     scan_stmt(s->els);
     for (int i = 0; i < s->nstmts; i++) scan_stmt(s->stmts[i]);
@@ -4414,7 +8575,7 @@ static void gen_fn(Fn *f) {
     Type *ft = f->ty;
     tenv = f->env; // an instance of a generic: its type arguments, and where it came from
     cur_inst = f->inst;
-    F = g_mod.funcs[f->id];
+    F = f->id >= 0 ? g_mod.funcs[f->id] : xalloc(sizeof(Func)); // trait: a definition check builds IR it drops
     cur = 0;
     terminated = true;
     scope = NULL;
@@ -4488,7 +8649,7 @@ static void check_free_name(const char *key, const char *name, Loc loc, int kind
     bool clash = map_get(&fns, key) || map_get(&globals, key) || map_get(&consts, key) || map_get(&aliases, key) ||
                  map_get(&gfns, key);
     if (kind == NAME_GENERIC_STRUCT) clash = clash || g || (t && (t->kind != TY_STRUCT || map_get(&enum_decls, key)));
-    else if (kind == NAME_STRUCT) clash = clash || t || (g && g->kind != D_STRUCT);
+    else if (kind == NAME_STRUCT) clash = clash || t || (g && g->kind == D_ALIAS);
     else clash = clash || t || g;
     if (clash) {
         Decl *o = map_get(&first_decl, key);
@@ -4534,9 +8695,14 @@ static bool type_scoped(Type *t) {
     case TY_SLICE:
     case TY_ARRAY: return type_scoped(t->elem);
     case TY_FN:
+    case TY_CLOSURE:
         for (int i = 0; i < t->nparams; i++)
             if (type_scoped(t->params[i])) return true;
         return type_scoped(t->ret);
+    case TY_TUPLE:
+        for (int i = 0; i < t->nfields; i++)
+            if (type_scoped(t->fields[i].ty)) return true;
+        return false;
     default: return false;
     }
 }
@@ -4574,6 +8740,10 @@ static void check_tparams(Decl *d) {
 
 // A generic function or method: registered as a template, instantiated when used.
 static void declare_generic_fn(Decl *d) {
+    if (d->owner) { // trait: a method of an impl for a generic type
+        declare_impl_generic_fn(d);
+        return;
+    }
     check_tparams(d);
     const char *dot = strchr(d->name, '.');
     if (!dot) {
@@ -4586,21 +8756,28 @@ static void declare_generic_fn(Decl *d) {
     Decl *sd;
     if (d->recv_generic) {
         sd = lookup(&generics, sfmt("%s[]", sname), d->loc);
-        if (!sd || sd->kind != D_STRUCT) {
+        if (!sd || (sd->kind != D_STRUCT && sd->kind != D_ENUM)) {
             if (lookup(&types, sname, d->loc)) error_at(d->loc, "struct `%s` is not generic: write `fn %s.%s`", sname, sname, dot + 1);
             error_at(d->loc, "`%s` is not a generic struct type", sname);
         }
+        const char *what = sd->kind == D_ENUM ? "enum" : "struct";
         if (sd->ntparams != d->nrecv_tparams)
-            error_at(d->loc, "struct `%s` has %d type parameter%s, the method names %d", sname, sd->ntparams,
+            error_at(d->loc, "%s `%s` has %d type parameter%s, the method names %d", what, sname, sd->ntparams,
                      sd->ntparams == 1 ? "" : "s", d->nrecv_tparams);
         for (int i = 0; i < sd->nparams; i++)
             if (strcmp(sd->params[i].name, dot + 1) == 0)
                 error_at(d->loc, "struct `%s` already has a field named `%s`", sname, dot + 1);
+        if (sd->kind == D_ENUM)
+            for (int i = 0; i < sd->nmembers; i++)
+                if (strcmp(sd->members[i], dot + 1) == 0)
+                    error_at(d->loc, "enum `%s` already has a variant named `%s`", sname, dot + 1);
     } else {
         Type *recv = lookup(&types, sname, d->loc);
         if (!recv || recv->kind != TY_STRUCT) error_at(d->loc, "`%s` is not a struct type", sname);
         if (find_field(recv, dot + 1) >= 0)
             error_at(d->loc, "struct `%s` already has a field named `%s`", recv->name, dot + 1);
+        if (recv->sum && variant_index(recv, dot + 1) >= 0)
+            error_at(d->loc, "enum `%s` already has a variant named `%s`", recv->name, dot + 1);
         sd = recv->decl;
         d->key = sfmt("%s.%s", recv->key, dot + 1);
         if (map_get(&fns, d->key) || map_get(&gmethods, d->key)) error_at(d->loc, "function `%s` is already defined", d->name);
@@ -4615,6 +8792,10 @@ static void declare_generic_fn(Decl *d) {
 static void declare_fn(Decl *d) {
     if (d->ntparams) {
         declare_generic_fn(d);
+        return;
+    }
+    if (d->owner) { // trait: a method of an impl
+        declare_impl_fn(d);
         return;
     }
     Type *ft = fn_signature(d);
@@ -4637,6 +8818,8 @@ static void declare_fn(Decl *d) {
     if (!recv) check_free_name(d->key, d->name, d->loc, NAME_OTHER);
     if (recv && find_field(recv, dot + 1) >= 0)
         error_at(d->loc, "struct `%s` already has a field named `%s`", recv->name, dot + 1);
+    if (recv && recv->sum && variant_index(recv, dot + 1) >= 0)
+        error_at(d->loc, "enum `%s` already has a variant named `%s`", recv->name, dot + 1);
     if (strcmp(d->name, "main") == 0) {
         bool ok = ft->ret->kind == TY_VOID || type_eq(ft->ret, ty_i64) || type_eq(ft->ret, ty_i32);
         if (ft->nparams == 2)
@@ -4753,6 +8936,7 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
         break;
     case TY_FN:
         if (e->kind == E_NULL) return;
+        if (e->kind == E_CLOSURE && clos_const_init(e, t, sym, buf, off)) return; // a function literal
         if (e->kind == E_IDENT || (e->kind == E_UNARY && e->op == T_AMP && e->a->kind == E_IDENT) ||
             (e->kind == E_FIELD && e->a->kind == E_IDENT)) {
             Fn *f = const_fn(e->kind == E_UNARY ? e->a : e);
@@ -4797,8 +8981,17 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
             return;
         }
         break;
+    case TY_TUPLE:
+    case TY_CLOSURE:
+        if (clos_const_init(e, t, sym, buf, off)) return;
+        break;
     case TY_STRUCT:
+        if (t->sum) {
+            if (const_variant(e, t, sym, buf, off)) return;
+            break;
+        }
         if (e->kind == E_STRUCT_LIT && struct_lit_is(e, t)) {
+            if (t->decl && t->decl->is_union && e->nargs > 1) error_at(e->args[1]->loc, "a union literal sets at most one field");
             for (int i = 0; i < e->nargs; i++) {
                 int fi = find_field(t, e->names[i]);
                 if (fi < 0)
@@ -4816,17 +9009,18 @@ static void const_init(Expr *e, Type *t, int sym, uint8_t *buf, int64_t off) {
 
 // gen_module, step 1 for one declaration: the name of a type, constant or alias.
 static void declare_name(Decl *d) {
-    if (d->ntparams && (d->kind == D_STRUCT || d->kind == D_ALIAS)) { // Name[T]: a template
+    if (d->ntparams && (d->kind == D_STRUCT || d->kind == D_ALIAS || d->kind == D_ENUM)) { // Name[T]: a template
         check_tparams(d);
         check_free_name(decl_key_of(d, d->name), d->name, d->loc,
-                        d->kind == D_STRUCT ? NAME_GENERIC_STRUCT : NAME_OTHER);
+                        d->kind != D_ALIAS ? NAME_GENERIC_STRUCT : NAME_OTHER);
         map_put(&generics, d->key, d);
-    } else if (d->kind == D_STRUCT) {
+    } else if (d->kind == D_STRUCT || (d->kind == D_ENUM && d->sum)) { // a struct, or an enum with payloads
         check_free_name(d->key, d->name, d->loc, NAME_STRUCT);
         Type *t = new_type(TY_STRUCT);
         t->name = d->name;
         t->key = d->key;
         t->decl = d;
+        t->sum = d->kind == D_ENUM;
         map_put(&types, d->key, t);
         PUSH(all_structs, nall_structs, t);
     } else if (d->kind == D_ENUM) {
@@ -4868,6 +9062,13 @@ static void declare_global(Decl *d) {
     bool zero = !d->init || d->init->kind == E_UNDEF;
     int64_t al = type_align(t);
     if (is_agg(t) && type_size(t) >= 16 && al < 16) al = 16;
+    if (d->align_e) {
+        int64_t req = align_value(d->align_e);
+        if (req < type_align(t))
+            error_at(d->align_e->loc, "`align(%lld)` is less than the natural alignment of `%s` (%lld)", (long long)req,
+                     type_str(t), (long long)type_align(t));
+        if (req > al) al = req;
+    }
     Var *v = xalloc(sizeof *v);
     v->name = d->name;
     v->ty = t;
@@ -4899,7 +9100,8 @@ static const char *inst_notes(void) {
     for (Inst *in = cur_inst; in; in = in->parent, i++) {
         if (n > 8 && i == 5) sb_printf(&sb, "      = note: ... %d more ...\n", n - 8);
         if (n > 8 && i >= 5 && i < n - 3) continue;
-        sb_printf(&sb, "      = note: in `%s`, instantiated at %s:%d:%d\n", in->name, in->at.file, in->at.line, in->at.col);
+        if (in->def_check) sb_printf(&sb, "      = note: in `%s`, checked for any %s\n", in->name, in->def_check); // trait
+        else sb_printf(&sb, "      = note: in `%s`, instantiated at %s:%d:%d\n", in->name, in->at.file, in->at.line, in->at.col);
     }
     return sb.s;
 }
@@ -4934,7 +9136,8 @@ void gen_module(Program *prog) {
     }
     for (int i = 0; i < prog->n; i++) {
         Decl *d = prog->decls[i];
-        bool generic_type = d->ntparams && (d->kind == D_STRUCT || d->kind == D_ALIAS);
+        if (trait_decl_key(d)) continue; // trait: traits and impls (traits have their own namespace)
+        bool generic_type = d->ntparams && (d->kind == D_STRUCT || d->kind == D_ALIAS || d->kind == D_ENUM);
         const char *ename = generic_type ? sfmt("%s[]", d->name) : d->name;
         d->key = strchr(d->name, '.') ? d->name : decl_key_of(d, ename); // (methods get theirs in step 4)
         if (d->unit && !strchr(d->name, '.')) map_put(d->priv ? &d->unit->privs : &d->unit->exports, ename, d);
@@ -4954,10 +9157,11 @@ void gen_module(Program *prog) {
 
     // 1. type names and constants
     for (int i = 0; i < prog->n; i++) GUARDED(declare_name(prog->decls[i]), {});
+    trait_steps(1); // trait: the traits
     // 2. enum members
     for (int i = 0; i < prog->n; i++) {
         Decl *d = prog->decls[i];
-        if (d->kind == D_ENUM) GUARDED(declare_members(d), poison(d->key));
+        if (d->kind == D_ENUM && !d->sum) GUARDED(declare_members(d), poison(d->key));
     }
     // type aliases (after the enums, whose members an alias can take over)
     for (int i = 0; i < prog->n; i++)
@@ -4965,13 +9169,16 @@ void gen_module(Program *prog) {
             GUARDED(resolve_alias(prog->decls[i]), poison(prog->decls[i]->key));
     // 3. struct layouts
     for (int i = 0; i < prog->n; i++)
-        if (prog->decls[i]->kind == D_STRUCT && !prog->decls[i]->ntparams) {
+        if ((prog->decls[i]->kind == D_STRUCT || (prog->decls[i]->kind == D_ENUM && prog->decls[i]->sum)) &&
+            !prog->decls[i]->ntparams) {
             Type *t = map_get(&types, prog->decls[i]->key);
             if (t && t->kind == TY_STRUCT && t->decl == prog->decls[i] && !t->broken) GUARDED(type_size(t), {});
         }
+    trait_steps(3); // trait: the impls
     // 4. function signatures
     for (int i = 0; i < prog->n; i++)
         if (prog->decls[i]->kind == D_FN) GUARDED(declare_fn(prog->decls[i]), poison(prog->decls[i]->key));
+    trait_steps(4); // trait: each impl gets the methods it does not write (existing, default, derived)
     // 5. globals
     for (int i = 0; i < prog->n; i++)
         if (prog->decls[i]->kind == D_VAR) GUARDED(declare_global(prog->decls[i]), poison(prog->decls[i]->key));
@@ -5000,8 +9207,10 @@ void gen_module(Program *prog) {
         fail_vars[k] = map_get(&globals, fail_var_names[k]);
         if (!fail_vars[k] || !type_eq(fail_vars[k]->ty, ty_i64)) have_rt = false;
     }
+    trait_steps(6); // trait: definition checks of generics with bounds
     // 6. function bodies
-    for (int i = 0; i < nfn_list; i++) GUARDED(gen_fn(fn_list[i]), {});
+    for (int i = 0; i < nfn_list; i++)
+        if (!is_clos_fn(fn_list[i]->id)) GUARDED(gen_fn(fn_list[i]), {}); // (closures are compiled where they are written)
     errors_finish();
 
     Fn *mainf = map_get(&fns, "main"), *exitf = map_get(&fns, "exit");
@@ -5011,4 +9220,222 @@ void gen_module(Program *prog) {
     // optional: the runtime may ask the entry stub for the initial stack pointer (argc, argv, envp)
     Var *sp = map_get(&globals, "rt_entry_sp");
     g_mod.entry_sp_sym = sp && type_eq(sp->ty, ptr_to(ty_i64)) ? sp->m.sym : -1;
+}
+
+// ---------------------------------------------------------------- inline assembly
+//
+// `asm ARCH (operands) { "text" ... }`: the operands are checked and evaluated here, the text is
+// assembled once with stand-in registers to report mistakes (asm_check), and the block becomes
+// OP_ASM (inputs in args) followed by one OP_ASMOUT per output; the outputs are then stored into
+// their places. A block for the other architecture is checked the same way but compiled into
+// unreachable code, so it costs nothing.
+
+// Does the asm statement write the variable `name`?
+static bool asm_assigns(Stmt *s, const char *name) {
+    for (int i = 0; i < s->asmst->nops; i++) {
+        AsmOpnd *o = &s->asmst->ops[i];
+        if ((o->dir == AD_OUT || o->dir == AD_INOUT) && o->e->kind == E_IDENT && strcmp(o->e->str, name) == 0) return true;
+    }
+    return false;
+}
+
+static void gen_asm(Stmt *s) {
+    AsmStmt *a = s->asmst;
+    int arch = strcmp(a->arch_name, "x86_64") == 0 ? ARCH_X86_64 : strcmp(a->arch_name, "aarch64") == 0 ? ARCH_AARCH64 : -1;
+    if (arch < 0) {
+        if (strcmp(a->arch_name, "arm64") == 0) error_help("the architecture is called `aarch64` here");
+        else if (strcmp(a->arch_name, "x64") == 0 || strcmp(a->arch_name, "amd64") == 0) error_help("the architecture is called `x86_64` here");
+        error_at(a->arch_loc, "unknown architecture `%s` after `asm` (expected `x86_64` or `aarch64`)", a->arch_name);
+    }
+    bool selected = arch == g_target_arch;
+    AsmBlock ab = {.arch = arch};
+    Place *places = xalloc(sizeof(Place) * (size_t)(a->nops + 1));
+    Type **tys = xalloc(sizeof(Type *) * (size_t)(a->nops + 1));
+    int *args = xalloc(sizeof(int) * (size_t)(a->nops + 1));
+    int nargs = 0;
+    bool mem_clobber = false;
+    Loc nomem_loc = {0};
+    int after = -1;
+    if (!selected) { // checked like real code, but never run
+        after = new_block();
+        jump(after);
+    }
+    // registers: operands and clobbers (packed masks: GP bits 0-31, FP bits 32-63)
+    uint64_t in_regs = 0, out_regs = 0, clob_regs = 0;
+#define RBITP(cls, r) ((uint64_t)1 << ((r) + ((cls) == CLS_FP ? 32 : 0)))
+    for (int i = 0; i < a->nops; i++) {
+        AsmOpnd *o = &a->ops[i];
+        if (o->dir == AD_NOMEM) {
+            if (ab.nomem) error_at(o->loc, "`nomem` is given twice");
+            ab.nomem = true;
+            nomem_loc = o->loc;
+            continue;
+        }
+        if (o->dir == AD_CLOBBER) {
+            for (int k = 0; k < o->nclobbers; k++) {
+                const char *n = o->clobbers[k];
+                if (strcmp(n, "memory") == 0) {
+                    mem_clobber = true;
+                    continue;
+                }
+                if (strcmp(n, "flags") == 0 || strcmp(n, "cc") == 0) continue;
+                int cls, reg;
+                if (!asm_register(arch, n, &cls, &reg))
+                    error_at(o->clob_locs[k], "unknown register `%s` for %s (or `memory`, `flags`)", n, a->arch_name);
+                if (arch == ARCH_AARCH64 && cls == CLS_GP && reg == 30) {
+                    ab.clobbers_lr = true;
+                    continue;
+                }
+                const char *why = asm_reg_reserved(arch, cls, reg);
+                if (why) error_at(o->clob_locs[k], "`%s` cannot be clobbered: %s", n, why);
+                if (clob_regs & RBITP(cls, reg)) error_at(o->clob_locs[k], "`%s` is clobbered twice", n);
+                clob_regs |= RBITP(cls, reg);
+            }
+            continue;
+        }
+        AsmOp op = {.dir = (uint8_t)o->dir, .fixed = AK_CLASS, .in_idx = -1, .out_idx = -1, .loc = o->loc};
+        op.name = o->name ? o->name : o->e->kind == E_IDENT ? o->e->str : NULL;
+        for (int k = 0; k < ab.nops && op.name; k++)
+            if (ab.ops[k].name && strcmp(ab.ops[k].name, op.name) == 0)
+                error_at(o->loc, "two operands are called `%s`; name one of them with `name = ...`", op.name);
+        if (o->dir == AD_CONST) {
+            CV cv;
+            if (!const_eval(o->e, &cv) || cv.kind != 0) error_at(o->e->loc, "a `const` operand must be a compile-time integer");
+            op.cval = cv.i;
+            PUSH(ab.ops, ab.nops, op);
+            continue;
+        }
+        // where: reg, freg or a register name
+        int wcls = -1;
+        if (strcmp(o->where, "reg") == 0) wcls = CLS_GP;
+        else if (strcmp(o->where, "freg") == 0) wcls = CLS_FP;
+        else {
+            int reg;
+            if (!asm_register(arch, o->where, &wcls, &reg)) {
+                error_help("write `reg` (the compiler picks an integer register), `freg` (a float register) or a register name");
+                error_at(o->where_loc, "unknown register `%s` for %s", o->where, a->arch_name);
+            }
+            const char *why = asm_reg_reserved(arch, wcls, reg);
+            if (arch == ARCH_AARCH64 && wcls == CLS_GP && reg == 30) why = "it is the link register (it may only be clobbered)";
+            if (why) error_at(o->where_loc, "`%s` cannot be an operand: %s", o->where, why);
+            op.fixed = reg;
+        }
+        op.cls = (uint8_t)wcls;
+        // the value
+        Type *ty;
+        if (o->dir == AD_IN) {
+            Val v = gen_expr(o->e, wcls == CLS_FP ? NULL : NULL);
+            ty = v.ty;
+            if (ty->kind != TY_INT && ty->kind != TY_BOOL && ty->kind != TY_FLOAT && !is_ptrlike(ty))
+                error_at(o->e->loc, "an asm operand must be an integer, bool, pointer, function or float, not `%s`", type_str(ty));
+            if ((ty->kind == TY_FLOAT) != (wcls == CLS_FP))
+                error_at(o->e->loc, "`%s` needs %s register (`%s`), not `%s`", type_str(ty),
+                         ty->kind == TY_FLOAT ? "a float" : "an integer", ty->kind == TY_FLOAT ? "freg" : "reg", o->where);
+            op.in_idx = nargs;
+            args[nargs++] = val_reg(v);
+        } else {
+            Place p = gen_place(o->e);
+            if (p.slice_part) error_at(o->e->loc, "the `len` and `ptr` of a slice are read-only");
+            if (!p.mut) error_at(o->e->loc, "an asm output must be assignable (a `var`, a field or element of one, or memory through a pointer)");
+            ty = p.ty;
+            if (ty->kind != TY_INT && ty->kind != TY_BOOL && ty->kind != TY_FLOAT && !is_ptrlike(ty))
+                error_at(o->e->loc, "an asm operand must be an integer, bool, pointer, function or float, not `%s`", type_str(ty));
+            if ((ty->kind == TY_FLOAT) != (wcls == CLS_FP))
+                error_at(o->e->loc, "`%s` needs %s register (`%s`), not `%s`", type_str(ty),
+                         ty->kind == TY_FLOAT ? "a float" : "an integer", ty->kind == TY_FLOAT ? "freg" : "reg", o->where);
+            places[ab.nops] = p;
+            if (o->dir == AD_INOUT) {
+                op.in_idx = nargs;
+                args[nargs++] = val_reg(stable(place_val(p, o->e->loc)));
+            }
+            op.out_idx = ab.nout++;
+        }
+        tys[ab.nops] = ty;
+        op.size = (uint8_t)type_size(ty);
+        op.sign = tsign(ty);
+        op.is_bool = ty->kind == TY_BOOL;
+        if (op.fixed != AK_CLASS) {
+            uint64_t bit = RBITP(wcls, op.fixed);
+            if (op.dir != AD_OUT) {
+                if (in_regs & bit) error_at(o->where_loc, "two inputs are in `%s`", o->where);
+                in_regs |= bit;
+            }
+            if (op.dir != AD_IN) {
+                if (out_regs & bit) error_at(o->where_loc, "two outputs are in `%s`", o->where);
+                out_regs |= bit;
+            }
+        }
+        PUSH(ab.ops, ab.nops, op);
+    }
+    if (ab.nomem && mem_clobber) error_at(nomem_loc, "`nomem` contradicts `clobber(memory)`");
+    // (a clobber may also name an operand's register: every fixed register counts as destroyed anyway)
+    ab.fixed_mask = in_regs | out_regs | clob_regs;
+    ab.nin = nargs;
+#undef RBITP
+    // the text: one AsmLine per line of each string
+    for (int i = 0; i < a->nstrs; i++) {
+        Expr *e = a->strs[i];
+        int start = 0;
+        for (int j = 0; j <= e->slen; j++)
+            if (j == e->slen || e->str[j] == '\n') {
+                AsmLine ln = {e->str + start, j - start, e->loc, e->raw, start};
+                PUSH(ab.lines, ab.nlines, ln);
+                start = j + 1;
+            }
+    }
+    asm_check(&ab);
+    if (!selected) {
+        start_block(after);
+        return;
+    }
+    PUSH(g_mod.asms, g_mod.nasms, ab);
+    INS(.op = OP_ASM, .imm = g_mod.nasms - 1, .args = args, .nargs = nargs);
+    int *outs = xalloc(sizeof(int) * (size_t)(ab.nout + 1));
+    for (int k = 0; k < ab.nout; k++) {
+        int i = 0;
+        while (ab.ops[i].out_idx != k) i++;
+        outs[k] = new_vreg(ab.ops[i].cls);
+        INS(.op = OP_ASMOUT, .dst = outs[k], .imm = k);
+    }
+    for (int i = 0; i < ab.nops; i++) {
+        AsmOp *op = &ab.ops[i];
+        if (op->out_idx < 0) continue;
+        Val v = v_reg(tys[i], outs[op->out_idx]);
+        if (tys[i]->kind == TY_BOOL) { // keep only the low byte
+            int d = new_vreg(CLS_GP);
+            INS(.op = OP_EXT, .dst = d, .a = v.reg, .size = 1, .sign = false);
+            v = v_reg(tys[i], d);
+        } else {
+            v = normalize(v);
+        }
+        store(places[i], v);
+    }
+}
+
+// alignof(T) and offsetof(T, field), when `e` is a call of one of them (and no function of that
+// name hides it): their value, a compile-time constant.
+static bool layout_builtin(Expr *e, int64_t *out) {
+    if (e->kind != E_CALL || e->a->kind != E_IDENT) return false;
+    const char *name = e->a->str;
+    bool off = strcmp(name, "offsetof") == 0;
+    if (!off && strcmp(name, "alignof") != 0) return false;
+    if (lookup(&fns, name, e->a->loc) || lookup(&gfns, name, e->a->loc) || (F && find_var(name, e->a->loc))) return false;
+    if (e->nargs != (off ? 2 : 1))
+        error_at(e->loc, off ? "`offsetof` takes a struct type and a field name" : "`alignof` takes one argument, a type");
+    TypeExpr *te = expr_to_type(e->args[0]);
+    if (!te) error_at(e->args[0]->loc, "`%s` needs a type here", name);
+    Type *t = resolve(te);
+    if (t->kind == TY_VOID) error_at(e->args[0]->loc, "`void` has no %s", off ? "fields" : "alignment");
+    if (!off) {
+        *out = type_align(t);
+        return true;
+    }
+    if (t->kind != TY_STRUCT) error_at(e->args[0]->loc, "`offsetof` needs a struct or union type, found `%s`", type_str(t));
+    if (e->args[1]->kind != E_IDENT) error_at(e->args[1]->loc, "the second argument of `offsetof` is a field name");
+    int fi = find_field(t, e->args[1]->str);
+    if (fi < 0)
+        unknown_member(e->args[1]->loc, t, NULL, e->args[1]->str,
+                       sfmt("%s `%s` has no field `%s`", t->decl && t->decl->is_union ? "union" : "struct", t->name, e->args[1]->str));
+    *out = t->fields[fi].offset;
+    return true;
 }

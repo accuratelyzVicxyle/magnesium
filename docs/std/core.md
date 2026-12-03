@@ -238,4 +238,6 @@ rb Ribbon rt_entry_sp, and every name starting with rb_, Rb or RB_
 FmtOut, and (std/fmt) every name starting with rt_fmt_ or RT_FMT_
 ```
 
+std/core also declares [std's traits](traits.md) (`Eq`, `Ord`, `Hash`, `Display`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Scalar`). Traits have a namespace of their own, so these take no name from the list above's namespace: a program may still have a struct called `Hash` or a function called `Display`; only another trait of the same name in the shared namespace would clash.
+
 `FmtOut` is the destination type of `format` (see [Formatted output](../language.md#formatted-output)). The four lines before it are internal (the check handlers, the buffers, and the allocator's state, functions, types and constants); do not use them directly. More generally, names starting with `rt_` are reserved for code the compiler calls. A local variable may still shadow any of these names inside its scope.

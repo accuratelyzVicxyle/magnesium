@@ -1,0 +1,15 @@
+9 2.5 10 0 4
+true false true
+an A A { n: 5 } / a B
+1 2 4 5 
+true true false
+an A Pair { x: A { n: 5 }, y: 9 }
+shown: 42
+described: a B
+described: a B
+ordered scalar, scalar, ordered scalar, other
+1.5 5
+7 ==
+(no Display) ==
+A { n: 5 } !=
+exit code: 0

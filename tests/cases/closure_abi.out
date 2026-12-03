@@ -1,0 +1,15 @@
+fn as closure ok 466.5
+capturing ok 1033
+struct field ok 473.5
+field call ok 473.5
+vec 0 ok 466.5
+vec 1 ok 467.5
+vec 2 ok 235.25
+big a ok 1028
+big b+c ok 86
+big d ok 2.5
+plain big ok 114
+tuple result ok 3015.25
+pressure ints ok 22941
+pressure floats ok 201.945006
+exit code: 0

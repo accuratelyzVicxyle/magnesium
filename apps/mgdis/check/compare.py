@@ -49,7 +49,12 @@ everything that is ignored, and nothing else is):
     spelling that pins their encoding (`nop dword [byte rax+0]`, `o16 nop`).
     mgdis prints them as `nop dword ptr [rax]` / `nop`; the checker requires
     that text and the exact bytes of that NOP (table NOPS below).
-  * objdump only: `movabs` is `mov`; implicit operands of string
+  * `xchg` exchanges its operands, so their order does not matter: NASM puts
+    the first operand in ModRM.reg (inline assembly writes `xchg rsi, rdi` as
+    the programmer did), mgdis prints the r/m operand first. `xchg ax, ax` and
+    `xchg rax, rax` (66 90, 48 90) are the one-byte nop with a prefix, and
+    mgdis calls them `nop`.
+  * objdump only: `movabs` is `mov`; `rep` before `scas`/`cmps` is `repe`; implicit operands of string
     instructions and the implicit count of shift-by-one are dropped/added;
     `8*rcx` is `rcx*8`; llvm's explanatory comments are ignored.
 """
@@ -82,6 +87,12 @@ for _m in ("paddb paddw paddd paddq psubb psubw psubd psubq pmullw pmuludq pand 
            "pminub pmaxub pminsw pmaxsw pcmpgtb pcmpgtw pcmpgtd pshufd punpckldq punpcklqdq punpcklbw "
            "addps addpd subps subpd mulps mulpd divps divpd sqrtps sqrtpd").split():
     MEMSIZE_BY_MNEMONIC[_m] = 16
+# what inline assembly may use besides
+for _m in ("movdqa movdqu movapd movupd xorpd andps andpd andnps orps orpd pcmpeqb pcmpeqw pcmpeqd "
+           "cmpxchg16b").split():
+    MEMSIZE_BY_MNEMONIC[_m] = 16
+MEMSIZE_BY_MNEMONIC.update({"cmpxchg8b": 8, "minss": 4, "maxss": 4, "comiss": 4, "cvtss2si": 4,
+                            "minsd": 8, "maxsd": 8, "comisd": 8, "cvtsd2si": 8, "movq": 8, "movd": 4})
 
 
 # The alignment padding the compiler emits, as its listing spells it (NASM's
@@ -427,8 +438,8 @@ def cmd_listing(strict_path, plain_path, mgdis_path, text_path, target):
             if m:
                 if m.group(1):
                     size = SIZEWORDS[m.group(1)]
-                elif mnem in MEMSIZE_BY_MNEMONIC:
-                    size = MEMSIZE_BY_MNEMONIC[mnem]
+                elif mnem.split()[-1] in MEMSIZE_BY_MNEMONIC: # (`lock cmpxchg8b`: by the instruction, not the prefix)
+                    size = MEMSIZE_BY_MNEMONIC[mnem.split()[-1]]
                 else:
                     regs = [REGSIZE[x] for x in ops if x in REGSIZE]
                     if not regs:
@@ -473,6 +484,11 @@ def cmd_listing(strict_path, plain_path, mgdis_path, text_path, target):
                 continue
             cops.append(o)
         want = (mnem + " " + ", ".join(cops)).strip()
+        if mnem == "xchg" and cops in (["ax", "ax"], ["rax", "rax"]) and got == "nop":
+            got = want
+        if mnem == "xchg" and got.startswith("xchg ") and len(cops) == 2:
+            want = "xchg " + ", ".join(sorted(cops))
+            got = "xchg " + ", ".join(sorted(split_operands(got[5:])))
         if got != want:
             raise Mismatch("at %#x (instruction %d):\n  listing: %s\n  mgdis:   %s\n  listing normalized: %s\n  mgdis normalized:   %s"
                            % (ins.addr, k, text, ins.text, want, got))
@@ -527,6 +543,7 @@ def clean_objdump(ins):
     m = STRING_OPS.match(t)
     if m:
         t = m.group(1)
+    t = re.sub(r"^rep (scas|cmps)", r"repe \1", t)  # (F3 before scas/cmps is repe)
     # [rax + 8*rcx - 16] -> [rax+rcx*8-16]
     def fix_mem(mm):
         inner = mm.group(1).replace(" ", "")

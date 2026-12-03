@@ -72,7 +72,7 @@ fn sort_by(base: *void, n: i64, size: i64, less: fn(*void, *void) bool) {
 // Stable sort of any slice with a caller-supplied ordering: `less(a, b)` says whether a
 // belongs before b. Merge sort, O(n log n); uses a scratch copy of the slice.
 //     sort_slice(words, str_less);          // T is inferred from the slice
-fn sort_slice[T](xs: []T, less: fn(T, T) bool) {
+fn sort_slice[T](xs: []T, less: |T, T| bool) {
     let n = xs.len;
     if n < 2 { return; }
     var src: *T = xs.ptr;
@@ -123,3 +123,10 @@ fn sort_slice[T](xs: []T, less: fn(T, T) bool) {
         free(spare);
     }
 }
+
+// Stable sort of a slice whose elements implement Ord (`<`), smallest first: sort_slice
+// with that order.
+//     sort_ord(names);                      // []T, T: Ord
+fn sort_ord[T: Ord](xs: []T) { sort_slice(xs, sort_ord_less[T]); }
+
+priv fn sort_ord_less[T: Ord](a: T, b: T) bool { return a < b; }

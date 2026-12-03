@@ -1,0 +1,13 @@
+tests/errors/trait_missing.mg:10:16: error: `Circle` does not implement `Shape`: missing method `area`
+   10 | impl Shape for Circle {
+      |                ^
+      = help: add `fn area(self: *Circle) f64 { ... }` to the impl
+tests/errors/trait_missing.mg:10:16: error: `Circle` does not implement `Shape`: missing method `perimeter`
+   10 | impl Shape for Circle {
+      |                ^
+      = help: add `fn perimeter(self: *Circle) f64 { ... }` to the impl
+tests/errors/trait_missing.mg:13:16: error: `Square` does not implement `Shape`: missing method `perimeter`
+   13 | impl Shape for Square {
+      |                ^
+      = help: add `fn perimeter(self: *Square) f64 { ... }` to the impl
+magnesium: 3 errors

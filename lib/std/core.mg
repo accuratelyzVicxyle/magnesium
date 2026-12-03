@@ -3279,3 +3279,35 @@ fn heap_dump() {
 }
 
 import "std/fmt";
+
+// ---------------------------------------------------------------- traits
+//
+// std's traits. The compiler gives them their meaning: operators on structs and enums with
+// payloads call them (`==` Eq, `<` Ord, `+` Add, ...), `print`, `println` and `{}` call Display,
+// and the built-in types implement them already (docs/std/traits.md). An impl of Eq, Ord, Hash
+// or Display that leaves out the function gets a derived one: `impl Eq for Point {}` compares
+// the fields one by one.
+
+// `a == b` and `a != b`.
+trait Eq { fn eq(self: *Self, other: *Self) bool; }
+
+// `a < b` (and `>`, `<=`, `>=`): a strict order.
+trait Ord { fn less(self: *Self, other: *Self) bool; }
+
+// A hash of the value, consistent with Eq (equal values have equal hashes): std/map's keys.
+trait Hash { fn hash(self: *Self) u64; }
+
+// What `print`, `println` and `{}` write for the value: `format(out, "...", ...)` into `out`.
+trait Display { fn fmt(self: *Self, out: *FmtOut); }
+
+// `a + b`, `a - b`, `a * b`, `a / b`, `a % b` (both of the same type) and `-a`.
+trait Add { fn add(self: Self, other: Self) Self; }
+trait Sub { fn sub(self: Self, other: Self) Self; }
+trait Mul { fn mul(self: Self, other: Self) Self; }
+trait Div { fn div(self: Self, other: Self) Self; }
+trait Rem { fn rem(self: Self, other: Self) Self; }
+trait Neg { fn neg(self: Self) Self; }
+
+// The built-in scalar types: integers, floats, bool, pointers and functions. Only the compiler
+// implements it; generic code can ask `if T: Scalar { ... }`.
+trait Scalar {}

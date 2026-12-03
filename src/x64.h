@@ -110,4 +110,23 @@ void x_jmp_m(XMem m);
 void x_xorps_m(int d, XMem m);
 void x_align(int boundary, int max);
 
+// The inline assembler's generic instruction (x64asm.c): see x_generic in x64.c.
+typedef struct {
+    uint8_t pfx[4];   // legacy prefixes, in order
+    int npfx;
+    int w;            // REX.W
+    bool force_rex;   // byte register spl, bpl, sil or dil
+    uint8_t opc[3];   // opcode bytes
+    int nopc;
+    int opreg;        // register added to the last opcode byte (push r, bswap, ...), or -1
+    int reg;          // ModRM.reg: register or /digit; -1 = no ModRM
+    int rm;           // ModRM.rm register (when m is NULL), -1 = none
+    const XMem *m;    // memory operand (base -1: [index*scale+disp32])
+    int64_t imm;
+    int imm_size;
+} XGeneric;
+void x_generic(const XGeneric *g, const char *text);
+const char *x_mem_text(XMem m);
+const char *x_reg_name(int r, int size); // size 1, 2, 4, 8; 16 = xmm
+
 #endif

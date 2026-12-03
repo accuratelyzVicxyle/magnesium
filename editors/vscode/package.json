@@ -2,7 +2,7 @@
   "name": "magnesium",
   "displayName": "Magnesium",
   "description": "Magnesium (.mg) support: syntax highlighting, and diagnostics, completion, signature help, go to definition, hover, references, rename, symbols and formatting from the mglsp language server",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "magnesium-lang",
   "license": "MIT",
   "repository": {

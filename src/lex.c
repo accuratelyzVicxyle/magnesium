@@ -153,7 +153,20 @@ Token *lex(const char *file, const char *src) {
             if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) base = 16;
             else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) base = 2;
             else if (p[0] == '0' && (p[1] == 'o' || p[1] == 'O')) base = 8;
-            if (base != 10) {
+            // after `.` a number is a tuple element index (`t.0.1`): plain decimal digits only
+            bool index = n > 0 && toks[n - 1].kind == T_DOT && base == 10;
+            if (index) {
+                uint64_t v = 0;
+                while (isdigit((unsigned char)*p)) {
+                    if (v > (UINT64_MAX - 9) / 10 && !too_large) {
+                        error_report(t.loc, "integer literal is too large");
+                        too_large = true;
+                    }
+                    v = v * 10 + (uint64_t)(*p++ - '0');
+                }
+                t.kind = T_INT;
+                t.ival = v;
+            } else if (base != 10) {
                 p += 2;
                 uint64_t v = 0;
                 int digits = 0;

@@ -43,6 +43,10 @@ enum AK {
     Cast, // a: value, b: type                                 a as T
     Binary, // name: operator token, a: left, b: right         a + b
     Try, // a: operand, b: the value after `else` or null     try a else b
+    Is, // a: value, b: pattern, name: the `is` token          a is P
+    // ---- patterns (in `match` arms and after `is`: otherwise expressions read in pattern mode)
+    FieldPat, // a: the variant (Ident, Field or Index), kids: PatField     V { f, g: p }
+    PatField, // name: field name, a: its sub-pattern or null (`f` alone binds f)
     // ---- statements
     Block, // kids: statements                                 { ... }
     Let, // name: variable, a: type or null, b: initializer or null; AF_MUT for `var`
@@ -58,7 +62,7 @@ enum AK {
     Return, // a: value or null
     Defer, // a: the deferred statement (a Block or a simple statement); name: `defer` or `errdefer`
     Match, // a: matched value, kids: Arm
-    Arm, // kids: patterns (none for the `else` arm), a: body
+    Arm, // kids: patterns (none for the `else` arm), a: body, b: the guard after `if`, or null
     // ---- declarations
     Fn, // name: function name (the type name for a method), a: return type or null, b: body,
     //     kids: Param; AF_METHOD: `fn Type.name`; tp: TypeParams after the first name (a generic
@@ -66,14 +70,40 @@ enum AK {
     Param, // name: parameter name, a: type
     Struct, // name: struct name, kids: StructField, tp: TypeParams (`struct S[T]`) or null
     StructField, // name: field name, a: type
-    Enum, // name: enum name, kids: EnumMember
-    EnumMember, // name: member name, a: value or null
+    Enum, // name: enum name, kids: EnumMember, tp: TypeParams (`enum Option[T]`) or null
+    EnumMember, // name: member name, a: value or null; a payload: AF_TUPLE `V(A, B)`, kids: types;
+    //             AF_FIELDS `V { a: A }`, kids: StructField
     Const, // name, a: type or null, b: value
     GlobalVar, // name, a: type or null, b: initializer or null
     Import, // name: the string token; AF_ALIAS: `import "x" as m;` (m is the token name + 2)
     TypeAlias, // name, a: type, tp: TypeParams or null          type Name = T;
-    TypeParams, // kids: Ident (the parameter names)            [T, U]
+    TypeParams, // kids: Ident (the parameter names; a bound parameter `T: A + B` has the
+    //             traits as kids, TypeName nodes)                [T, U: Ord]
     File, // kids: declarations
+    // ---- low-level syntax
+    AlignAttr, // a: the alignment                          align(16)  (the `c` of the Struct, StructField,
+    //            GlobalVar or Let it is written in front of; such a node starts at the `align` token)
+    Asm, // name: the architecture, kids: AsmOperand, a: AsmText; AF_ASM_ARGS when `( ... )` is written
+    AsmOperand, // name: `name` of `name = ...`, or -1. AF_ASM_DIR: in|out|inout ( where ) a; AF_ASM_CONST:
+    //             const a; AF_ASM_CLOBBER: clobber ( kids: Ident ); none of them: nomem
+    AsmText, // kids: Str, the lines of assembly                { "rdtsc" }
+    // ---- clos (tuples and closures). Also: `t.0` is a Field whose name is an Int token, and
+    //      `for (a, b) in xs` is a For with name -1 and the tuple pattern (a Tuple) as its kids[0]
+    TypeTuple, // kids: the element types                    (A, B)
+    TypeClosure, // kids: the parameter types, a: result type or null     |A, B| R    || R
+    Tuple, // kids: the elements (expressions; or patterns: names, `_`, nested tuples)    (a, b)
+    Closure, // kids: Param (a: its type or null), a: the body: an expression, a Block, or an Assign
+    //          (`|x| total += x`)                                |x, y: T| x + y
+    FnLit, // kids: Param, a: result type or null, b: body (a Block)     fn(x: T) R { ... }
+    LocalFn, // name: its name, kids: Param, a: result type or null, b: body    fn name(x: T) R { ... }
+    LetTuple, // kids: the pattern (a Tuple), a: type or null, b: the value, c: AlignAttr or null;
+    //           AF_MUT for `var`                                 let (a, b) = t;
+    // ---- trait
+    Trait, // name: the trait's name, kids: Fn (one without a body has b == null)   trait T { ... }
+    Impl, // tok: `impl`; b: the trait (TypeName), a: the type (TypeName without kids), tp: the
+    //       type's parameters (TypeParams) or null, kids: Fn                impl T for S[A] { ... }
+    TypeDyn, // tok: `*`, name: the trait's name; AF_QUALIFIED: `*dyn m.Trait`       *dyn Trait
+    TypeCond, // name: the type, kids: TypeName (the traits)                 `if T: A + B { ... }`
 }
 
 const AF_MUT = 1;
@@ -85,6 +115,14 @@ const AF_QUALIFIED = 32; // TypeName `mod.Name`
 const AF_TARGS = 64; // Index holding type arguments `f[A, B]` (kids)
 const AF_ALIAS = 128; // Import `import "x" as m;`
 const AF_PRIV = 256; // a declaration preceded by `priv` (its tok is the `priv` token)
+const AF_TUPLE = 512; // EnumMember with a payload in parentheses: `V(A, B)`
+const AF_FIELDS = 1024; // EnumMember with named payload fields: `V { a: A }`
+const AF_UNION = 1 << 20; // Struct declared with `union`
+const AF_PACKED = 1 << 21; // Struct declared `packed struct` / `packed union`
+const AF_ASM_ARGS = 1 << 22; // Asm with an operand list `( ... )`
+const AF_ASM_DIR = 1 << 23; // AsmOperand `in(...) x`, `out(...) x`, `inout(...) x`
+const AF_ASM_CONST = 1 << 24; // AsmOperand `name = const x`
+const AF_ASM_CLOBBER = 1 << 25; // AsmOperand `clobber(...)`
 
 // The compiler refuses code nested deeper than this, and expression trees
 // taller than this (MAX_NESTING in src/parse.c); so does the parser here.
@@ -108,7 +146,9 @@ struct Ast {
 }
 
 // Is `n` a type node (as opposed to an expression)?
-fn ast_is_type(n: *Ast) bool { return n.kind >= AK.TypeName && n.kind <= AK.TypeParam; }
+fn ast_is_type(n: *Ast) bool {
+    return (n.kind >= AK.TypeName && n.kind <= AK.TypeParam) || n.kind == AK.TypeTuple || n.kind == AK.TypeClosure || n.kind == AK.TypeDyn;
+}
 
 fn ast_new(kind: i32, tok: i64) *Ast {
     let n: *Ast = arena_alloc(sizeof(Ast));

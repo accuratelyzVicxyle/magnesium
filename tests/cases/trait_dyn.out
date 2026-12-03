@@ -1,0 +1,19 @@
+circle 3
+shape 4
+biggest: shape
+48 4 true true
+52
+2 16
+17 [Circle { r: 2 }]
+4 46
+<Circle { r: 2 }>
+<Square { s: 2, tag: 5 }>
+<-42>
+<true>
+<word>
+Circle { r: 2 } 16
+true false false
+false circle
+circle:1:2.5:120:3.25:-7:true
+shape:1:2.5:120:3.25:-7:true
+exit code: 0

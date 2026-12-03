@@ -66,7 +66,7 @@ client uses the `vscode-languageclient` package, which is not stored in the repo
 ```sh
 cd editors/vscode
 npm install                 # fetches vscode-languageclient into node_modules/
-ln -s "$PWD" ~/.vscode/extensions/magnesium-lang.magnesium-0.3.0
+ln -s "$PWD" ~/.vscode/extensions/magnesium-lang.magnesium-0.4.0
 ```
 
 Then reload the window. Settings (File > Preferences > Settings, search for "magnesium"):
@@ -206,7 +206,12 @@ mirrors the compiler's single global namespace. A file without `fn main` can be 
 that uses names the file does not import itself (`apps/mgdis/elf.mg` calls functions of `image.mg`,
 which only `mgdis.mg` imports); when a file with `main` in the same directory includes it, names are
 looked up in that program instead. Locals are found by walking the function's blocks
-up to the cursor (a `let` is visible after its declaration; a loop variable inside its body).
+up to the cursor (a `let` is visible after its declaration; a loop variable inside its body; the
+names a `match` arm's patterns bind in its guard and block; those of `if x is V(a)` and
+`while x is V(a)` in the body). The functions written in an `impl` are filed as methods of the
+impl's type (`Circle.area`), so definition, hover and completion find them like methods declared
+with `fn Circle.area`, and a function inside a trait or an impl has its parameters and locals like
+any other; a trait's name is a top-level name (shown as `trait Name`).
 
 **Diagnostics.** When a document has been opened, changed or saved and the editor has then been
 quiet for 300 ms, the compiler checks the document's text. A compiler with the `check` command
@@ -232,7 +237,17 @@ re-checks all open documents, since they may import it.
 - Type inference is local and simple (see above), and untyped numeric constants in expressions are
   not followed. The parser reads generics and modules (`fn f[T]`, `Vec[i64]`, `import "x" as m;`,
   `priv`) like the compiler, but the semantic layer (`sema.mg`) predates them and was not extended:
-  it does not substitute type arguments, and does not resolve `m.name` through a module name.
+  it does not substitute type arguments, and does not resolve `m.name` through a module name. It
+  also reads unions, `packed` and `align(N)` declarations and `asm` blocks (the operands' expressions
+  are ordinary code to it, the assembly text a string): a union is shown like a struct, and
+  hover and completion know nothing about registers or instructions. Tuples and closures are read
+  like the compiler reads them: closure parameters, local functions (which are visible in their own
+  bodies) and the names of `let (a, b) = ...`, `for (k, v) in ...` and tuple patterns are found by
+  definition, hover, completion, references and rename; hover shows no type for the names of a tuple
+  pattern. A local `fn` written in column 1 is taken for a top-level declaration by the tolerant
+  parser (its recovery rule for a missing `}`), as the formatter would never write it. Rename refuses a variable that
+  names an asm operand implicitly (`in(reg) x`, referred to as `{x}` in the text, which rename does
+  not edit); name the operand (`x = in(reg) x`) and the variable can be renamed.
 - References, rename and workspace symbols search the workspace folders' `.mg` files (at most 5,000,
   in at most 20,000 directories, skipping hidden directories and `node_modules`), each file inside
   its own program; the folders are walked again for each such request. A name used only through a string (there is no reflection) is not found, nor are uses

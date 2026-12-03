@@ -456,7 +456,7 @@ fn Vec[T].items(self: *Vec[T]) []T {
 }
 
 // Stable sort with a caller-supplied ordering: `less(a, b)` says whether a belongs before b.
-fn Vec[T].sort(self: *Vec[T], less: fn(T, T) bool) { sort_slice(self.items(), less); }
+fn Vec[T].sort(self: *Vec[T], less: |T, T| bool) { sort_slice(self.items(), less); }
 
 // Remove every element, keeping the memory.
 fn Vec[T].clear(self: *Vec[T]) { self.count = 0; }
@@ -467,4 +467,21 @@ fn Vec[T].free(self: *Vec[T]) {
     self.data = null;
     self.count = 0;
     self.cap = 0;
+}
+
+// ---------------------------------------------------------------- traits
+
+// Stable sort in ascending order of T's Ord (`<`).
+fn Vec[T: Ord].sort_ord(self: *Vec[T]) { sort_ord(self.items()); }
+
+// `println(v)` and `{}` print the elements: `[1, 2, 3]`.
+impl Display for Vec[T: Display] {
+    fn fmt(self: *Vec[T], out: *FmtOut) {
+        format(out, "[");
+        for i in 0..self.count {
+            if i > 0 { format(out, ", "); }
+            format(out, "{}", self.data[i]);
+        }
+        format(out, "]");
+    }
 }

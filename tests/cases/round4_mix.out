@@ -1,0 +1,12 @@
+true true
+P { x: 11, y: 21 }
+6
+15 6.5
+Op(43) true true
+42 65 -1
+8 2
+P { x: 3, y: 0 } P { x: 2, y: 2 } P { x: 1, y: 5 } 
+P { x: 1, y: 5 } P { x: 2, y: 2 } P { x: 3, y: 0 } 
+200 true
+0x3ff0000000000000 7
+exit code: 0

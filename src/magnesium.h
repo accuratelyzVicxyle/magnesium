@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MG_VERSION "0.3.0"
+#define MG_VERSION "0.4.0"
 
 #define NORETURN __attribute__((noreturn))
 #define PRINTF(a, b) __attribute__((format(printf, a, b)))
@@ -114,7 +114,9 @@ typedef struct Expr Expr;
 typedef struct Stmt Stmt;
 typedef struct TypeExpr TypeExpr;
 
-typedef enum { TE_NAME, TE_PTR, TE_ARRAY, TE_FN, TE_SLICE } TypeExprKind;
+typedef enum { TE_NAME, TE_PTR, TE_ARRAY, TE_FN, TE_SLICE, TE_TUPLE, TE_CLOSURE,
+               TE_DYN, // `*dyn Trait`: a trait object (name/mod: the trait)
+} TypeExprKind;
 
 struct TypeExpr {
     TypeExprKind kind;
@@ -125,9 +127,9 @@ struct TypeExpr {
     int ntargs;
     TypeExpr *elem;    // TE_PTR, TE_ARRAY, TE_SLICE
     Expr *len;         // TE_ARRAY
-    TypeExpr **params; // TE_FN
+    TypeExpr **params; // TE_FN, TE_CLOSURE; TE_TUPLE: the element types
     int nparams;
-    TypeExpr *ret;     // TE_FN (NULL = void)
+    TypeExpr *ret;     // TE_FN, TE_CLOSURE (NULL = void)
 };
 
 typedef enum {
@@ -137,7 +139,15 @@ typedef enum {
     E_SLICE, // a[b..c]; b and c may be NULL
     E_TRY,   // try a / try a else b
     E_TYPE,  // a type written among the type arguments `f[[]u8]` (tex); only inside E_INDEX
+    E_IS,    // a is b: a value tested against the pattern b (a bool)
+    E_PATFIELDS, // a pattern `V { f, g: p }` (only in patterns): a = `V` / `E.V`, names, args = sub-patterns
+    E_TUPLE,     // (a, b, ...): args = the elements (2 or more); also a tuple pattern
+    E_CLOSURE,   // |x, y| body, fn(x: T) R { ... }, a local `fn name(...)`: see ClosureLit (clos)
 } ExprKind;
+
+// Patterns (`match` arms, `x is P`) are expressions: `_` is E_IDENT "_", a name is a binding
+// (or a constant), `E.V` an E_FIELD, `E.V(p, q)` an E_CALL whose arguments are patterns and
+// `E.V { f: p }` an E_PATFIELDS. gen.c reads them according to the type being matched.
 
 struct Expr {
     ExprKind kind;
@@ -156,12 +166,38 @@ struct Expr {
     int nargs;
     const char **names; // E_STRUCT_LIT field names
     TypeExpr *tex;      // E_CAST / E_SIZEOF / E_TYPE; E_STRUCT_LIT: `mod.Name {` or `Name[A] {` (else NULL)
+    struct ClosureLit *clos; // E_CLOSURE (its expression body, if any, is `a`)
 };
 
 typedef enum {
     S_LET, S_ASSIGN, S_EXPR, S_IF, S_WHILE, S_FOR, S_LOOP, S_BREAK,
     S_CONTINUE, S_RETURN, S_DEFER, S_BLOCK, S_MATCH, S_ARM,
+    S_ASM, // inline assembly (asmst)
 } StmtKind;
+
+// ---- inline assembly as written (low, docs/language.md "Inline assembly")
+enum { AD_IN, AD_OUT, AD_INOUT, AD_CONST, AD_CLOBBER, AD_NOMEM };
+
+typedef struct {
+    int dir;            // AD_*
+    const char *name;   // `name =` (NULL: the expression's name when it is a plain identifier)
+    const char *where;  // AD_IN/OUT/INOUT: "reg", "freg" or a register name
+    Loc where_loc;
+    Expr *e;            // the value / place / constant
+    Loc loc;
+    const char **clobbers; // AD_CLOBBER: register names, "memory", "flags"
+    Loc *clob_locs;
+    int nclobbers;
+} AsmOpnd;
+
+typedef struct AsmStmt {
+    const char *arch_name; // "x86_64" or "aarch64"
+    Loc arch_loc;
+    AsmOpnd *ops;
+    int nops;
+    Expr **strs; // the template: string literals (E_STR), one or more lines each
+    int nstrs;
+} AsmStmt;
 
 struct Stmt {
     StmtKind kind;
@@ -176,20 +212,63 @@ struct Stmt {
     Stmt *body, *els;
     Stmt **stmts;     // S_BLOCK statements / S_MATCH arms
     int nstmts;
-    Expr **pats;      // S_ARM: the constants it matches (none = `else`)
+    Expr **pats;      // S_ARM: its patterns (none = `else`); its guard `if cond` is in `e`
+                      // S_LET, S_FOR without a name: pats[0] is the tuple pattern `(a, (b, _))`
     int npats;
     bool on_error;    // S_DEFER: `errdefer` (runs only when a failing `try` leaves the scope)
+    struct AsmStmt *asmst; // S_ASM
+    Expr *align_e;    // S_LET: `align(N) var ...` (NULL = natural alignment)
+    // ---- trait: S_IF `if T: A + B { ... }` (a compile-time test; T in tex)
+    struct TraitRef *bounds;
+    int nbounds;
 };
 
-typedef enum { D_FN, D_STRUCT, D_ENUM, D_CONST, D_VAR, D_ALIAS } DeclKind;
+typedef enum { D_FN, D_STRUCT, D_ENUM, D_CONST, D_VAR, D_ALIAS,
+               D_TRAIT, D_IMPL, // trait: `trait Name { ... }`, `impl Trait for Type { ... }`
+} DeclKind;
+
+// A trait named in a bound, an impl or `*dyn`: `Ord`, `m.Shape`.
+typedef struct TraitRef {
+    const char *name;
+    const char *mod; // `m.Name`: the import alias (NULL = unqualified)
+    Loc loc;
+} TraitRef;
+
+// The bounds of one type parameter: `T: Eq + Hash`.
+typedef struct {
+    TraitRef *refs;
+    int n;
+} Bounds;
 
 typedef struct {
     const char *name;
     TypeExpr *tex;
     Loc loc;
+    Expr *align_e; // struct field: `align(N) name: T` (NULL = natural alignment)
 } Param;
 
 typedef struct Unit Unit;
+
+// A function literal (E_CLOSURE): `|x, y: T| expr`, `|x| { ... }`, `fn(x: T) R { ... }`, and the
+// local function statement `fn name(x: T) R { ... }` (an S_LET of `name` whose value is this).
+typedef struct ClosureLit {
+    Param *params;    // a parameter's tex is NULL when it comes from the expected type (`|x|`)
+    int nparams;
+    TypeExpr *ret;    // `fn` forms: the written result type (NULL = void); `|...|`: NULL
+    bool short_form;  // `|...|`: the result type is the expected one, or inferred from the body
+    Stmt *body;       // the block, or NULL when the body is the expression `a` of the E_CLOSURE
+    const char *name; // a local function's name (it may call itself), else NULL
+} ClosureLit;
+
+// A variant of an enum with payloads (a sum type).
+enum { VF_UNIT, VF_TUPLE, VF_STRUCT }; // `V`, `V(A, B)`, `V { a: A }`
+typedef struct {
+    const char *name;
+    Loc loc;
+    int form;
+    Param *fields; // VF_TUPLE: named "0", "1", ...
+    int nfields;
+} VariantDecl;
 
 typedef struct Decl {
     DeclKind kind;
@@ -211,7 +290,19 @@ typedef struct Decl {
     const char **members; // enum
     Expr **member_vals;
     int nmembers;
+    bool sum;              // an enum with payloads or type parameters: a sum type (variants[], one per member)
+    VariantDecl *variants;
     int evaluating; // cycle guard for constants and type aliases
+    bool is_union;  // D_STRUCT declared with `union`: every field at offset 0
+    bool packed;    // D_STRUCT: `packed struct` / `packed union` (no padding, alignment 1)
+    Expr *align_e;  // D_STRUCT, D_VAR: `align(N)` in front (NULL = natural alignment)
+    Loc align_loc;
+    // ---- trait
+    Bounds *tbounds;        // per type parameter (parallel to tparams; NULL: no bounds at all)
+    struct Decl *owner;     // a function inside `trait { }` or `impl { }`: that declaration
+    struct Decl **items;    // D_TRAIT: its functions (D_FN, body NULL when required); D_IMPL: its functions
+    int nitems;
+    TraitRef trait_ref;     // D_IMPL: the trait (its target type is `tex`; generic: name + tparams)
 } Decl;
 
 // A source file. Files imported with a plain `import` (and the main file and std/core) are
@@ -313,6 +404,12 @@ typedef enum {
     OP_VFADD, OP_VFSUB, OP_VFMUL, OP_VFDIV, OP_VFSQRT, // float lanes (size 4/8), IEEE as the scalar ops
     OP_VREDUCE, // dst(GP) = the lanes of a combined with `cc` (OP_ADD/AND/OR/XOR/VMIN/VMAX), then
                 // sign- (`sign`) or zero-extended from `size` bytes
+    // inline assembly and volatile accesses (docs/internals.md, "Inline assembly")
+    OP_ASM,     // the asm block g_mod.asms[imm]; args[] = its input operands (in AsmBlock order);
+                // followed directly by one OP_ASMOUT per output. Never pure, never moved or removed.
+    OP_ASMOUT,  // dst = output number imm of the OP_ASM just before (emits no code itself)
+    OP_LOADV,   // volatile OP_LOAD: dst = [m] (size, sign); one access, never removed or merged
+    OP_STOREV,  // volatile OP_STORE: [m] = (a | imm) (size)
 } Op;
 
 // Condition codes. Float comparisons use CC_EQ..CC_GE with IEEE semantics
@@ -426,6 +523,44 @@ typedef struct {
     int64_t addend;
 } DataReloc;
 
+// An inline assembly block after checking (gen.c, asm.c); immutable afterwards. Registers are
+// numbered as the target numbers them (x64.h, a64.h), per class.
+enum { AK_CLASS = -1 }; // AsmOp.fixed of an operand whose register the compiler chooses
+
+typedef struct {
+    uint8_t dir;      // AD_IN, AD_OUT, AD_INOUT, AD_CONST
+    uint8_t cls;      // CLS_GP or CLS_FP
+    int fixed;        // the register it is bound to, or AK_CLASS
+    uint8_t size;     // the value's size in bytes (the default register width)
+    bool sign;        // its type is a signed integer (outputs are re-extended)
+    bool is_bool;
+    const char *name; // how the template refers to it (may be NULL: only `{N}`)
+    int64_t cval;     // AD_CONST: the value
+    int in_idx;       // index of its vreg in OP_ASM's args (AD_IN, AD_INOUT), else -1
+    int out_idx;      // its OP_ASMOUT number (AD_OUT, AD_INOUT), else -1
+    Loc loc;
+} AsmOp;
+
+typedef struct {
+    const char *text; // one line of the template (decoded), without the newline
+    int len;
+    Loc loc;          // the string literal
+    const char *raw;  // the literal as written (for the column of a position in `text`)
+    int off;          // where `text` starts in the decoded string
+} AsmLine;
+
+typedef struct {
+    int arch;          // ARCH_X86_64 / ARCH_AARCH64
+    AsmOp *ops;
+    int nops;
+    AsmLine *lines;
+    int nlines;
+    int nin, nout;     // operands in OP_ASM's args / OP_ASMOUTs
+    bool nomem;        // promises not to access memory
+    bool clobbers_lr;  // AArch64: x30 is destroyed (the function saves it)
+    uint64_t fixed_mask; // packed mask (target.h): every fixed operand register and clobber
+} AsmBlock;
+
 typedef struct {
     Func **funcs;
     int nfuncs;
@@ -436,6 +571,8 @@ typedef struct {
     int main_fn, exit_fn; // function ids; exit_fn = -1 without the runtime
     bool main_returns_value;
     int entry_sp_sym; // the runtime's `rt_entry_sp: *i64` global (data symbol), or -1
+    AsmBlock *asms;   // inline assembly blocks (OP_ASM's imm)
+    int nasms;
 } Module;
 
 extern Module g_mod;
@@ -446,6 +583,13 @@ enum { ARCH_X86_64, ARCH_AARCH64 };
 extern int g_target_arch; // --arch (back.c; the back end's Target T follows it)
 
 int add_sym(const char *name, int sect, int64_t size, int64_t align, const uint8_t *bytes);
+
+// asm.c (with x64asm.c, a64asm.c): inline assembly, for gen.c
+bool asm_register(int arch, const char *name, int *cls, int *reg); // a register name of `arch`
+const char *asm_reg_reserved(int arch, int cls, int reg);           // why it cannot be used, or NULL
+const char *asm_reg_str(int arch, int cls, int reg);                // its name (64-bit / full width)
+void asm_check(AsmBlock *ab); // the template, assembled with stand-in registers: errors at their columns
+Loc asm_loc(const AsmLine *ln, int col);
 
 // gen.c: type-check the program and build the IR module.
 void gen_module(Program *prog);

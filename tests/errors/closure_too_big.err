@@ -1,0 +1,4 @@
+tests/errors/closure_too_big.mg:8:13: error: this closure captures `a` (16 bytes), `b` (16 bytes), `c` (16 bytes), `n` (8 bytes) and `m` (8 bytes): 64 bytes, but a closure holds at most 56 bytes of captured values
+    8 |     let f = || a.len + b.len + c.len + n + m;
+      |             ^
+      = help: capture a pointer instead (`let p = &a;` before the closure), or put the values in a struct and capture a pointer to it

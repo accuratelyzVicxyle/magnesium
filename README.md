@@ -59,16 +59,17 @@ The Magnesium compiler turns source code directly into x86-64 or ARM64 machine c
 
 | | |
 | --- | --- |
-| **Own backend** | Its own optimizer, loop vectorizer, register allocator, x86-64 and ARM64 instruction encoders, and Mach-O and ELF writers. The compiler is about 19,000 lines of C with no dependencies. |
-| **Fast code** | Faster than `clang -O1` on 10 of 20 benchmarks and level with it on 6 more; 1.3 to 13 times faster than unoptimized C on all of them; loops over arrays are vectorized (SSE2, NEON). |
+| **Own backend** | Its own optimizer, loop vectorizer, register allocator, x86-64 and ARM64 instruction encoders and inline assemblers, and Mach-O and ELF writers. The compiler is about 28,000 lines of C with no dependencies. |
+| **Fast code** | Faster than `clang -O1` on 10 of 20 benchmarks and level with it on 7 more; 1.3 to 13 times faster than unoptimized C on all of them; loops over arrays are vectorized (SSE2, NEON). |
 | **Two architectures** | x86-64 and ARM64 (AArch64), on Linux and macOS. The ARM64 back end passes the whole test suite as Linux programs under QEMU; its executables for Apple silicon are signed and pass Apple's tools, but have not yet run on Apple hardware. |
-| **Modern conveniences** | Generics, modules with private names, `printf`-style formatting checked at compile time, `try` and `errdefer` for passing errors on, and up to 20 errors per compile with "did you mean" suggestions. |
+| **Modern conveniences** | Enums with payloads and exhaustive `match` with nested patterns, tuples and closures, traits with operator overloading and trait objects, generics with bounds, modules with private names, `printf`-style formatting checked at compile time, `try` with `Option` and `Result`, and up to 20 errors per compile with "did you mean" suggestions. |
+| **Down to the metal** | Inline assembly for x86-64 and ARM64, assembled by the compiler's own encoders and cross-checked against NASM and clang; unions, packed structs, `align(N)` and volatile loads and stores, laid out exactly like C. |
 | **Safe by default, raw when you ask** | Arrays and slices are bounds-checked with clear panic messages; raw pointers and `--unchecked` are there when you want none of it. |
 | **A hardened heap** | Its own allocator, Ribbon: 272 size classes, twelve kinds of bin (glibc has five), no header in front of any block, canaries, a poisoned quarantine, encoded free lists and guard pages, so double frees, invalid frees, overflows and writes after free are reported instead of corrupting memory. |
 | **Small executables** | Hello world is under 9 KB on x86-64 with its symbol table; the smallest program is 248 bytes. |
 | **Cross-compiles** | Any host builds for all four targets (x86-64 or ARM64, Linux or macOS) with `--arch` and `--target`. |
 | **Tool-friendly** | Executables carry named symbols, standard sections and unwind tables, and `-g` adds source lines, so objdump, radare2, gdb and lldb read them like any other program. |
-| **A real library** | 19 modules written in Magnesium: strings, formatting, typed collections (`Vec[T]`, `Map[K, V]`), sorting, hashing, files, processes, TCP networking, DNS, URLs, time, and a full math library with no libm underneath. |
+| **A real library** | 20 modules written in Magnesium: strings, formatting, typed collections (`Vec[T]`, `Map[K, V]`), `Option` and `Result`, sorting, hashing, files, processes, TCP networking, DNS, URLs, time, and a full math library with no libm underneath. |
 | **You can see everything** | `magnesium asm` prints exactly the instructions that will run, and the [browser playground](https://accuratelyzvicxyle.github.io/magnesium/) shows them for every line as you type. |
 | **Editor support** | A language server written in Magnesium (errors as you type, completion, go to definition, hover, rename, formatting) for VS Code, Neovim, Vim, Helix and Emacs. |
 
@@ -211,6 +212,7 @@ type Bytes = []u8;    // type alias
 | `[N]T` | fixed-size array, a value type |
 | `[]T` | slice: a pointer and a length |
 | `struct` | value type with C-compatible layout |
+| `enum` with payloads | a tagged union: one of several variants, each with its own data |
 | `fn(A, B) R` | function pointer |
 
 Literals take the type their context asks for (`let x: u8 = 200;`, `let y: f32 = 1;`); otherwise integers are `i64` and floats `f64`. Character literals such as `'a'` are `u8`; string literals are NUL-terminated `*u8`, or `[]u8` where a slice is wanted. Everything else converts explicitly with `as`.
@@ -238,7 +240,7 @@ match c {
 }
 ```
 
-Parameters are immutable. Conditions must be `bool`; `&&` and `||` short-circuit. Operators bind as you would expect: `x & mask == 0` means `(x & mask) == 0`. `match` arms take compile-time constants and never fall through. The entry point is `fn main()` or `fn main(argc: i64, argv: **u8)`, returning nothing, `i64` or `i32`.
+Parameters are immutable. Conditions must be `bool`; `&&` and `||` short-circuit. Operators bind as you would expect: `x & mask == 0` means `(x & mask) == 0`. `match` arms never fall through; on integers they take compile-time constants (and `if` guards). The entry point is `fn main()` or `fn main(argc: i64, argv: **u8)`, returning nothing, `i64` or `i32`.
 
 ### Structs, methods and enums
 
@@ -254,6 +256,32 @@ let q = p;                 // structs and arrays copy by value
 
 enum Color { Red, Green = 5, Blue }   // i32 constants: Color.Blue == 6
 ```
+
+### Enums with payloads
+
+```rust
+import "std/option";                              // Option[T] and Result[T, E]
+
+enum Shape { Circle(f64), Rect { w: f64, h: f64 }, Empty }
+
+fn Shape.area(self: Shape) f64 {
+    match self {                                  // must handle every variant
+        Shape.Circle(r) if r < 0.0 => { return 0.0; }
+        Shape.Circle(r) => { return 3.14159 * r * r; }
+        Shape.Rect { w, h } => { return w * h; }
+        Shape.Empty => { return 0.0; }
+    }
+}
+
+fn first_word(s: []u8) Option[[]u8] { ... }
+fn shout(s: []u8) Option[[]u8] {
+    let w = try first_word(s);                    // returns None if first_word did
+    return Option.Some(w);
+}
+if shape is Shape.Circle(r) && r > 1.0 { ... }    // a test with bindings
+```
+
+Sum types have C's tagged-union layout (a one-byte tag, then the payload), work with generics (`Option[T]`), methods and modules, and `match` on them is checked for exhaustiveness down into nested patterns (`Some(Shape.Empty)`), with an error that lists what is missing. Matching through a pointer binds pointers into the payload, to change it in place.
 
 ### Slices and bounds checking
 
@@ -339,7 +367,7 @@ fn open_config(path: *u8) i64 {
 }
 ```
 
-`try` passes a failure on: a negative integer, `false` or `null`, whichever the operand's type uses; `try f() else VALUE` returns something else instead. The compiler reports up to 20 errors per run, with "did you mean" suggestions for misspelled names, and `magnesium check` does that without building.
+`try` passes a failure on: a negative integer, `false` or `null`, whichever the operand's type uses, or the `None` / `Err` of an [`Option` or `Result`](docs/std/option.md); `try f() else VALUE` returns something else instead. The compiler reports up to 20 errors per run, with "did you mean" suggestions for misspelled names, and `magnesium check` does that without building.
 
 ### Generics and modules
 
@@ -358,6 +386,57 @@ var counts: maps.StrMap[i64];             // a typed hash map from text to i64
 
 Generics use square brackets and are compiled once per set of type arguments (symbols such as `max[i64]` and `Pair[i64,f64].swap`), checked at each use, with notes that show the chain of instantiations when something does not fit. `import "x" as m;` and `priv` give files their own names; a plain `import` still shares a file's names with the whole program, as it always has.
 
+### Tuples and closures
+
+```rust
+fn divmod(a: i64, b: i64) (i64, i64) { return (a / b, a % b); }   // several results
+let (q, r) = divmod(17, 5);                       // destructuring; `_` skips, patterns nest
+(lo, hi) = (hi, lo);                              // swap
+match (x, opt) { (0, None) => { ... } (_, Some(v)) => { ... } _ => { ... } }
+
+let k = 10;
+let add_k = |x: i64| x + k;                       // a closure: captures a copy of k
+v.sort(|a, b| a.age > b.age);                     // parameter types from Vec[T].sort
+let doubled = opt.map(|x| x * 2);                 // Option[i64] -> Option[i64]
+fn make_adder(n: i64) |i64| i64 { return |x| x + n; }   // returning closures is safe
+fn count(n: i64) i64 { fn walk(i: i64) i64 { ... walk(i + 1) ... } return walk(0); }   // local functions recurse
+```
+
+Tuples are laid out like C structs of their elements and passed like structs. A closure is a 64-byte value: the code address and up to 56 bytes of captured copies, so it never points into a dead stack frame and never needs freeing; it is called with its own address as a hidden last argument, which a plain function ignores, so every `fn(A) R` converts to the closure type `|A| R` for free. A closure that captures nothing is a plain function.
+
+### Traits
+
+```rust
+trait Shape {
+    fn area(self: *Self) f64;
+    fn name(self: *Self) *u8 { return "shape"; }   // a default
+}
+
+struct Circle { r: f64 }
+impl Shape for Circle { fn area(self: *Circle) f64 { return 3.0 * self.r * self.r; } }
+
+struct V2 { x: f64, y: f64 }
+impl Add for V2 { fn add(self: V2, o: V2) V2 { return V2 { x: self.x + o.x, y: self.y + o.y }; } }
+impl Eq for V2 {}                                    // derived: field by field
+impl Display for V2 {}                               // derived: `V2 { x: 1, y: 2 }`
+
+fn largest[T: Ord](xs: []T) T {                      // a bound, checked here and at each call
+    var best = xs[0];
+    for x in xs { if x > best { best = x; } }
+    return best;
+}
+
+fn main() {
+    var c = Circle { r: 2.0 };
+    let s: *dyn Shape = &c;                          // a trait object: pointer + vtable
+    println(s.name(), " ", s.area(), " ", largest(&[3, 9, 4]));
+    let v = V2 { x: 1.0, y: 2.0 } + V2 { x: 0.5, y: 0.5 };
+    println(v, " ", v == V2 { x: 1.5, y: 2.5 });
+}
+```
+
+A trait lists functions; an `impl` gives a type those functions as methods (or derives std's `Eq`, `Ord`, `Hash` and `Display` from the fields). Bounds such as `T: Ord` are checked at each use and once at the generic's definition; operators and `println` on structs and enums with payloads go through std's traits; `*dyn Shape` calls through a vtable (named `Circle.vtable.Shape` in the executable). All of it compiles to ordinary calls and data: no runtime type information, no allocation.
+
 ### Talking to the kernel
 
 There is no C library underneath, so the lowest layer is the system call itself:
@@ -372,6 +451,29 @@ fn main() i64 {
 
 `OS_MACOS` and `OS_LINUX` are compile-time constants, so the branch that does not apply is never compiled in.
 
+### Low-level data and inline assembly
+
+```rust
+packed struct Header { kind: u8, length: u16, sequence: u32 }   // 7 bytes, no padding
+union Bits { f: f64, u: u64 }                                   // one value, two views
+align(64) var ring: [4096]u8;                                   // on a cache-line boundary
+
+fn cycles() u64 {
+    var lo: u64;
+    var hi: u64;
+    asm x86_64 (out(rax) lo, out(rdx) hi) { "rdtsc" }
+    asm aarch64 (out(reg) lo) { "mrs {lo}, cntvct_el0" }
+    return hi << 32 | lo;
+}
+
+fn atomic_add(p: *i64, v: i64) {
+    asm x86_64 (in(reg) p, in(reg) v) { "lock add [{p}], {v}" }
+    asm aarch64 (in(reg) p, in(reg) v) { "stadd {v}, [{p}]" }
+}
+```
+
+Unions, packed structs and `align(N)` lay data out exactly as C does. An `asm` block names its processor, binds values to registers (`in`, `out`, `inout`, fixed registers or ones the compiler picks), declares what it destroys, and is assembled by the compiler itself into the same instruction stream, listing and debug information as everything else; the optimizer never deletes or moves it. `volatile_load` and `volatile_store` are single accesses the optimizer leaves alone.
+
 ## Standard library
 
 `std/core` is loaded automatically; the rest is one `import "std/name";` away. Every module is written in Magnesium on top of raw system calls, and has a reference page under [docs/std/](docs/README.md#standard-library).
@@ -380,8 +482,9 @@ fn main() i64 {
 | --- | --- |
 | `std/core` | `print`/`println` support, input, `alloc`/`free`, C-string basics, `exit`, `panic`, raw `sys_*` calls; the runtime of `printf` and `format` (`std/fmt`) |
 | `std/str` | String helpers, number parsing and formatting (correctly rounded), a growable `StrBuf` |
+| `std/option` | `Option[T]` and `Result[T, E]`, with `unwrap`, `map`, `ok_or`, ... (and `try` on them); `==`, `<` and printing when their payloads have them |
 | `std/vec` | Growable arrays: the typed `Vec[T]`, and `VecI64`, `Bytes` and the `*void`-based `Vec` |
-| `std/map` | Hash maps: the typed `Map[K, V]` and `StrMap[V]`, and `MapU64` and `MapStr` |
+| `std/map` | Hash maps: the typed `Map[K, V]` (keys: scalars, or any type with `Eq` and `Hash`) and `StrMap[V]`, and `MapU64` and `MapStr` |
 | `std/hash` | FNV-1a, CRC-32, SHA-256, MD5 |
 | `std/encode` | Hex and Base64 |
 | `std/fs` | Read and write whole files |
@@ -393,7 +496,7 @@ fn main() i64 {
 | `std/math` | `sin`, `cos`, `exp`, `ln`, `pow` and the rest, within about 1 ulp of a correctly rounded result for most functions |
 | `std/bits` | Population count, leading/trailing zeros, rotates, byte swaps |
 | `std/complex` | Complex numbers |
-| `std/sort` | Quicksort for integers, `sort_slice[T]` (a stable merge sort of any slice), sort with a comparison function |
+| `std/sort` | Quicksort for integers, `sort_slice[T]` (a stable merge sort of any slice), `sort_ord` for types with `Ord`, sort with a comparison function |
 | `std/rand` | A seedable xorshift generator |
 
 `std/math` is a port of the fdlibm/musl algorithms and keeps their copyright notice in the file.
@@ -486,28 +589,28 @@ Measured on an x86-64 Mac (Intel i7-5650U, macOS 12, Apple clang 14) with `MGCOM
 
 | Benchmark | What it stresses | Magnesium | without vectorizer | C `-O0` | C `-O1` | C `-O2` | Magnesium / C `-O1` | Magnesium / C `-O2` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `allocs` | `alloc`/`free`/`realloc` mix (Ribbon vs the C library's `malloc`) | 0.65 | 0.65 | 1.02 | 0.89 | 0.87 | 0.73× | 0.75× |
-| `arraysum` | summing an `i64` array (a vectorized reduction) | 0.71 | 1.76 | 9.32 | 1.77 | 0.74 | 0.40× | 0.96× |
-| `axpy` | `y = a*x + y` over `f64` arrays | 0.74 | 1.24 | 5.91 | 1.24 | 0.76 | 0.60× | 0.97× |
-| `bintree` | allocation, pointer chasing | 0.81 | 0.81 | 1.42 | 1.05 | 0.91 | 0.77× | 0.89× |
-| `calls` | many small functions | 0.70 | 0.69 | 4.98 | 2.27 | 0.53 | 0.31× | 1.32× |
-| `dot` | `i32` dot product (wrapping sum) | 0.88 | 1.91 | 5.21 | 1.01 | 0.35 | 0.87× | 2.51× |
-| `fib` | recursion | 1.50 | 1.50 | 2.10 | 1.57 | 1.03 | 0.96× | 1.46× |
-| `hashmap` | open-addressing hash table | 0.54 | 0.50 | 1.22 | 0.61 | 0.39 | 0.89× | 1.38× |
-| `image` | 8-bit image blends, inversion, clamping, checksum | 0.86 | 2.28 | 9.03 | 1.99 | 0.33 | 0.43× | 2.61× |
-| `interp` | bytecode interpreter (`match`) | 0.37 | 0.37 | 0.76 | 0.38 | 0.28 | 0.97× | 1.32× |
-| `mandelbrot` | branchy float loop | 0.51 | 0.51 | 1.04 | 0.53 | 0.50 | 0.96× | 1.02× |
-| `mapf32` | an element-wise `f32` formula | 0.90 | 2.37 | 8.20 | 2.17 | 0.64 | 0.41× | 1.41× |
-| `matmul` | 900×900 matrix product | 0.55 | 0.73 | 2.97 | 1.20 | 0.87 | 0.46× | 0.63× |
-| `nbody` | float math on structs | 3.16 | 3.25 | 6.68 | 2.39 | 1.55 | 1.32× | 2.04× |
-| `particles` | struct arrays, float updates | 0.90 | 0.89 | 2.06 | 0.68 | 0.68 | 1.32× | 1.32× |
-| `queens` | recursion over global arrays | 0.81 | 0.80 | 1.09 | 0.62 | 0.64 | 1.31× | 1.27× |
-| `sieve` | 100 MB byte array | 1.27 | 1.26 | 2.32 | 1.25 | 1.20 | 1.02× | 1.06× |
-| `sort` | quicksort and heapsort on integers | 0.53 | 0.51 | 0.98 | 0.53 | 0.51 | 1.00× | 1.04× |
-| `strops` | byte and string processing | 0.76 | 0.76 | 1.83 | 0.69 | 0.57 | 1.10× | 1.33× |
-| `xorshift` | 64-bit shifts and xors | 2.17 | 2.14 | 7.50 | 2.17 | 2.02 | 1.00× | 1.07× |
+| `allocs` | `alloc`/`free`/`realloc` mix (Ribbon vs the C library's `malloc`) | 0.63 | 0.64 | 0.93 | 0.80 | 0.79 | 0.79× | 0.80× |
+| `arraysum` | summing an `i64` array (a vectorized reduction) | 0.69 | 1.73 | 9.21 | 1.74 | 0.73 | 0.40× | 0.95× |
+| `axpy` | `y = a*x + y` over `f64` arrays | 0.73 | 1.20 | 5.16 | 1.11 | 0.67 | 0.66× | 1.09× |
+| `bintree` | allocation, pointer chasing | 0.68 | 0.71 | 1.21 | 0.84 | 0.78 | 0.81× | 0.87× |
+| `calls` | many small functions | 0.65 | 0.65 | 4.67 | 2.09 | 0.49 | 0.31× | 1.31× |
+| `dot` | `i32` dot product (wrapping sum) | 0.82 | 1.71 | 4.94 | 0.96 | 0.33 | 0.85× | 2.48× |
+| `fib` | recursion | 1.44 | 1.45 | 2.00 | 1.50 | 0.99 | 0.96× | 1.46× |
+| `hashmap` | open-addressing hash table | 0.40 | 0.40 | 0.95 | 0.46 | 0.31 | 0.87× | 1.32× |
+| `image` | 8-bit image blends, inversion, clamping, checksum | 0.74 | 2.08 | 8.55 | 1.83 | 0.29 | 0.40× | 2.57× |
+| `interp` | bytecode interpreter (`match`) | 0.40 | 0.40 | 0.79 | 0.42 | 0.30 | 0.95× | 1.33× |
+| `mandelbrot` | branchy float loop | 0.51 | 0.51 | 1.05 | 0.53 | 0.50 | 0.96× | 1.01× |
+| `mapf32` | an element-wise `f32` formula | 0.88 | 2.47 | 7.40 | 1.93 | 0.54 | 0.46× | 1.64× |
+| `matmul` | 900×900 matrix product | 0.43 | 0.61 | 2.26 | 0.59 | 0.42 | 0.73× | 1.03× |
+| `nbody` | float math on structs | 1.94 | 1.94 | 5.19 | 1.94 | 1.46 | 1.00× | 1.33× |
+| `particles` | struct arrays, float updates | 0.65 | 0.65 | 1.65 | 0.57 | 0.56 | 1.14× | 1.16× |
+| `queens` | recursion over global arrays | 0.71 | 0.71 | 0.94 | 0.55 | 0.54 | 1.29× | 1.30× |
+| `sieve` | 100 MB byte array | 1.17 | 1.16 | 2.17 | 1.16 | 1.15 | 1.01× | 1.02× |
+| `sort` | quicksort and heapsort on integers | 0.46 | 0.45 | 0.87 | 0.46 | 0.45 | 1.00× | 1.02× |
+| `strops` | byte and string processing | 0.68 | 0.68 | 1.66 | 0.62 | 0.51 | 1.10× | 1.33× |
+| `xorshift` | 64-bit shifts and xors | 2.03 | 2.03 | 7.10 | 2.12 | 1.93 | 0.96× | 1.05× |
 
-The vectorizer makes the loops over arrays 1.3 to 2.7 times faster: `arraysum` 2.5×, `image` 2.7×, `mapf32` 2.6×, `dot` 2.2×, `axpy` 1.7×, `matmul` 1.3×; `arraysum` and `axpy` now run as fast as `clang -O2`. Where it changes nothing in the hot code the two Magnesium columns agree within the noise (it also vectorizes the heap's page-table fills, which every program that allocates uses, without a measurable effect). `clang -O2` stays well ahead on `dot` (a faster 32-bit multiply and more accumulators), `image` (it vectorizes the clamp, which Magnesium's if-conversion leaves as a branch when both bounds are constants) and `mapf32`, and on the programs it unrolls or where it splits live ranges where Magnesium keeps a value in one place for its whole life. Against `clang -O1`, Magnesium is faster on ten of the twenty, within 5% on six and slower on four. `allocs` compares Ribbon in its default mode, with all its checks, against macOS's `malloc`. These are single runs on a busy laptop (other work was running during parts of it); the ratios move by several percent between runs, and the absolute times by more.
+The vectorizer makes the loops over arrays 1.4 to 2.8 times faster: `arraysum` 2.5×, `image` 2.8×, `mapf32` 2.8×, `dot` 2.1×, `axpy` 1.6×, `matmul` 1.4×; `arraysum` now runs as fast as `clang -O2`, and `matmul` is level with it. Where it changes nothing in the hot code the two Magnesium columns agree within the noise (it also vectorizes the heap's page-table fills, which every program that allocates uses, without a measurable effect). `clang -O2` stays well ahead on `dot` (a faster 32-bit multiply and more accumulators), `image` (it vectorizes the clamp, which Magnesium's if-conversion leaves as a branch when both bounds are constants) and `mapf32`, and on the programs it unrolls or where it splits live ranges where Magnesium keeps a value in one place for its whole life. Against `clang -O1`, Magnesium is faster on ten of the twenty, within 5% on seven and slower on three. `allocs` compares Ribbon in its default mode, with all its checks, against macOS's `malloc`. These are single runs on a laptop that was also running a desktop session; the ratios move by several percent between runs, and the absolute times by more.
 
 ## How it works
 
@@ -535,22 +638,25 @@ make test     # the test suite
 make check    # everything below
 ```
 
-- **`tests/run.sh`**: 86 programs that must print exact expected output and 203 that must be rejected with a specific error message (11 of them compared with the complete multi-error report). Each runnable program is built twice, normally and with `-g`, and both must give the same output; `LINUX=1` also cross-compiles them and runs them in Docker, and `ARCH=aarch64` builds them all for ARM64 Linux and runs them under QEMU.
+- **`tests/run.sh`**: 124 programs that must print exact expected output and 388 that must be rejected with a specific error message (20 of them compared with the complete multi-error report). Each runnable program is built twice, normally and with `-g`, and both must give the same output; `LINUX=1` also cross-compiles them and runs them in Docker, and `ARCH=aarch64` builds them all for ARM64 Linux and runs them under QEMU.
 - **C references.** The tests aimed at the code generator were validated value for value against equivalent C programs; the vectorizer's tests are compared with C versions in `tests/ref/`.
 - **`tests/check_encoder.sh`**: the instruction encoder is checked against NASM. The compiler's own listing for every test, example, benchmark and app, for both targets, must reassemble into exactly the bytes the compiler emitted.
 - **`tests/check_a64_encoder.sh`** and **`check_a64_listing.sh`**: the ARM64 encoder is checked against clang's assembler (348,522 instructions), and the ARM64 listing of every test, example and benchmark must reassemble into the bytes the compiler emitted.
+- **`tests/check_asm_forms.sh`**: the inline assemblers are checked the same way: about 11,800 x86-64 and 3,000 ARM64 instructions of every form they accept must come out of NASM and clang byte for byte the same, assembled both from the compiler's listing and from the text as the programmer wrote it. **`check_layout.sh`** compares unions, packed structs and aligned types with C compiled by clang, and **`check_volatile.sh`** checks in the optimized code that volatile accesses and asm blocks are never removed, merged or moved. `tools/fuzz/asmfuzz.py` throws random asm blocks with fixed and compiler-chosen registers, clobbers and many live values at the register allocator.
+- **`tests/check_layout.sh`**, **`check_volatile.sh`** and **`check_heap_pages.sh`**: struct, union, packed and aligned layouts compared with clang's; volatile accesses checked in the final IR of both targets (with controls that show the optimizations fire on ordinary accesses); every heap test run again with simulated 16 KiB and 64 KiB kernel pages.
 - **`tests/check_tools.sh`**: built executables are inspected with nm, otool, objdump, dwarfdump, lldb and radare2 (and readelf and gdb in Docker).
 - **`tests/check_bounds.sh`**: run-time checks under `--unchecked` and `--no-std`.
 - **`tests/check_docs.sh`**, **`check_mgdis.sh`**, **`check_mgfmt.sh`**, **`check_lsp.sh`**: the documentation's programs, the disassembler, the formatter and the language server, as described above.
 - **`tools/fuzz/mgfuzz.py`**: a differential fuzzer. It generates random programs as both Magnesium and C, builds the C with clang as the oracle, and compares outputs across build modes and both targets. A campaign of 21,000 programs against version 0.1 found seven compiler bugs, all fixed and covered by regression tests; 2,050 fresh programs against 0.2 found none. `make fuzz` runs a short batch.
 - **`tools/fuzz/vecfuzz.py`**: random loops built with and without the vectorizer must agree (300 programs on x86-64 and 60 on ARM64, with thousands of vectorized loops).
+- **`tools/fuzz/asmfuzz.py`**: random inline-assembly blocks with many operands under register pressure, on both architectures; removing a single register-allocator constraint makes it fail.
 - **`playground/test/run.mjs`**: the compiler built to WebAssembly must produce byte-identical executables and identical error messages for every test and example, for both operating systems, normally and with `-g`.
 
 ## Limits
 
 - ARM64 is new. Its Linux executables pass the whole test suite under QEMU, but nothing has run on ARM hardware yet, and the executables for Apple silicon have only been checked with Apple's tools on an Intel Mac. The heap's handling of 16 KiB and 64 KiB pages has been tested only by simulating them on 4 KiB kernels. A single ARM64 function larger than 1 MiB of code cannot be compiled.
 - Programs cannot link C libraries. (On Apple silicon the executable names libSystem, because macOS requires that, but calls nothing in it.)
-- No closures or tagged unions yet; enums are plain integers. Generics have no constraints: each instantiation is checked on its own.
+- Closures capture by value, at most 56 bytes, and cannot hold other closures (capture pointers instead); tuples cannot be printed or ordered. Inline assembly covers a checked subset of each instruction set (no AVX, SVE or x87), cannot call functions or leave its block, and its stack pointer changes are not described in the unwind tables. Generics with bounds (`T: Ord`) are checked at their definition and at each use, others only per instantiation; traits are not generic and have no associated types.
 - The standard library is imported into one shared namespace (so its modules prefix their names); programs can use `import "x" as m;` and `priv` for their own modules.
 - Raw pointers are unchecked, and slices do not own or track the memory they point into. Division by zero and `MIN / -1` trap; a division whose result is unused may be removed.
 - The vectorizer handles loops with one element size and integer or element-wise float work; it leaves floating-point sums alone (reordering them would change the result), and floats that stay alive across a call are kept in memory.

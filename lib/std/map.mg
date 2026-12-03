@@ -382,15 +382,15 @@ fn MapStr.free(self: *MapStr) {
 //     *ages.entry(9) += 2.0;                     // inserts 0.0 first
 //     let p = ages.ptr(7);                       // *f64, or null when absent
 //
-// Keys are compared with `==`, so K must be a type that has it: an integer, an enum,
-// bool, a pointer or a float (0.0 and -0.0 are then different keys, and NaN is never
-// found). Structs, arrays and slices are refused when the map is instantiated; use
-// StrMap for text.
+// Keys are compared with `==`: K is a scalar (an integer, an enum, bool, a pointer or a
+// float: 0.0 and -0.0 are then different keys, NaN is never found) or a type that
+// implements Eq and Hash (a struct, an enum with payloads). Arrays and slices are refused
+// when the map is instantiated; use StrMap for text.
 
 struct Map[K, V] { keys: *K, vals: *V, used: *u8, cap: i64, count: i64 }
 
-// The hash of a key of at most 8 bytes (every type with `==` is one), from its bits.
-priv fn map_key_hash[K](key: K) u64 {
+// The hash of a key: a scalar's from its bits (on this line: any other key's from its Hash).
+priv fn map_key_hash[K](key: K) u64 { if K: Scalar {} else { return key.hash(); }
     var k = key;
     let p = &k as *u8;
     var bits: u64 = 0;

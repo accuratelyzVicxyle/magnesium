@@ -1,0 +1,13 @@
+tests/errors/sum_multi.mg:7:5: error: `match` on `Shape` does not handle every variant: missing `Shape.Rect` and `Shape.Empty`
+    7 |     match s {
+      |     ^
+      = help: add an arm for each, or a final `_ => { ... }` arm
+tests/errors/sum_multi.mg:14:5: error: `match` on `Option[Shape]` does not handle every variant: missing `Option.Some(Shape.Rect)`
+   14 |     match o {
+      |     ^
+      = help: add an arm for it, or a final `_ => { ... }` arm
+tests/errors/sum_multi.mg:22:5: error: `match` on `Option[bool]` does not handle every variant: missing `Option.Some(false)`
+   22 |     match o {
+      |     ^
+      = help: add an arm for it, or a final `_ => { ... }` arm
+magnesium: 3 errors

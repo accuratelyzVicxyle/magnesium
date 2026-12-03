@@ -1,0 +1,17 @@
+tests/errors/trait_def_multi.mg:6:43: error: operator `==` cannot be applied to `T`: the type parameter `T` is not known to implement `Eq` (add it to its bounds)
+    6 |     for i in 0..self.n { if self.items[i] == x { return true; } }
+      |                                           ^
+      = note: in `Sorted.has`, checked for any `T: Ord`
+tests/errors/trait_def_multi.mg:11:83: error: cannot format a value of type `B`: the type parameter `B` is not known to implement `Display` (add it to its bounds)
+   11 |     fn fmt(self: *Pair[A, B], out: *FmtOut) { format(out, "({}, {})", self.a, self.b); }
+      |                                                                                   ^
+      = note: in `Pair.fmt`, checked for any `A: Display`, `B`
+tests/errors/trait_def_multi.mg:14:27: error: cannot print a value of type `T`: the type parameter `T` is not known to implement `Display` (add it to its bounds)
+   14 |     for x in xs { println(x); }
+      |                           ^
+      = note: in `show_all`, checked for any `T: Ord`
+tests/errors/trait_def_multi.mg:16:57: error: `V` has no method `hash`: the type parameter `V` is not known to implement `Hash` (add it to its bounds)
+   16 | fn mix[K: Hash, V](k: K, v: V) u64 { return k.hash() + v.hash(); }
+      |                                                         ^
+      = note: in `mix`, checked for any `K: Hash`, `V`
+magnesium: 4 errors

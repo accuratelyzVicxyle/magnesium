@@ -41,11 +41,12 @@ Common rules:
 | `v.remove(i: i64) T` | remove element `i` and return it, keeping the order: O(n) |
 | `v.swap_remove(i: i64) T` | remove element `i` by moving the last element into its place: O(1) |
 | `v.items() []T` | the elements as a slice (`for x in v.items()`), valid until the vector grows |
-| `v.sort(less: fn(T, T) bool)` | stable merge sort, O(n log n), with [`sort_slice`](sort.md) (imports std/sort) |
+| `v.sort(less: \|T, T\| bool)` | stable merge sort, O(n log n), with [`sort_slice`](sort.md) (imports std/sort); `less` is a function or a [closure](../language.md#closures): `v.sort(\|a, b\| a.people > b.people)` |
+| `v.sort_ord()` | the same, smallest first by `T`'s [`Ord`](traits.md) (`<`); only for an element type that implements `Ord` |
 | `v.clear()` | remove all elements, keeping the memory |
 | `v.free()` | release the memory |
 
-Every method is instantiated for the element types it is used with; a method that is never called costs nothing. The panic messages are those of `Vec` (`panic: Vec.get: index out of range`).
+`Vec[T]` implements [`Display`](traits.md) when `T` does: `println(v)` prints `[1, 2, 3]`. Every method is instantiated for the element types it is used with; a method that is never called costs nothing. The panic messages are those of `Vec` (`panic: Vec.get: index out of range`).
 
 ```rust
 import "std/vec";

@@ -25,7 +25,7 @@ import "server";
 import "features";
 import "check";
 
-const MGLSP_VERSION = "0.3.0";
+const MGLSP_VERSION = "0.4.0";
 const LS_IDLE_MS = 300;
 const LS_ARENA_KEEP = 32 * 1024 * 1024; // arena memory kept between messages
 

@@ -23,10 +23,11 @@ You should be comfortable with a terminal and have seen at least one C-like lang
 15. [Files](#15-files)
 16. [Splitting a program into files](#16-splitting-a-program-into-files)
 17. [System calls](#17-system-calls)
-18. [Debugging with `-g`](#18-debugging-with--g)
-19. [Looking at the assembly](#19-looking-at-the-assembly)
-20. [Cross-compiling](#20-cross-compiling)
-21. [Where to go next](#21-where-to-go-next)
+18. [Close to the machine: packed structs, unions, inline assembly](#18-close-to-the-machine-packed-structs-unions-inline-assembly)
+19. [Debugging with `-g`](#19-debugging-with--g)
+20. [Looking at the assembly](#20-looking-at-the-assembly)
+21. [Cross-compiling](#21-cross-compiling)
+22. [Where to go next](#22-where-to-go-next)
 
 ## 1. Installing
 
@@ -39,7 +40,7 @@ make
 ./magnesium version
 ```
 
-The last line prints `magnesium 0.3.0`. The compiler is the single file `./magnesium`; it finds its standard library in `lib/` next to itself.
+The last line prints `magnesium 0.4.0`. The compiler is the single file `./magnesium`; it finds its standard library in `lib/` next to itself.
 
 To run the test suite:
 
@@ -260,6 +261,45 @@ true false
 ```
 
 Without `try`, `two_digits` would need `let tens = digit(s[0]); if tens < 0 { return tens; }` for every call. A failure is passed on unchanged when it fits the function's own result (an error code from an integer function, `false` from a `bool` function, `null` from a pointer function); otherwise `try ... else VALUE` says what to return instead, as in `starts_with_number`. Deferred statements (section 5) still run when `try` returns, and `errdefer` runs only then: it is the way to undo half-finished work. Section 14 uses both.
+
+### Several results: tuples
+
+A function can return several values at once by returning a **tuple**, written `(A, B)`:
+
+```rust
+// The smallest and largest element of a slice, in one pass.
+fn min_max(xs: []i64) (i64, i64) {
+    var lo = xs[0];
+    var hi = xs[0];
+    for x in xs {
+        if x < lo { lo = x; }
+        if x > hi { hi = x; }
+    }
+    return (lo, hi);
+}
+
+fn main() {
+    var data = [7, -2, 15, 4];
+    let (lo, hi) = min_max(&data);
+    println(lo, " ", hi);
+
+    let both = min_max(data[2..]);     // a tuple value: both.0 and both.1
+    println(both.0, " ", both.1);
+
+    var a = 1;
+    var b = 2;
+    (a, b) = (b, a);                   // swap
+    println(a, " ", b);
+}
+```
+
+```text
+-2 15
+4 15
+2 1
+```
+
+`let (lo, hi) = ...` takes the tuple apart into two variables (`_` in place of a name skips an element, and `var (a, b) = ...` makes them mutable); without that, `both.0` and `both.1` are its elements. `(a, b) = (b, a)` assigns both at once, after the whole right side has been computed, which is why it swaps. A tuple is laid out like a struct with its elements in order, so returning one costs what returning a small struct does.
 
 ## 5. Control flow
 
@@ -581,6 +621,72 @@ fn main() {
 
 Members count up from 0 (or from the last explicit value). The enum's name is a synonym for `i32`, so any `i32` can be passed where a `Shape` is expected.
 
+### Enums that carry data
+
+When the members of an enum need data of their own, give them a **payload**: a list of types in parentheses, or named fields in braces. A value of such an enum is exactly one of its *variants*, with that variant's data, and `match` takes it apart again:
+
+```rust
+enum Shape {
+    Circle(f64),               // a radius
+    Rect { w: f64, h: f64 },   // named fields
+    Dot,                       // no data
+}
+
+fn Shape.area(self: Shape) f64 {
+    match self {
+        Shape.Circle(r) => { return 3.14159 * r * r; }
+        Shape.Rect { w, h } => { return w * h; }
+        Shape.Dot => { return 0.0; }
+    }
+}
+
+fn Shape.grow(self: *Shape) {
+    match self {                         // through a pointer: r, w, h point into the payload
+        Shape.Circle(r) => { *r *= 2.0; }
+        Shape.Rect { w, h } => {
+            *w *= 2.0;
+            *h *= 2.0;
+        }
+        Shape.Dot => {}
+    }
+}
+
+fn main() {
+    var shapes = [Shape.Circle(1.0), Shape.Rect { w: 2.0, h: 3.0 }, Shape.Dot];
+    for i in 0..shapes.len { shapes[i].grow(); }
+    for s in shapes {
+        match s {
+            Circle(r) if r > 1.5 => { println("big circle, area ", s.area()); }
+            Circle(_) => { println("small circle"); }
+            Rect { w, h } => { println(w, " x ", h, " rectangle, area ", s.area()); }
+            Dot => { println("a dot"); }
+        }
+    }
+    let first = shapes[0];
+    if first is Shape.Circle(r) { println("the first one is a circle of radius ", r); }
+    println(sizeof(Shape), " bytes per shape");
+}
+```
+
+```text
+big circle, area 12.56636
+4 x 6 rectangle, area 24
+a dot
+the first one is a circle of radius 2
+24 bytes per shape
+```
+
+A few things to notice:
+
+- Variants are written through the enum: `Shape.Circle(1.0)`, `Shape.Rect { w: 2.0, h: 3.0 }`, `Shape.Dot`. In a pattern the enum's name may be left out (`Circle(r)`), since the matched value's type says which enum it is.
+- A pattern binds names to the parts of the payload (`r`, `w`, `h`); `_` matches anything without binding it; `if` after a pattern adds a condition (a *guard*).
+- The `match` must handle every variant. Leave one out and the compiler tells you which: ``error: `match` on `Shape` does not handle every variant: missing `Shape.Dot` ``. A final `_ => { ... }` arm handles all the rest.
+- Matching through a pointer (`self: *Shape` in `grow`) gives pointers into the value, so the payload can be changed in place.
+- `x is Pattern` is a quick test that gives a `bool`; in the condition of an `if` or a `while` its names can be used in the body.
+- The value is laid out as C's tagged unions are: a one-byte tag saying which variant it is, then the largest payload, aligned; `Shape` is 1 + 7 (padding) + 16 bytes.
+
+The [language reference](language.md#enums-with-payloads) has the details, and [section 11](#11-generic-code) shows the generic `Option` and `Result` of the standard library.
+
 Functions are values too. A type such as `fn(i64) i64` holds a pointer to any function with that signature:
 
 ```rust
@@ -784,7 +890,199 @@ is code generic
 4 false
 ```
 
-There are no constraints to declare: a generic is checked when it is used with particular types. `largest` above works for anything that has `>`; called with an array of `bool`, the compiler reports the `>` inside `largest` and adds a note saying which use led there. The [language reference](language.md#generics) has all the rules.
+A generic without bounds is checked when it is used with particular types. `largest` above works for anything that has `>`; called with an array of `bool`, the compiler reports the `>` inside `largest` and adds a note saying which use led there. To say up front what a type must be able to do, give the parameter a bound, `fn largest[T: Ord](xs: []T) T`: see [Traits](#traits) below. The [language reference](language.md#generics) has all the rules.
+
+Enums with payloads can be generic as well. The standard library's [std/option](std/option.md) has the two everybody needs: `Option[T]`, a value that may be missing, and `Result[T, E]`, a value or an error. `try` works on them as it does on error codes: it gives you the value inside, or returns the `None` or the `Err` from the current function at once.
+
+```rust
+import "std/option";
+
+fn find(names: [][]u8, want: []u8) Option[i64] {
+    for i in 0..names.len {
+        if str_eq_bytes(names[i], want) { return Option.Some(i); }
+    }
+    return Option.None;
+}
+
+fn str_eq_bytes(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+fn age_of(names: [][]u8, ages: []i64, who: []u8) Result[i64, []u8] {
+    let i = try find(names, who) else Result.Err("no such person");
+    if ages[i] < 0 { return Result.Err("age unknown"); }
+    return Result.Ok(ages[i]);
+}
+
+fn total(names: [][]u8, ages: []i64) Result[i64, []u8] {
+    let a = try age_of(names, ages, "ada");     // an Err is returned as it is
+    let b = try age_of(names, ages, "linus");
+    return Result.Ok(a + b);
+}
+
+fn main() {
+    let names: [3][]u8 = ["ada", "grace", "linus"];
+    var ages = [36, 85, 54];
+    println(total(&names, &ages).unwrap());
+    ages[2] = -1;
+    match total(&names, &ages) {
+        Ok(sum) => { println("total ", sum); }
+        Err(why) => { println("failed: ", why); }
+    }
+    println(find(&names, "grace").unwrap_or(-1), " ", find(&names, "bob").is_none());
+}
+```
+
+```text
+90
+failed: age unknown
+1 true
+```
+
+`Option.Some(i)` needs no type argument: `T` comes from `i`, or from the type the function returns, which is also how `Option.None` knows it is an `Option[i64]`. `try x else v` returns `v` instead when `x` fails, which here turns a missing name into an error message.
+
+### Closures: functions that carry values
+
+`v.sort(by_length)` above needed a named function. A **closure** is a function written right where it is needed, between bars: `|a, b| a.len < b.len`. It can also use the variables around it:
+
+```rust
+import "std/vec";
+import "std/option";
+
+struct Book { title: []u8, year: i64 }
+
+// Calls `visit` once per book: the caller decides what happens.
+fn each_book(books: []Book, visit: |Book|) {
+    for b in books { visit(b); }
+}
+
+fn main() {
+    var books: Vec[Book];
+    defer books.free();
+    books.push(Book { title: "Dune", year: 1965 });
+    books.push(Book { title: "Neuromancer", year: 1984 });
+    books.push(Book { title: "Solaris", year: 1961 });
+
+    books.sort(|a, b| a.year < b.year);          // the order is a closure
+    for b in books.items() { print(b.title, " "); }
+    println("");
+
+    let since = 1962;
+    var count = 0;
+    let c = &count;                               // to change `count`, capture a pointer to it
+    each_book(books.items(), |b| {
+        if b.year > since { *c += 1; }
+    });
+    println(count, " books after ", since);
+
+    let first = Option.Some(books.get(0));
+    let age = first.map(|b| 2026 - b.year);       // U is i64, from the closure's result
+    println(age.unwrap());
+}
+```
+
+```text
+Solaris Dune Neuromancer 
+2 books after 1962
+65
+```
+
+The type of a closure is written like its parameter list: `|Book|` takes a `Book` and returns nothing, `|i64, i64| bool` takes two numbers and returns a `bool`. Where the type is known, as for `books.sort` and `each_book`, the parameters need no types; elsewhere write them, `|x: i64| x * 2`. A closure that needs statements has a block body with `return`, and `fn(x: i64) i64 { ... }` is the long form with every type written.
+
+A closure **copies** the variables it uses when it is made: `since` above is copied into the closure, and changing `since` afterwards would not change what the closure sees. That is why a closure can be returned from a function or kept in a struct long after the function that made it has returned; it never points into a finished function's variables. It also means a closure cannot change a variable of its function directly (the compiler says so): to count, it gets a pointer to `count`, as above. Plain functions can be passed wherever a closure is expected (`books.sort(by_year)` would work), so libraries take closures; the [language reference](language.md#closures) has the details, including local `fn` declarations, which can call themselves.
+
+### Traits
+
+A **trait** lists functions that different types can each provide in their own way. A type provides them with an `impl`, and from then on the functions are ordinary methods of the type. A bound such as `T: Shape` lets generic code call them, and a `*dyn Shape` holds a pointer to any type that implements `Shape`, so that values of different types can sit in one array:
+
+```rust
+trait Shape {
+    fn area(self: *Self) f64;
+    fn name(self: *Self) *u8 { return "a shape"; }    // a default
+}
+
+struct Circle { r: f64 }
+struct Rect { w: f64, h: f64 }
+
+impl Shape for Circle {
+    fn area(self: *Circle) f64 { return 3.14159 * self.r * self.r; }
+    fn name(self: *Circle) *u8 { return "a circle"; }
+}
+
+impl Shape for Rect {
+    fn area(self: *Rect) f64 { return self.w * self.h; }
+}
+
+fn total_area[T: Shape](shapes: []T) f64 {
+    var sum = 0.0;
+    for s in shapes { sum += s.area(); }
+    return sum;
+}
+
+fn main() {
+    var circles = [Circle { r: 1.0 }, Circle { r: 2.0 }];
+    println(circles[0].name(), " ", total_area(&circles));
+
+    // values of different types side by side: pointers to `dyn Shape`
+    var r = Rect { w: 2.0, h: 3.0 };
+    var all: [3]*dyn Shape = [&circles[0], &circles[1], &r];
+    for s in all { printfln("{} has an area of {:.2}", s.name(), s.area()); }
+}
+```
+
+```text
+a circle 15.70795
+a circle has an area of 3.14
+a circle has an area of 12.57
+a shape has an area of 6.00
+```
+
+`total_area` is compiled once for `Circle`, like any generic; it is also checked once where it is written, against its bound: using anything on `s` that `Shape` does not provide would be an error even if `total_area` were never called. The loop over `all` instead calls through each value's **vtable**, a small table of the type's methods that the `*dyn Shape` carries along with the pointer, so it works for types it has never seen. `Rect` did not write `name`, so it got the trait's default.
+
+The standard library's traits give your types the operators and printing that built-in types have: `Eq` for `==`, `Ord` for `<`, `Add` for `+` (and `Sub`, `Mul`, `Div`, `Rem`, `Neg`), `Hash` for map keys, and `Display` for `println` and `{}`. For `Eq`, `Ord`, `Hash` and `Display`, an empty impl asks the compiler to write the function from the fields:
+
+```rust
+import "std/map";
+import "std/sort";
+
+struct Card { rank: u8, suit: u8 }
+impl Eq for Card {}                  // == compares the fields
+impl Ord for Card {}                 // < compares rank first, then suit
+impl Hash for Card {}                // so it can be a Map key
+impl Display for Card {}             // println prints its fields
+
+struct Vec2 { x: f64, y: f64 }
+impl Add for Vec2 { fn add(self: Vec2, o: Vec2) Vec2 { return Vec2 { x: self.x + o.x, y: self.y + o.y }; } }
+impl Display for Vec2 {
+    fn fmt(self: *Vec2, out: *FmtOut) { format(out, "({}, {})", self.x, self.y); }
+}
+
+fn main() {
+    var hand = [Card { rank: 12, suit: 2 }, Card { rank: 3, suit: 1 }, Card { rank: 12, suit: 0 }];
+    sort_ord(&hand);
+    println(hand[0], " ", hand[0] < hand[1], " ", hand[1] == Card { rank: 12, suit: 0 });
+
+    var count: Map[Card, i64];
+    defer count.free();
+    for c in hand { *count.entry(c) += 1; }
+    println(count.get_or(Card { rank: 3, suit: 1 }, 0), " ", count.len());
+
+    let v = Vec2 { x: 1.0, y: 2.0 } + Vec2 { x: 0.5, y: 0.5 };
+    println(v);
+}
+```
+
+```text
+Card { rank: 3, suit: 1 } true true
+1 3
+(1.5, 2.5)
+```
+
+Enums with payloads work the same way: `impl Eq for Shape {}` lets you write `s == Shape.Empty`. The [language reference](language.md#traits) has the rules (which impls you may write, and where), and [std's traits](std/traits.md) what each one means.
 
 ## 12. Strings
 
@@ -1085,7 +1383,68 @@ close(99) = -9
 
 `std/core` wraps the calls the runtime needs (`sys_read`, `sys_write`, `sys_open`, `sys_close`, `sys_exit`, `sys_mmap`, `sys_munmap`). On macOS a program calls the kernel directly rather than through Apple's system library; that works, but Apple does not promise the interface stays the same across releases.
 
-## 18. Debugging with `-g`
+## 18. Close to the machine: packed structs, unions, inline assembly
+
+Some data has a layout fixed by something outside your program: a file format, a network protocol, a device. A `packed struct` has no padding, so its fields sit exactly where such a format puts them; a `union` gives one piece of memory several types at once; and an `asm` block runs instructions the compiler would never choose by itself.
+
+```rust
+// The bytes of a little message header, exactly as they travel: `packed` leaves no padding
+packed struct Header {
+    kind: u8,
+    length: u16,
+    sequence: u32,
+}
+
+// One value, two views of its bits
+union Float {
+    f: f32,
+    bits: u32,
+}
+
+// CRC-32C with the processor's own instruction: one asm block per architecture
+fn crc32c(data: *u8, n: i64) u32 {
+    var crc: u32 = 0xffffffff;
+    for i in 0..n {
+        let byte = data[i];
+        asm x86_64 (inout(reg) crc, in(reg) byte, nomem) { "crc32 {crc}, {byte}" }
+        asm aarch64 (inout(reg) crc, in(reg) byte, nomem) { "crc32cb {crc}, {crc}, {byte}" }
+    }
+    return ~crc;
+}
+
+fn main() {
+    println("Header: ", sizeof(Header), " bytes, sequence at offset ", offsetof(Header, sequence));
+    var h = Header { kind: 1, length: 9, sequence: 0x01020304 };
+    let raw = &h as *u8;
+    printfln("bytes: {:x} {:x} {:x} {:x}", raw[0], raw[1], raw[3], raw[6]);
+
+    var x = Float { f: -2.5 };
+    printfln("-2.5 is 0x{:x}", x.bits);
+    x.bits = x.bits & 0x7fffffff; // clear the sign bit
+    println("its absolute value: ", x.f);
+
+    printfln("crc32c(\"123456789\") = 0x{:x}", crc32c("123456789", 9));
+}
+```
+
+```text
+Header: 7 bytes, sequence at offset 3
+bytes: 1 9 4 1
+-2.5 is 0xc0200000
+its absolute value: 2.5
+crc32c("123456789") = 0xe3069283
+```
+
+A few things to notice:
+
+- Without `packed`, `Header` would be 8 bytes, with a padding byte after `kind` (C's layout). Packed fields can be at odd addresses; both processors read and write them correctly.
+- A union does not remember which field was written last. Reading `x.bits` after writing `x.f` reinterprets the four bytes.
+- Each `asm` block says which processor it is for. When you build for x86-64 the AArch64 block is checked but not compiled in, and the other way round, so one function serves both (`--arch aarch64`). The operands connect the assembly to your variables: `inout(reg) crc` puts `crc` in a register the compiler chooses, writes `{crc}` there in the text, and stores the register back into `crc` afterwards; `nomem` promises the block does not touch memory, which lets the compiler optimize the loads and stores around it.
+- The compiler assembles the text itself and checks it as it compiles your program: misspell `crc32` and the error points at the column inside the string.
+
+The rules (which registers you may use, what the block must not do, every instruction it knows) are in the reference: [Inline assembly](language.md#inline-assembly-asm), [Unions](language.md#unions), [Packed structs and explicit alignment](language.md#packed-structs-and-explicit-alignment). For memory that something else can change, such as a flag a signal handler sets, read and write it with `volatile_load` and `volatile_store` ([Volatile accesses](language.md#volatile-accesses)).
+
+## 19. Debugging with `-g`
 
 Build with `-g` and the executable carries DWARF line information: which source line every instruction came from. `-g` also turns inlining and tail calls off, so every function you wrote is a real function in the binary and every caller shows up in a backtrace. (Every executable that is not stripped also carries unwind tables, so backtraces work without `-g` too; they just show addresses instead of lines.)
 
@@ -1127,7 +1486,7 @@ Two more habits help:
 - `print`/`println` output is buffered. If a program crashes, output that was not flushed yet is lost. Call `flush()` after a debug print, or use `eprint`, which is unbuffered.
 - `objdump -dl debugme` prints the disassembly annotated with `file:line`.
 
-## 19. Looking at the assembly
+## 20. Looking at the assembly
 
 `magnesium asm file.mg` prints exactly the instructions that will be in the executable, in Intel syntax, function by function. Save this as `square.mg`:
 
@@ -1186,7 +1545,7 @@ objdump -d -M intel square
 
 `nm` lists every function and global variable by name (on macOS with the platform's leading underscore: `_main`, `_print_uint`). radare2 (`r2 -A square`, then `afl`, `pdf @ sym._main`), gdb and lldb read the same symbols.
 
-## 20. Cross-compiling
+## 21. Cross-compiling
 
 Either system can build for the other: add `--target linux` or `--target macos`.
 
@@ -1209,7 +1568,7 @@ The Linux executable needs nothing from the image it runs in: no libc, no loader
 
 Code that differs between the systems tests `OS_MACOS` or `OS_LINUX`, as in section 16. Everything in the standard library already does.
 
-## 21. Where to go next
+## 22. Where to go next
 
 - The [language reference](language.md) has every rule, with the exact semantics of each operator, the conversion table and the grammar.
 - The [standard library pages](README.md#standard-library) list every function.

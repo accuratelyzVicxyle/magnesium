@@ -286,6 +286,13 @@ fn Lexer.escape(self: *Lexer, at: i64, line: i64, col: i64, out: *i64) i64 {
     return p;
 }
 
+// Is the last token that is not a comment a `.`? (Then a number is a tuple element index.)
+fn Lexer.after_dot(self: *Lexer) bool {
+    var i = self.ntoks - 1;
+    while i >= 0 && lex_is_comment(self.toks[i].kind) { i -= 1; }
+    return i >= 0 && self.toks[i].kind == TK.DOT;
+}
+
 // Scan the number that starts at `start`; returns the position after it, or -1
 // after reporting an error.
 fn Lexer.number(self: *Lexer, start: i64, line: i64, col: i64, nl: i64) i64 {
@@ -322,6 +329,16 @@ fn Lexer.number(self: *Lexer, start: i64, line: i64, col: i64, nl: i64) i64 {
         if digits == 0 {
             self.error(line, col, "malformed integer literal");
             return -1;
+        }
+    } else if self.after_dot() { // `t.0.1`: tuple element indexes, plain decimal digits (as in src/lex.c)
+        while lex_is_digit(src[p]) {
+            let d = (src[p] - '0') as u64;
+            if v > (max - d) / 10 {
+                self.error(line, col, "integer literal is too large");
+                return -1;
+            }
+            v = v * 10 + d;
+            p += 1;
         }
     } else {
         while lex_is_digit(src[p]) || src[p] == '_' { p += 1; }

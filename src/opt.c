@@ -142,13 +142,16 @@ void ins_insert(Block *b, int i, Ins in) {
 }
 
 // Does the instruction read memory (besides a folded b_mem operand)?
-bool reads_memory(int op) { return op == OP_LOAD || op == OP_VLOAD; }
+bool reads_memory(int op) { return op == OP_LOAD || op == OP_VLOAD || op == OP_LOADV || op == OP_ASM; }
 
 // Does the instruction write memory (or do something else that is not a plain computation)?
 bool writes_memory(int op) {
     switch (op) {
     case OP_STORE: case OP_RMW: case OP_CALL: case OP_CALLI: case OP_SYSCALL: case OP_MEMCPY: case OP_MEMZERO:
     case OP_REPMOVS: case OP_REPSTOS: case OP_VSTORE:
+    // asm blocks (even `nomem` ones) and volatile accesses keep their place among the memory
+    // accesses around them in the passes that ask this (write_effect is more precise)
+    case OP_ASM: case OP_LOADV: case OP_STOREV:
         return true;
     default: return false;
     }
@@ -171,7 +174,7 @@ static const char *op_names[] = {
     [OP_VADD] = "vadd", [OP_VSUB] = "vsub", [OP_VMUL] = "vmul", [OP_VAND] = "vand", [OP_VOR] = "vor", [OP_VXOR] = "vxor",
     [OP_VSHL] = "vshl", [OP_VSHR] = "vshr", [OP_VSAR] = "vsar", [OP_VMIN] = "vmin", [OP_VMAX] = "vmax",
     [OP_VFADD] = "vfadd", [OP_VFSUB] = "vfsub", [OP_VFMUL] = "vfmul", [OP_VFDIV] = "vfdiv", [OP_VFSQRT] = "vfsqrt",
-    [OP_VREDUCE] = "vreduce",
+    [OP_VREDUCE] = "vreduce", [OP_ASM] = "asm", [OP_ASMOUT] = "asmout", [OP_LOADV] = "loadv", [OP_STOREV] = "storev",
 };
 static const char *cc_names[] = {"==", "!=", "<", "<=", ">", ">=", "<u", "<=u", ">u", ">=u", "&==0", "&!=0"};
 
@@ -207,13 +210,14 @@ void dump_ir(const char *when) {
                 if (in->op >= OP_FADD && in->op <= OP_FSETCC) fprintf(stderr, ", #%g", in->fimm);
                 else if (in->op == OP_FBR) fprintf(stderr, ", #%g", in->fimm);
                 else fprintf(stderr, ", #%lld", (long long)in->imm);
-            } else if (in->op == OP_IMM || in->op == OP_MEMCPY || in->op == OP_MEMZERO) {
+            } else if (in->op == OP_IMM || in->op == OP_MEMCPY || in->op == OP_MEMZERO || in->op == OP_ASM || in->op == OP_ASMOUT) {
                 fprintf(stderr, " #%lld", (long long)in->imm);
             } else if (in->op == OP_FIMM) {
                 fprintf(stderr, " #%g", in->fimm);
             }
             if (in->b_mem || in->op == OP_LOAD || in->op == OP_STORE || in->op == OP_LEA || in->op == OP_MEMCPY ||
-                in->op == OP_MEMZERO || in->op == OP_RMW || in->op == OP_VLOAD || in->op == OP_VSTORE)
+                in->op == OP_MEMZERO || in->op == OP_RMW || in->op == OP_VLOAD || in->op == OP_VSTORE || in->op == OP_LOADV ||
+                in->op == OP_STOREV)
                 fprintf(stderr, " "), dump_mem(in->m);
             if (in->op == OP_MEMCPY) fprintf(stderr, " <- "), dump_mem(in->m2);
             if (in->op == OP_CALL || in->op == OP_FNADDR) fprintf(stderr, " %s", g_mod.funcs[in->fn]->name);
@@ -1323,6 +1327,10 @@ static int write_effect(Ins *in, Addr *a, int64_t *n) {
     case OP_VSTORE:
         *a = addr_of_mem(in->m, 0), *n = 16;
         return 1;
+    case OP_STOREV:
+        *a = addr_of_mem(in->m, 0), *n = in->size;
+        return 1;
+    case OP_ASM: return g_mod.asms[in->imm].nomem ? 0 : 2;
     case OP_CALL: case OP_CALLI: case OP_SYSCALL: case OP_REPMOVS: case OP_REPSTOS: return 2;
     default: return 0;
     }
@@ -1896,7 +1904,9 @@ static bool licm(void) {
                 bool effects_before = false; // a call earlier in this block
                 for (int i = 0; i < b->n; i++) {
                     Ins in = b->ins[i];
-                    if (in.op == OP_CALL || in.op == OP_CALLI || in.op == OP_SYSCALL) effects_before = true;
+                    if (in.op == OP_CALL || in.op == OP_CALLI || in.op == OP_SYSCALL || in.op == OP_ASM || in.op == OP_LOADV ||
+                        in.op == OP_STOREV)
+                        effects_before = true;
                     if (in.dst < 0 || ndefs[in.dst] != 1) continue;
                     bool ok = can_hoist(&in);
                     if (in.op == OP_LOAD) ok = load_ok[in.dst] == 1 || (load_ok[in.dst] == 2 && bid == L->header && !wild);
@@ -2941,7 +2951,12 @@ static int *call_sites; // per function: number of direct calls to it in the who
 
 static int func_size(Func *f) {
     int n = 0;
-    for (int k = 0; k < f->norder; k++) n += f->blocks[f->order[k]].n;
+    for (int k = 0; k < f->norder; k++) {
+        Block *b = &f->blocks[f->order[k]];
+        n += b->n;
+        for (int i = 0; i < b->n; i++) // an asm block counts as many instructions as it has lines
+            if (b->ins[i].op == OP_ASM && g_mod.asms[b->ins[i].imm].nlines > 1) n += g_mod.asms[b->ins[i].imm].nlines - 1;
+    }
     return n;
 }
 
@@ -2987,9 +3002,10 @@ static int inline_call(Func *f, int bi, int ii, Func *g) {
     f->blocks[bi].keep = false;
 
 #define BLANK ((Ins){.dst = -1, .a = -1, .b = -1, .t1 = -1, .t2 = -1, .fn = -1, .m = {-1, -1, 1, 0, -1, -1}, .m2 = {-1, -1, 1, 0, -1, -1}})
-    // arguments become the callee's parameters
+    // arguments become the callee's parameters (a call through a closure value passes one more,
+    // the closure's address, which a plain function ignores)
     Ins *entry = &g->blocks[g->order[0]].ins[0];
-    for (int k = 0; k < call.nargs; k++) {
+    for (int k = 0; k < call.nargs && k < entry->nargs; k++) {
         Ins mv = BLANK;
         mv.op = OP_MOV, mv.dst = vmap[entry->args[k]], mv.a = call.args[k];
         PUSH(f->blocks[bi].ins, f->blocks[bi].n, mv);

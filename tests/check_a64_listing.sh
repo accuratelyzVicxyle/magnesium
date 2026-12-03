@@ -20,7 +20,8 @@ for f in ${FILES:-tests/cases/*.mg examples/*.mg bench/*.mg}; do
         ./magnesium asm --arch aarch64 --target linux $g "$f" >"$tmp/a.s" 2>"$tmp/err" || { echo "FAIL $f $g: asm"; head -2 "$tmp/err"; fail=1; continue; }
         MAGNESIUM_DUMP_TEXT="$tmp/ours.bin" ./magnesium build --arch aarch64 --target linux $g "$f" -o "$tmp/exe" || { fail=1; continue; }
         (echo ".text"; cat "$tmp/a.s") >"$tmp/b.s"
-        if ! $AS_CC --target=aarch64-linux-gnu -c "$tmp/b.s" -o "$tmp/b.o" 2>"$tmp/err"; then
+        # (-march=armv8.1-a: inline assembly may use its atomics and CRC32 instructions)
+        if ! $AS_CC --target=aarch64-linux-gnu -march=armv8.1-a -c "$tmp/b.s" -o "$tmp/b.o" 2>"$tmp/err"; then
             echo "FAIL $f $g: clang rejected the listing"; grep error "$tmp/err" | head -3; fail=1; continue
         fi
         if r=$(python3 - "$tmp/b.o" "$tmp/ours.bin" <<'PY'

@@ -1,0 +1,19 @@
+int 0
+int 4
+real 0.25
+real 4
+pair 2 1.25
+pair 20000 3.25
+text abc 3
+text abc 7
+bytes 12345
+bytes 92345
+nothing
+int 3
+real 0.25
+pair 2 1.25
+bytes 12345
+real 2.5
+nothing
+small 42 2 24
+exit code: 0

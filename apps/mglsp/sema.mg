@@ -508,6 +508,15 @@ fn ls_file_table(f: *LsFile) *LsTable {
     let root = f.root;
     for i in 0..root.nkids {
         let d = root.kids[i];
+        if d.kind == AK.Impl && d.a != null && d.a.name >= 0 && d.a.flags & AF_QUALIFIED == 0 { // trait: its functions are methods
+            for k in 0..d.nkids {
+                let m = d.kids[k];
+                if m.name < 0 { continue; }
+                let full = ls_cat3(f.tok_text(d.a.name), ".", f.tok_text(m.name));
+                f.table.put(full, ls_sym(SK.Method, f, m, m.name, full));
+            }
+            continue;
+        }
         if d.name < 0 { continue; }
         var kind = SK.None;
         match d.kind {
@@ -525,6 +534,7 @@ fn ls_file_table(f: *LsFile) *LsTable {
             AK.TypeAlias => { kind = SK.Alias; }
             AK.Const => { kind = SK.Const; }
             AK.GlobalVar => { kind = SK.Global; }
+            AK.Trait => { kind = SK.Struct; } // trait: shown as `trait Name`
         }
         if kind == SK.None { continue; }
         let name = f.tok_text(d.name);
@@ -718,6 +728,9 @@ fn LsPath.parent(self: *LsPath, up: i64) *Ast {
 // The function declaration on the path, or null.
 fn LsPath.func(self: *LsPath) *Ast {
     if self.n >= 2 && self.nodes[1].kind == AK.Fn { return self.nodes[1]; }
+    if self.n >= 3 && (self.nodes[1].kind == AK.Impl || self.nodes[1].kind == AK.Trait) && self.nodes[2].kind == AK.Fn {
+        return self.nodes[2]; // trait: a function of a trait or an impl
+    }
     return null;
 }
 
@@ -742,8 +755,95 @@ fn LsScope.add(self: *LsScope, s: *LsSym) {
     self.n += 1;
 }
 
+// The names that pattern `p` binds: a name inside a variant's payload (`Some(x)`), a field
+// named alone in a field pattern (`Rect { w, h: _ }`). (The compiler also reads a name there
+// as a variant when the payload is an enum that has one of that name; that is not known here.)
+fn ls_pattern_binds(f: *LsFile, fnode: *Ast, p: *Ast, top: bool, out: *LsScope, depth: i64) {
+    if p == null || depth > 200 { return; }
+    if p.kind == AK.Ident && !top && p.name >= 0 && !f.tok_is(p.name, "_") {
+        let s = ls_sym(SK.Local, f, p, p.name, f.tok_text(p.name));
+        s.owner = fnode;
+        out.add(s);
+    } else if p.kind == AK.Call {
+        for i in 0..p.nkids { ls_pattern_binds(f, fnode, p.kids[i], false, out, depth + 1); }
+    } else if p.kind == AK.FieldPat {
+        for i in 0..p.nkids {
+            let k = p.kids[i];
+            if k.a == null && k.name >= 0 {
+                let s = ls_sym(SK.Local, f, k, k.name, f.tok_text(k.name));
+                s.owner = fnode;
+                out.add(s);
+            } else {
+                ls_pattern_binds(f, fnode, k.a, false, out, depth + 1);
+            }
+        }
+    } else if p.kind == AK.Paren {
+        ls_pattern_binds(f, fnode, p.a, top, out, depth + 1);
+    } else if p.kind == AK.Tuple { // (a, Some(b))
+        for i in 0..p.nkids { ls_pattern_binds(f, fnode, p.kids[i], false, out, depth + 1); }
+    }
+}
+
+// The names of the tuple pattern `p` of `let (a, (b, _)) = ...` and `for (k, v) in ...`.
+fn ls_tuple_binds(f: *LsFile, fnode: *Ast, p: *Ast, kind: i32, out: *LsScope, depth: i64) {
+    if p == null || depth > 200 { return; }
+    for i in 0..p.nkids {
+        let k = p.kids[i];
+        if k.kind == AK.Tuple {
+            ls_tuple_binds(f, fnode, k, kind, out, depth + 1);
+        } else if k.kind == AK.Ident && k.name >= 0 && !f.tok_is(k.name, "_") {
+            let s = ls_sym(kind, f, k, k.name, f.tok_text(k.name));
+            s.owner = fnode;
+            out.add(s);
+        }
+    }
+}
+
+// The parameters of a closure, function literal or local function `n` (inside its body).
+fn ls_closure_binds(f: *LsFile, fnode: *Ast, n: *Ast, out: *LsScope) {
+    if n.kind == AK.LocalFn && n.name >= 0 { // it can call itself
+        let s = ls_sym(SK.Local, f, n, n.name, f.tok_text(n.name));
+        s.owner = fnode;
+        out.add(s);
+    }
+    for i in 0..n.nkids {
+        let p = n.kids[i];
+        if p.kind == AK.Param && p.name >= 0 && !f.tok_is(p.name, "_") {
+            let s = ls_sym(SK.Param, f, p, p.name, f.tok_text(p.name));
+            s.owner = fnode;
+            out.add(s);
+        }
+    }
+}
+
+// The names bound by the `x is P` in condition `c` (also joined by `&&`) that end before `tok`.
+fn ls_is_binds(f: *LsFile, fnode: *Ast, c: *Ast, tok: i64, out: *LsScope, depth: i64) {
+    if c == null || depth > 200 { return; }
+    if c.kind == AK.Is && c.end < tok { ls_pattern_binds(f, fnode, c.b, true, out, depth + 1); }
+    if c.kind == AK.Paren { ls_is_binds(f, fnode, c.a, tok, out, depth + 1); }
+    if c.kind == AK.Binary && f.lx.toks[c.name].kind == TK.ANDAND {
+        ls_is_binds(f, fnode, c.a, tok, out, depth + 1);
+        ls_is_binds(f, fnode, c.b, tok, out, depth + 1);
+    }
+}
+
 fn ls_scope_walk(f: *LsFile, fnode: *Ast, n: *Ast, tok: i64, out: *LsScope, depth: i64) {
     if n == null || depth > 4000 { return; }
+    // clos: closure parameters in its body; the names of a tuple pattern where they are written
+    if n.kind == AK.Closure && ls_contains(n.a, tok) { ls_closure_binds(f, fnode, n, out); }
+    if (n.kind == AK.FnLit || n.kind == AK.LocalFn) && ls_contains(n.b, tok) { ls_closure_binds(f, fnode, n, out); }
+    if n.kind == AK.LetTuple && n.nkids > 0 && ls_contains(n.kids[0], tok) {
+        ls_tuple_binds(f, fnode, n.kids[0], SK.Local, out, 0);
+    }
+    if n.kind == AK.For && n.name < 0 && n.nkids > 0 && (ls_contains(n.c, tok) || ls_contains(n.kids[0], tok)) {
+        ls_tuple_binds(f, fnode, n.kids[0], SK.LoopVar, out, 0);
+    }
+    if n.kind == AK.Arm && (ls_contains(n.a, tok) || ls_contains(n.b, tok)) { // a match arm's bindings
+        for i in 0..n.nkids { ls_pattern_binds(f, fnode, n.kids[i], true, out, 0); }
+    }
+    if (n.kind == AK.If || n.kind == AK.While) && (ls_contains(n.a, tok) || ls_contains(n.b, tok)) {
+        ls_is_binds(f, fnode, n.a, tok, out, 0); // `if x is V(a)`: a in the body (and later in the condition)
+    }
     if n.kind == AK.Block {
         for i in 0..n.nkids {
             let k = n.kids[i];
@@ -753,6 +853,12 @@ fn ls_scope_walk(f: *LsFile, fnode: *Ast, n: *Ast, tok: i64, out: *LsScope, dept
                 return;
             }
             if k.kind == AK.Let && k.name >= 0 && k.end < tok {
+                let s = ls_sym(SK.Local, f, k, k.name, f.tok_text(k.name));
+                s.owner = fnode;
+                out.add(s);
+            }
+            if k.kind == AK.LetTuple && k.nkids > 0 && k.end < tok { ls_tuple_binds(f, fnode, k.kids[0], SK.Local, out, 0); }
+            if k.kind == AK.LocalFn && k.name >= 0 && k.end < tok {
                 let s = ls_sym(SK.Local, f, k, k.name, f.tok_text(k.name));
                 s.owner = fnode;
                 out.add(s);
@@ -964,6 +1070,8 @@ fn ls_sym_type(prog: *LsProg, s: *LsSym) *LsTy {
     match s.kind {
         SK.Param, SK.Field => { return ls_ty_of_node(s.file, d.a); }
         SK.Local, SK.Global, SK.Const => {
+            if d.kind == AK.LocalFn { return ls_ty_of_fn(s.file, d); }
+            if d.kind == AK.Ident { return null; } // a name in a tuple pattern
             if d.a != null { return ls_ty_of_node(s.file, d.a); }
             if d.b != null {
                 var fnode: *Ast = null;
@@ -1215,7 +1323,7 @@ fn ls_resolve(prog: *LsProg, f: *LsFile, tok: i64) *LsSym {
             s.owner = fnode;
             return s;
         }
-        AK.Let => {
+        AK.Let, AK.LocalFn => {
             let s = ls_sym(SK.Local, f, n, tok, f.tok_text(tok));
             s.owner = fnode;
             return s;

@@ -1,0 +1,6 @@
+cell: 2
+poll: 50
+ab 1234 deadbeef -2 2.5 -0.25 true
+through the stored pointer: 42
+i8: -6
+exit code: 0

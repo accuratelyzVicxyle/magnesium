@@ -1,0 +1,9 @@
+pressure: 19473 fpressure: 14.875 mismatches: 0
+crowded: 3012 -7042
+swapped: 13330
+cycle_out: 312
+callee saved: 6845
+square_plus: 90
+store_through: 99
+loop_sum: 2500050
+exit code: 0

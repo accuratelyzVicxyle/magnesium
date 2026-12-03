@@ -188,4 +188,10 @@ void a_vtbl(bool q, int d, int n, int m);
 void a_vxtl(bool sign, int arr, int d, int n, bool high); // sxtl/uxtl(2): widen arr (8b/4h/2s or 16b/8h/4s)
 void a_vxtn(int arr, int d, int n, bool high);        // xtn/xtn2: narrow to arr
 
+// ---- for the inline assembler (a64asm.c)
+void a_raw(uint32_t w, const char *text); // an instruction encoded by the caller, with its listing line
+void a_ldur(int kind, int size, bool fp, int t, int base, int64_t off); // always the unscaled form
+void a_cinv(int sz, int d, int n, int cc);
+const char *a_ccname(int cc);
+
 #endif

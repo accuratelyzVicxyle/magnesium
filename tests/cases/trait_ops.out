@@ -1,0 +1,13 @@
+9.5 26.5 -9.5 true false true
+10.5 32.5
+false true
+conditions
+2 1 6 6 1 2
+false true false true true true false
+4 6 1
+5 9 2
+14 5 2
+eq calls: 2
+true false false true true true
+2
+exit code: 0

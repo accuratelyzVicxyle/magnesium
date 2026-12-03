@@ -1,0 +1,10 @@
+true false true true
+area 5
+area 5
+Pair { a: Sq { s: 1 }, b: Sq { s: 2 } } true
+Holder { label: "h", item: 5, more: [Some(1), None] }
+V0 V1(3) V3(1, 2) V4 { x: -1 } V10(Some(7)) V9 
+true true false true true false
+true false true Unit {}
+[Some(V2), None]
+exit code: 0

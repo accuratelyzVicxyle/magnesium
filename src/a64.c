@@ -1199,3 +1199,28 @@ void a_vxtn(int arr, int d, int n, bool high) {
     int warr = (arr & ~1) + 2 + 1;
     L("xtn%s %s, %s", high ? "2" : "", vn(d, arr), vn(n, warr));
 }
+
+// ---------------------------------------------------------------- for the inline assembler (a64asm.c)
+
+// An instruction the inline assembler encoded itself; `text` is its listing line.
+void a_raw(uint32_t w, const char *text) {
+    emit(w);
+    L("%s", text);
+}
+
+// ldur/stur and friends: the unscaled 9-bit offset form even where a scaled one exists.
+void a_ldur(int kind, int size, bool fp, int t, int base, int64_t off) {
+    LdSt k = ldst_kind(kind, size, fp, t);
+    if (off < -256 || off > 255) bad("unscaled offset out of range");
+    emit(k.bits | 0x38000000u | ((uint32_t)off & 0x1ff) << 12 | RS(base) << 5 | ldst_rt(t, fp));
+    L("%s %s, %s", unscaled(k.name), k.reg, memstr(base, off));
+}
+
+// cinv d, n, cc (= csinv d, n, n, !cc)
+void a_cinv(int sz, int d, int n, int cc) {
+    if (cc >= A_AL || n == A_ZR) bad("bad cinv");
+    csel_raw(A_CSINV, sz, d, n, n, cc ^ 1);
+    L("cinv %s, %s, %s", XN(d, sz), XN(n, sz), ccname[cc]);
+}
+
+const char *a_ccname(int cc) { return ccname[cc & 15]; }

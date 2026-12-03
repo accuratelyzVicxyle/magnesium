@@ -1,0 +1,16 @@
+tests/errors/trait_bounds_multi.mg:9:16: error: `max` requires `T: Ord`, but `Point` does not implement `Ord`
+    9 |     let m = max(p, p);
+      |                ^
+      = help: `Point` has the methods `Ord` needs: declare `impl Ord for Point {}`
+tests/errors/trait_bounds_multi.mg:10:9: error: `show` requires `T: Display`, but `Point` does not implement `Display`
+   10 |     show(p);
+      |         ^
+      = help: add `impl Display for Point {}` (derived: prints the fields), or write `fn fmt(self: *Point, out: *FmtOut)` in it
+tests/errors/trait_bounds_multi.mg:11:12: error: `Holder` requires `T: Eq`, but `Point` does not implement `Eq`
+   11 |     var h: Holder[Point];
+      |            ^
+      = help: add `impl Eq for Point {}` (derived: compares the fields), or write `fn eq(self: *Point, other: *Point) bool` in it
+tests/errors/trait_bounds_multi.mg:13:17: error: `show` requires `T: Display`, but `[]i64` does not implement `Display`
+   13 |     let f = show[[]i64];
+      |                 ^
+magnesium: 4 errors

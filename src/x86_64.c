@@ -836,11 +836,147 @@ static void gen_vec(Ins *in) {
     if (W != D) vdef(in->dst, W);
 }
 
+// ---------------------------------------------------------------- inline assembly
+
+// dst[i] <- src[i] at once, for the moves around an asm block. `tmp` is a free register of the
+// class for cycles, or -1: then a cycle is broken by exchanging (xchg, or three xorps).
+static void asm_pmove(int n, int *dst, int *src, bool xmm, int tmp) {
+    bool *done = xalloc((size_t)n + 1);
+    for (int i = 0; i < n; i++) done[i] = dst[i] == src[i];
+    for (;;) {
+        bool progress = false, pending = false;
+        for (int i = 0; i < n; i++) {
+            if (done[i]) continue;
+            bool blocked = false;
+            for (int j = 0; j < n; j++)
+                if (!done[j] && j != i && src[j] == dst[i]) blocked = true;
+            if (blocked) {
+                pending = true;
+                continue;
+            }
+            if (xmm) x_fmov_rr(dst[i], src[i]);
+            else x_mov_rr(dst[i], src[i]);
+            done[i] = progress = true;
+        }
+        if (!pending) break;
+        if (progress) continue;
+        int i = 0;
+        while (done[i]) i++;
+        if (tmp >= 0) { // park the source in tmp
+            if (xmm) x_fmov_rr(tmp, src[i]);
+            else x_mov_rr(tmp, src[i]);
+            int old = src[i];
+            for (int j = 0; j < n; j++)
+                if (!done[j] && src[j] == old) src[j] = tmp;
+            continue;
+        }
+        // swap dst[i] and src[i]: dst[i] gets its value; whoever wanted dst[i]'s old value finds it in src[i]
+        int a = dst[i], b = src[i];
+        if (xmm) {
+            x_vrr(0, 0x0F57, a, b, "xorps"), x_vrr(0, 0x0F57, b, a, "xorps"), x_vrr(0, 0x0F57, a, b, "xorps");
+        } else {
+            XGeneric g = {.w = 1, .opc = {0x87}, .nopc = 1, .opreg = -1, .reg = a, .rm = b}; // (as NASM encodes the text)
+            x_generic(&g, sfmt("xchg %s, %s", x_reg_name(a, 8), x_reg_name(b, 8)));
+        }
+        done[i] = true;
+        for (int j = 0; j < n; j++)
+            if (!done[j] && src[j] == a) src[j] = b;
+    }
+    free(done);
+}
+
+// OP_ASM and the OP_ASMOUTs after it: inputs into place, the block, outputs into place.
+static void gen_asm(Ins *in) {
+    const AsmBlock *ab = &g_mod.asms[in->imm];
+    Ins *outs = in + 1;
+    int n = ab->nops;
+    int *opreg = xalloc(sizeof(int) * (size_t)(n + 1));
+    bool *scratch_used = xalloc((size_t)n + 1);
+    uint64_t busy = ab->fixed_mask; // packed: GP bits 0-15, xmm bits 32-47
+    for (int j = 0; j < n; j++) {
+        const AsmOp *op = &ab->ops[j];
+        opreg[j] = op->dir == AD_CONST ? -1 : op->fixed;
+        if (op->dir == AD_CONST || op->fixed != AK_CLASS) continue;
+        int v = op->in_idx >= 0 ? in->args[op->in_idx] : outs[op->out_idx].dst;
+        opreg[j] = reg_of(v);
+        if (opreg[j] >= 0) busy |= (uint64_t)1 << (opreg[j] + (op->cls == CLS_FP ? 32 : 0));
+    }
+    // spilled register operands (rare: they are expensive to spill) work in scratch registers
+    for (int j = 0; j < n; j++) {
+        const AsmOp *op = &ab->ops[j];
+        if (op->dir == AD_CONST || op->fixed != AK_CLASS || opreg[j] >= 0) continue;
+        int cand[2] = {op->cls == CLS_FP ? XMM14 : R10, op->cls == CLS_FP ? XMM15 : R11};
+        int sh = op->cls == CLS_FP ? 32 : 0;
+        for (int c = 0; c < 2 && opreg[j] < 0; c++)
+            if (!(busy >> (cand[c] + sh) & 1)) opreg[j] = cand[c];
+        if (opreg[j] < 0) fatal("inline assembly in `%s` needs more registers than are free", F->name);
+        busy |= (uint64_t)1 << (opreg[j] + sh);
+        scratch_used[j] = true;
+    }
+    // fixed inputs: from registers in parallel, then the spilled ones
+    for (int xmm = 0; xmm < 2; xmm++) {
+        int *dst = xalloc(sizeof(int) * (size_t)(n + 1)), *src = xalloc(sizeof(int) * (size_t)(n + 1)), m = 0;
+        for (int j = 0; j < n; j++) {
+            const AsmOp *op = &ab->ops[j];
+            if (op->in_idx < 0 || op->fixed == AK_CLASS || (op->cls == CLS_FP) != (bool)xmm) continue;
+            int v = in->args[op->in_idx];
+            if (reg_of(v) >= 0) dst[m] = op->fixed, src[m++] = reg_of(v);
+        }
+        int tmp = -1, c0 = xmm ? XMM14 : R10, c1 = xmm ? XMM15 : R11, sh = xmm ? 32 : 0;
+        if (!(busy >> (c0 + sh) & 1)) tmp = c0;
+        else if (!(busy >> (c1 + sh) & 1)) tmp = c1;
+        asm_pmove(m, dst, src, xmm, tmp);
+        for (int j = 0; j < n; j++) {
+            const AsmOp *op = &ab->ops[j];
+            if (op->in_idx < 0 || op->fixed == AK_CLASS || (op->cls == CLS_FP) != (bool)xmm) continue;
+            int v = in->args[op->in_idx];
+            if (reg_of(v) >= 0) continue;
+            if (xmm) x_fload(op->fixed, spill_mem(v), 8);
+            else x_load(op->fixed, spill_mem(v), 8, false);
+        }
+        free(dst), free(src);
+    }
+    for (int j = 0; j < n; j++) // spilled register inputs
+        if (scratch_used[j] && ab->ops[j].in_idx >= 0) {
+            int v = in->args[ab->ops[j].in_idx];
+            if (ab->ops[j].cls == CLS_FP) x_fload(opreg[j], spill_mem(v), 8);
+            else x_load(opreg[j], spill_mem(v), 8, false);
+        }
+    asm_emit(ab, opreg);
+    for (int j = 0; j < n; j++) // spilled register outputs
+        if (scratch_used[j] && ab->ops[j].out_idx >= 0 && live(outs[ab->ops[j].out_idx].dst)) def_done(outs[ab->ops[j].out_idx].dst, opreg[j]);
+    // fixed outputs: the spilled ones first (their sources may be targets of the moves), then in parallel
+    for (int j = 0; j < n; j++) {
+        const AsmOp *op = &ab->ops[j];
+        if (op->out_idx < 0 || op->fixed == AK_CLASS) continue;
+        int d = outs[op->out_idx].dst;
+        if (live(d) && reg_of(d) < 0) def_done(d, op->fixed);
+    }
+    for (int xmm = 0; xmm < 2; xmm++) {
+        int *dst = xalloc(sizeof(int) * (size_t)(n + 1)), *src = xalloc(sizeof(int) * (size_t)(n + 1)), m = 0;
+        for (int j = 0; j < n; j++) {
+            const AsmOp *op = &ab->ops[j];
+            if (op->out_idx < 0 || op->fixed == AK_CLASS || (op->cls == CLS_FP) != (bool)xmm) continue;
+            int d = outs[op->out_idx].dst;
+            if (live(d) && reg_of(d) >= 0) dst[m] = reg_of(d), src[m++] = op->fixed;
+        }
+        int sh = xmm ? 32 : 0, tmp = -1, c0 = xmm ? XMM14 : R10, c1 = xmm ? XMM15 : R11;
+        if (!(ab->fixed_mask >> (c0 + sh) & 1)) tmp = c0;
+        else if (!(ab->fixed_mask >> (c1 + sh) & 1)) tmp = c1;
+        asm_pmove(m, dst, src, xmm, tmp);
+        free(dst), free(src);
+    }
+    free(opreg);
+    free(scratch_used);
+}
+
 static void gen_ins(Ins *in, int next) {
     int D = in->dst >= 0 ? reg_of(in->dst) : -1, W, A, l1, l2;
     XMem m;
     switch (in->op) {
     case OP_ENTRY: gen_entry(in); break;
+    case OP_ASM: gen_asm(in); break;
+    case OP_ASMOUT: break; // done by the OP_ASM before it
     case OP_IMM:
         if (D >= 0) x_mov_ri(D, in->imm);
         else if (in->imm >= INT32_MIN && in->imm <= INT32_MAX) x_store_imm(spill_mem(in->dst), (int32_t)in->imm, 8);
@@ -1015,7 +1151,7 @@ static void gen_ins(Ins *in, int next) {
         x_cvtf2f(W, xmm_use(in->a, XMM15), in->size == 8 ? 4 : 8);
         def_done(in->dst, W);
         break;
-    case OP_LOAD:
+    case OP_LOAD: case OP_LOADV: // (a volatile load is the same single access)
         m = xmem(in->m, R10, R11);
         if (is_xmm(in->dst)) {
             W = def_reg(in->dst, XMM15);
@@ -1026,7 +1162,7 @@ static void gen_ins(Ins *in, int next) {
         }
         def_done(in->dst, W);
         break;
-    case OP_STORE:
+    case OP_STORE: case OP_STOREV:
         m = xmem(in->m, R10, R11);
         if (in->b_imm) {
             x_store_imm(m, (int32_t)in->imm, in->size);
